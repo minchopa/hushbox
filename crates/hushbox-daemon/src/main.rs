@@ -301,6 +301,7 @@ struct Daemon {
     spawn_deadline: Option<Instant>,
     fetch_deadline: Option<Instant>,
     shutdown_deadline: Option<Instant>,
+    pending_fetch_epoch: Option<u64>,
     pending_fallback: Option<String>,
     /// Last logged discovery summary (logged again only when it changes).
     last_discovery: String,
@@ -408,6 +409,7 @@ async fn run(args: Args) -> Result<(), String> {
         spawn_deadline: None,
         fetch_deadline: None,
         shutdown_deadline: None,
+        pending_fetch_epoch: None,
         pending_fallback: None,
         last_discovery: String::new(),
         _mock_server: mock_server,
@@ -603,6 +605,9 @@ impl Daemon {
                         mode,
                         url,
                     } => {
+                        if mode == ViewerMode::Fetch {
+                            self.pending_fetch_epoch = Some(self.session.session_epoch);
+                        }
                         let mock_base = self._mock_server.as_ref().map(|s| s.session_base());
                         if let Some(base) = &mock_base {
                             let entry = format!("{base}/entry");
@@ -642,6 +647,9 @@ impl Daemon {
                             }
                             Err(_) => {
                                 self.auth.clear();
+                                if mode == ViewerMode::Fetch {
+                                    self.pending_fetch_epoch = None;
+                                }
                                 println!("[daemon] viewer_spawn_failed account={account_id}");
                                 queue.push_back(SlotEvent::Exited);
                             }
@@ -908,7 +916,7 @@ impl Daemon {
             SlotState::Visible { account_id: active } | SlotState::Grace { account_id: active }
                 if active == account_id =>
             {
-                self.send_to_viewer(IpcMessage::SyncCookies).await;
+                self.pending_fetch_epoch = Some(self.session.session_epoch);
                 self.send_to_viewer(IpcMessage::FetchFeed).await;
                 println!("[daemon] session fallback_via_visible_viewer=true");
             }
@@ -1030,6 +1038,9 @@ impl Daemon {
         }
         let non_empty = !cookies.is_empty();
         self.session.replace_cookies(cookies);
+        if self.slot.discard_pending_open().is_some() {
+            println!("[daemon] session pending_open_discarded");
+        }
         // fallback_failures is not reset here: a signed-out profile still
         // has Google cookies, so only a feed that parses counts as success.
         if non_empty {
@@ -1056,20 +1067,20 @@ impl Daemon {
         if account_id != SESSION_PROFILE_ID {
             return;
         }
-        let action = match result {
-            hushbox_core::ipc::FeedResult::Ok { xml } => {
-                println!("[daemon] session fetch_result=ok");
-                self.session.on_fallback_success(&xml)
-            }
-            hushbox_core::ipc::FeedResult::NeedLogin => {
-                println!("[daemon] session fetch_result=need_login");
-                self.session.on_fallback_need_login()
-            }
-            hushbox_core::ipc::FeedResult::Error { kind } => {
-                println!("[daemon] session fetch_error={kind}");
-                self.session.on_fallback_need_login()
-            }
+        let Some(fetch_epoch) = self.pending_fetch_epoch.take() else {
+            println!("[daemon] session fetch_result=discarded_without_request");
+            return;
         };
+        let log_line = match &result {
+            hushbox_core::ipc::FeedResult::Ok { .. } => "fetch_result=ok".to_string(),
+            hushbox_core::ipc::FeedResult::NeedLogin => "fetch_result=need_login".to_string(),
+            hushbox_core::ipc::FeedResult::Error { kind } => format!("fetch_error={kind}"),
+        };
+        let Some(action) = self.session.apply_fetch_result(fetch_epoch, result) else {
+            println!("[daemon] session fetch_result=discarded_stale_epoch");
+            return;
+        };
+        println!("[daemon] session {log_line}");
         self.session.schedule_next(StdInstant::now());
         match action {
             PollAction::Baseline { .. } | PollAction::NewMail { .. } | PollAction::None => {

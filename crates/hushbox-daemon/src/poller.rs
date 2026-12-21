@@ -1,6 +1,7 @@
 use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
+use hushbox_core::ipc::FeedResult;
 use hushbox_core::service::{GNOME_WEB_UA, MAX_ACCOUNTS};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,8 @@ pub struct SessionRuntime {
     pub last_fallback: Option<Instant>,
     /// Fallbacks started since the last successful plain HTTP poll.
     pub fallback_streak: u32,
+    /// Increments whenever the shared session cookies are replaced.
+    pub session_epoch: u64,
     pub next_poll: Instant,
 }
 
@@ -149,6 +152,7 @@ impl SessionRuntime {
             fallback_failures: 0,
             last_fallback: None,
             fallback_streak: 0,
+            session_epoch: 0,
             next_poll: Instant::now(),
         }
     }
@@ -176,6 +180,7 @@ impl SessionRuntime {
     /// account-index mapping. Named opens stay refused until a fresh poll
     /// verifies the mapping for the new session.
     pub fn replace_cookies(&mut self, cookies: Vec<hushbox_core::cookie::CookieEntry>) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
         self.jar.replace(cookies);
         for account in self.accounts.iter_mut() {
             account.seen = false;
@@ -236,6 +241,23 @@ impl SessionRuntime {
     pub fn begin_fallback(&mut self, now: Instant) {
         self.last_fallback = Some(now);
         self.fallback_streak = self.fallback_streak.saturating_add(1);
+    }
+
+    /// Applies a fetch result only when it belongs to the current cookie
+    /// session epoch; a delayed result from an older session is discarded
+    /// without touching the account mapping or poll state.
+    pub fn apply_fetch_result(
+        &mut self,
+        fetch_epoch: u64,
+        result: FeedResult,
+    ) -> Option<PollAction> {
+        if fetch_epoch != self.session_epoch {
+            return None;
+        }
+        Some(match result {
+            FeedResult::Ok { xml } => self.on_fallback_success(&xml),
+            FeedResult::NeedLogin | FeedResult::Error { .. } => self.on_fallback_need_login(),
+        })
     }
 
     /// The fetch viewer reads only u/0, the first account of the session.
@@ -782,5 +804,55 @@ mod tests {
             resolved_url(&rt, B),
             Some("https://mail.google.com/mail/u/0/".to_string())
         );
+    }
+
+    #[test]
+    fn stale_epoch_fetch_result_is_discarded_without_restoring_mapping() {
+        use hushbox_core::cookie::{CookieEntry, SecretString};
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        let old_epoch = rt.session_epoch;
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+        assert_eq!(rt.resolve_open_index(B), Ok(1));
+
+        rt.replace_cookies(vec![CookieEntry {
+            name: "SID".into(),
+            value: SecretString::new("new-session".into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
+        assert_ne!(rt.session_epoch, old_epoch);
+
+        // A FeedResult from before the cookie replacement arrives late.
+        assert_eq!(
+            rt.apply_fetch_result(
+                old_epoch,
+                FeedResult::Ok {
+                    xml: feed(B, &[2])
+                }
+            ),
+            None
+        );
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(resolved_url(&rt, B), None);
+
+        // Only a result for the current epoch may establish a fresh mapping.
+        let current_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                current_epoch,
+                FeedResult::Ok {
+                    xml: feed(B, &[2])
+                }
+            )
+            .is_some());
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Ok(0));
     }
 }

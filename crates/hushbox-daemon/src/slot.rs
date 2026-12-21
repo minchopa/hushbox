@@ -59,6 +59,15 @@ impl SlotState {
     pub fn is_idle(&self) -> bool {
         matches!(self, SlotState::Idle)
     }
+
+    /// Drops a queued reopen URL when the session changes underneath a
+    /// stopping viewer, so the next spawn cannot open a stale account.
+    pub fn discard_pending_open(&mut self) -> Option<PendingOpen> {
+        match self {
+            SlotState::Stopping { next, .. } => next.take(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,5 +619,47 @@ mod tests {
             transition(&mut s, SlotEvent::Quit, 180),
             vec![SlotAction::ExitDaemon]
         );
+    }
+
+    #[test]
+    fn session_change_discards_pending_open_url_before_respawn() {
+        let mut s = SlotState::Stopping {
+            account_id: "main".into(),
+            next: Some(PendingOpen {
+                account_id: "main".into(),
+                url: Some("https://mail.google.com/mail/u/1/".into()),
+            }),
+        };
+        let discarded = s.discard_pending_open().expect("pending open");
+        assert_eq!(
+            discarded.url.as_deref(),
+            Some("https://mail.google.com/mail/u/1/")
+        );
+        assert_eq!(
+            s,
+            SlotState::Stopping {
+                account_id: "main".into(),
+                next: None
+            }
+        );
+        let actions = transition(&mut s, SlotEvent::Exited, 180);
+        assert_eq!(s, SlotState::Idle);
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, SlotAction::SpawnViewer { .. })));
+
+        let mut deadline = SlotState::Stopping {
+            account_id: "main".into(),
+            next: Some(PendingOpen {
+                account_id: "main".into(),
+                url: Some("https://mail.google.com/mail/u/2/".into()),
+            }),
+        };
+        deadline.discard_pending_open();
+        let actions = transition(&mut deadline, SlotEvent::ShutdownDeadline, 180);
+        assert_eq!(deadline, SlotState::Idle);
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, SlotAction::SpawnViewer { .. })));
     }
 }
