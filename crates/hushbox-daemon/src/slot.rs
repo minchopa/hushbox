@@ -44,6 +44,18 @@ impl SlotState {
         }
     }
 
+    /// Short state name for the log.
+    pub fn label(&self) -> &'static str {
+        match self {
+            SlotState::Idle => "idle",
+            SlotState::Spawning { .. } => "spawning",
+            SlotState::Fetching { .. } => "fetching",
+            SlotState::Visible { .. } => "visible",
+            SlotState::Grace { .. } => "grace",
+            SlotState::Stopping { .. } => "stopping",
+        }
+    }
+
     pub fn is_idle(&self) -> bool {
         matches!(self, SlotState::Idle)
     }

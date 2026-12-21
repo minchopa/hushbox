@@ -195,6 +195,23 @@ fn main() {
     }
 }
 
+fn slot_event_label(ev: &SlotEvent) -> &'static str {
+    match ev {
+        SlotEvent::OpenRequest { .. } => "open_request",
+        SlotEvent::FallbackNeeded { .. } => "fallback_needed",
+        SlotEvent::Hello { .. } => "hello",
+        SlotEvent::Hidden => "window_hidden",
+        SlotEvent::Shown => "window_shown",
+        SlotEvent::GraceExpired => "grace_expired",
+        SlotEvent::ShutdownDeadline => "shutdown_deadline",
+        SlotEvent::SpawnTimeout => "spawn_timeout",
+        SlotEvent::FetchTimeout => "fetch_timeout",
+        SlotEvent::FetchResultDelivered => "fetch_result",
+        SlotEvent::Exited => "exited",
+        SlotEvent::Quit => "quit",
+    }
+}
+
 struct Daemon {
     paths: AppPaths,
     config: Config,
@@ -506,7 +523,18 @@ impl Daemon {
         let mut queue = VecDeque::new();
         queue.push_back(first);
         while let Some(ev) = queue.pop_front() {
+            let before = self.slot.label();
+            let event = slot_event_label(&ev);
             let actions = slot::transition(&mut self.slot, ev, self.config.grace_secs);
+            // Every slot change is logged with its cause, so a window that
+            // closes "by itself" can be traced to the event that did it.
+            if self.slot.label() != before {
+                println!(
+                    "[daemon] slot={before}->{} event={event} account={}",
+                    self.slot.label(),
+                    self.slot.active_account().unwrap_or("-")
+                );
+            }
             let now = Instant::now();
             self.sync_deadlines(now);
             for action in actions {
@@ -859,20 +887,12 @@ impl Daemon {
                         self.handle_cookie_sync(&account_id, cookies);
                     }
                     // The viewer also repeats its current window state now and
-                    // then, so log only the messages that change the slot.
+                    // then; dispatch_slot_event logs only real slot changes.
                     IpcMessage::WindowHidden => {
-                        let before = self.slot.clone();
                         self.dispatch_slot_event(SlotEvent::Hidden).await;
-                        if self.slot != before {
-                            println!("[daemon] window_hidden account={account_id}");
-                        }
                     }
                     IpcMessage::WindowShown => {
-                        let before = self.slot.clone();
                         self.dispatch_slot_event(SlotEvent::Shown).await;
-                        if self.slot != before {
-                            println!("[daemon] window_shown account={account_id}");
-                        }
                     }
                     IpcMessage::FeedResult { result } => {
                         self.handle_feed_result(&account_id, result).await;
