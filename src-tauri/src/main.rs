@@ -36,6 +36,8 @@ struct ViewerCtx {
     fetch_result_sent: AtomicBool,
     shutting_down: AtomicBool,
     done: AtomicBool,
+    /// The window state last reported to the daemon (true = hidden).
+    reported_hidden: AtomicBool,
 }
 
 impl ViewerCtx {
@@ -216,6 +218,7 @@ fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
         fetch_result_sent: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
         done: AtomicBool::new(false),
+        reported_hidden: AtomicBool::new(false),
     });
 
     let ctx_setup = ctx.clone();
@@ -449,46 +452,72 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     }
 }
 
-/// A minimized window counts as hidden: report it to the daemon, which then
-/// starts the same grace timer as for a closed window and retires the viewer
-/// (and every WebView helper process) when it expires. Restoring the window
-/// from the taskbar before that reports it as shown and cancels the timer.
+/// Keeps the daemon's idea of the window state in step with the real window.
+/// A minimized or hidden window counts as hidden: the daemon then starts the
+/// grace timer and retires the viewer (and every WebView helper process) when
+/// it expires. A window that is visible and not minimized counts as shown,
+/// which cancels the timer, so an open window is never retired.
 ///
 /// No toolkit event reports minimize on every platform (tao has none on
 /// Windows, and GTK only through window-state changes), so the state is
-/// polled once a second. On Wayland most compositors do not report the
-/// minimized state at all; there only closing the window retires the viewer.
+/// polled once a second. A change is sent at once, and the current state is
+/// repeated every REPORT_REPEAT_SECS, so one lost or out-of-order message
+/// (for example a restore that raced a Show) cannot leave an open window in
+/// the grace timer. The daemon ignores a repeat that changes nothing. On
+/// Wayland most compositors do not report the minimized state at all; there
+/// only closing the window retires the viewer.
 fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
+    const REPORT_REPEAT_SECS: u32 = 15;
     thread::spawn(move || {
-        let mut was_minimized = false;
+        let mut since_report = 0u32;
         while !ctx.done.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_secs(1));
-            let Ok(minimized) = window.is_minimized() else {
+            let (Ok(minimized), Ok(visible)) = (window.is_minimized(), window.is_visible()) else {
                 continue;
             };
-            if minimized == was_minimized {
-                continue;
-            }
-            was_minimized = minimized;
-            // No cookie sync here: reading WebView2 cookies while the window
-            // is minimized can block this thread for good, and then the
-            // restore below would never be reported. The daemon still gets
-            // cookies from the periodic sync and before shutdown.
-            if minimized {
-                let _ = ctx.client.send(&IpcMessage::WindowHidden);
-            } else if window.is_visible().unwrap_or(false) {
-                let _ = ctx.client.send(&IpcMessage::WindowShown);
+            let hidden = minimized || !visible;
+            since_report += 1;
+            let changed = ctx.reported_hidden.load(Ordering::SeqCst) != hidden;
+            if changed || since_report >= REPORT_REPEAT_SECS {
+                since_report = 0;
+                report_window_state(&ctx, hidden);
             }
         }
     });
 }
 
-fn hide_window(window: &WebviewWindow, ctx: &ViewerCtx) {
-    let _ = window.hide();
-    let _ = ctx.client.send(&IpcMessage::WindowHidden);
-    send_cookie_sync(window, &ctx.client, &ctx.feed_url);
+fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
+    ctx.reported_hidden.store(hidden, Ordering::SeqCst);
+    let msg = if hidden {
+        IpcMessage::WindowHidden
+    } else {
+        IpcMessage::WindowShown
+    };
+    let _ = ctx.client.send(&msg);
 }
 
+fn hide_window(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
+    let _ = window.hide();
+    report_window_state(ctx, true);
+    sync_cookies_in_background(window, ctx);
+}
+
+/// Reads the WebView cookies on a new thread and sends them to the daemon.
+///
+/// Never call `send_cookie_sync` on the main thread: on Windows,
+/// `cookies_for_url` from an event handler (page load, close request) waits
+/// for a WebView2 callback that cannot run until the handler returns, so it
+/// never returns. Every later cookie read then queues behind it, which is why
+/// an open viewer never delivered cookies to the daemon, and why the
+/// Shutdown handler hung until the daemon killed the viewer.
+fn sync_cookies_in_background(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
+    let window = window.clone();
+    let ctx = ctx.clone();
+    thread::spawn(move || send_cookie_sync(&window, &ctx.client, &ctx.feed_url));
+}
+
+/// Blocking cookie read and send. Call only from a thread that is not the
+/// main thread (see `sync_cookies_in_background`).
 fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str) {
     let Ok(url) = Url::parse(feed_url) else {
         return;
@@ -522,7 +551,7 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
                 if !ctx.ready_sent.swap(true, Ordering::SeqCst) {
                     let _ = ctx.client.send(&IpcMessage::Ready);
                 }
-                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+                sync_cookies_in_background(&window, &ctx);
             }
         }
         ViewerMode::Fetch => {
@@ -531,17 +560,19 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
             }
             let host = url.host_str().unwrap_or("").to_string();
             if host != expected_host {
-                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
-                let _ = ctx.client.send(&IpcMessage::FeedResult {
-                    result: FeedResult::NeedLogin,
-                });
-                ctx.fetch_result_sent.store(true, Ordering::SeqCst);
-                let _ = ctx.client.send(&IpcMessage::Exiting {
-                    reason: "need_login".into(),
-                });
+                // Off the main thread: this runs inside the page-load handler.
                 let app = window.app_handle().clone();
-                let ctx_finish = ctx.clone();
-                thread::spawn(move || finish_viewer(&ctx_finish, &app));
+                thread::spawn(move || {
+                    send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+                    let _ = ctx.client.send(&IpcMessage::FeedResult {
+                        result: FeedResult::NeedLogin,
+                    });
+                    ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+                    let _ = ctx.client.send(&IpcMessage::Exiting {
+                        reason: "need_login".into(),
+                    });
+                    finish_viewer(&ctx, &app);
+                });
             } else {
                 spawn_feed_fetch(&ctx, &window, true);
             }
@@ -592,6 +623,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
+            report_window_state(ctx, false);
             if let Some(target) = url {
                 match decide_navigation(&target) {
                     NavDecision::InApp => {
@@ -605,11 +637,12 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                     NavDecision::Deny => {}
                 }
             }
-            let _ = ctx.client.send(&IpcMessage::WindowShown);
         }
+        // This runs on the IPC reader thread: never block it on a cookie
+        // read, or later messages (Show, Shutdown) are never handled.
         IpcMessage::SyncCookies => {
             if let Some(window) = ctx.window() {
-                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+                sync_cookies_in_background(&window, ctx);
             }
         }
         IpcMessage::FetchFeed => {
@@ -626,8 +659,16 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
             if ctx.shutting_down.swap(true, Ordering::SeqCst) {
                 return;
             }
+            // Give the final cookie sync at most 2 s, so a stuck cookie read
+            // cannot keep the viewer alive until the daemon kills it.
             if let Some(window) = ctx.window() {
-                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx_sync = ctx.clone();
+                thread::spawn(move || {
+                    send_cookie_sync(&window, &ctx_sync.client, &ctx_sync.feed_url);
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(2));
             }
             let _ = ctx.client.send(&IpcMessage::Exiting {
                 reason: "shutdown".into(),

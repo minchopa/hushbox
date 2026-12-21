@@ -8,6 +8,12 @@ use crate::jar::CookieJar;
 
 pub const HTTP_TIMEOUT_SECS: u64 = 15;
 pub const MAX_BACKOFF_SECS: u64 = 600;
+/// A WebView fallback (a hidden fetch viewer, or a fetch in the open viewer)
+/// costs a WebView2 process tree, so it starts at most this often, and the
+/// gap doubles after each fallback that did not bring plain HTTP polling
+/// back: 15 min, 30 min, then every 60 min.
+pub const FALLBACK_MIN_INTERVAL_SECS: u64 = 15 * 60;
+pub const FALLBACK_MAX_INTERVAL_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollState {
@@ -41,7 +47,22 @@ pub struct AccountRuntime {
     pub offline_failures: u32,
     pub fallback_failures: u32,
     pub last_fallback: Option<Instant>,
+    /// Fallbacks started since the last successful plain HTTP poll.
+    pub fallback_streak: u32,
     pub next_poll: Instant,
+}
+
+impl PollState {
+    /// Short name for the log (no counts, no mail data).
+    pub fn label(&self) -> &'static str {
+        match self {
+            PollState::NoCookies => "no_cookies",
+            PollState::Ok { .. } => "ok",
+            PollState::Offline { .. } => "offline",
+            PollState::Stale => "stale",
+            PollState::NeedLogin => "need_login",
+        }
+    }
 }
 
 impl AccountRuntime {
@@ -59,6 +80,7 @@ impl AccountRuntime {
             offline_failures: 0,
             fallback_failures: 0,
             last_fallback: None,
+            fallback_streak: 0,
             next_poll: Instant::now(),
         }
     }
@@ -80,15 +102,25 @@ impl AccountRuntime {
         now >= self.next_poll
     }
 
+    /// Minimum gap after the last fallback before the next one may start.
+    pub fn fallback_interval(&self) -> Duration {
+        let exp = self.fallback_streak.saturating_sub(1).min(6);
+        let secs = FALLBACK_MIN_INTERVAL_SECS
+            .saturating_mul(1 << exp)
+            .min(FALLBACK_MAX_INTERVAL_SECS);
+        Duration::from_secs(secs)
+    }
+
     pub fn fallback_allowed(&self, now: Instant) -> bool {
         match self.last_fallback {
             None => true,
-            Some(t) => now.duration_since(t) >= Duration::from_secs(15 * 60),
+            Some(t) => now.duration_since(t) >= self.fallback_interval(),
         }
     }
 
     pub fn begin_fallback(&mut self, now: Instant) {
         self.last_fallback = Some(now);
+        self.fallback_streak = self.fallback_streak.saturating_add(1);
     }
 
     pub fn on_fallback_success(&mut self, xml: &str) -> PollAction {
@@ -145,6 +177,7 @@ impl AccountRuntime {
         let classification = classify_feed_body(status, location, body);
         match classification {
             FeedClassification::Feed(feed) => {
+                self.fallback_streak = 0;
                 for header in set_cookies {
                     self.jar.apply_set_cookie(header);
                 }
@@ -152,7 +185,9 @@ impl AccountRuntime {
                 action = self.on_feed_ok(feed);
             }
             FeedClassification::NeedLogin => {
-                self.fallback_failures = 0;
+                // Do not reset fallback_failures here: a signed-out account
+                // gets NeedLogin on every HTTP poll, and a reset would keep
+                // it from ever reaching PollState::NeedLogin.
                 self.state = PollState::Stale;
                 if self.fallback_allowed(now) {
                     self.begin_fallback(now);
@@ -285,6 +320,47 @@ mod tests {
             rt.apply_http_response(401, None, "Unauthorized", &[], later),
             PollAction::RequestFallback
         );
+    }
+
+    #[test]
+    fn fallback_gap_doubles_until_http_works() {
+        let mut rt = rt();
+        let t0 = Instant::now();
+        let login = Some("https://accounts.google.com/ServiceLogin");
+        assert_eq!(rt.apply_http_response(302, login, "", &[], t0), PollAction::RequestFallback);
+        let t1 = t0 + Duration::from_secs(15 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], t1), PollAction::RequestFallback);
+        // Third one waits 30 min, the fourth 60 min, and the gap stays at 60.
+        let early = t1 + Duration::from_secs(29 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], early), PollAction::None);
+        let t2 = t1 + Duration::from_secs(30 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], t2), PollAction::RequestFallback);
+        let early = t2 + Duration::from_secs(59 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], early), PollAction::None);
+        let t3 = t2 + Duration::from_secs(60 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], t3), PollAction::RequestFallback);
+        assert_eq!(rt.fallback_interval(), Duration::from_secs(60 * 60));
+        // A working HTTP poll resets the gap to 15 min.
+        rt.apply_http_response(200, None, FEED_ONE, &[], t3);
+        assert_eq!(rt.fallback_streak, 0);
+        let t4 = t3 + Duration::from_secs(15 * 60);
+        assert_eq!(rt.apply_http_response(302, login, "", &[], t4), PollAction::RequestFallback);
+    }
+
+    #[test]
+    fn signed_out_account_reaches_need_login() {
+        // HTTP NeedLogin between fallbacks must not reset the failure count.
+        let mut rt = rt();
+        let mut now = Instant::now();
+        let login = Some("https://accounts.google.com/ServiceLogin");
+        let mut last = PollAction::None;
+        for _ in 0..3 {
+            assert_eq!(rt.apply_http_response(302, login, "", &[], now), PollAction::RequestFallback);
+            last = rt.on_fallback_need_login();
+            now += rt.fallback_interval();
+        }
+        assert_eq!(last, PollAction::NeedLogin);
+        assert_eq!(rt.state, PollState::NeedLogin);
     }
 
     #[test]

@@ -685,7 +685,10 @@ impl Daemon {
                         self.accounts[index].next_poll =
                             now_std + Duration::from_secs(poll_secs.max(1));
                         let id = self.accounts[index].id.clone();
-                        println!("[daemon] account={id} no_cookies_fallback=true");
+                        println!(
+                            "[daemon] account={id} no_cookies_fallback=true next_fallback_secs={}",
+                            self.accounts[index].fallback_interval().as_secs()
+                        );
                         self.request_fallback(id).await;
                     } else {
                         self.accounts[index].schedule_next(now_std);
@@ -697,6 +700,7 @@ impl Daemon {
             if !self.accounts[index].is_due(now_std) {
                 continue;
             }
+            let state_before = self.accounts[index].state.label();
             let cookie_header = self.accounts[index].jar.header();
             let feed_url = self.accounts[index].feed_url.clone();
             let action = match fetch_http_feed(&self.client, &feed_url, &cookie_header).await {
@@ -711,6 +715,13 @@ impl Daemon {
             };
             let next_now = StdInstant::now();
             self.accounts[index].schedule_next(next_now);
+            let state_after = self.accounts[index].state.label();
+            if state_after != state_before {
+                println!(
+                    "[daemon] account={} http_poll_state={state_before}->{state_after}",
+                    self.accounts[index].id
+                );
+            }
             self.handle_poll_action(index, action).await;
         }
 
@@ -737,7 +748,10 @@ impl Daemon {
                 self.mark_dirty();
             }
             PollAction::RequestFallback => {
-                println!("[daemon] account={id} fallback_requested=true");
+                println!(
+                    "[daemon] account={id} fallback_requested=true next_fallback_secs={}",
+                    self.accounts[index].fallback_interval().as_secs()
+                );
                 self.request_fallback(id).await;
             }
             PollAction::Offline => {
@@ -844,13 +858,21 @@ impl Daemon {
                     IpcMessage::CookieSync { cookies } => {
                         self.handle_cookie_sync(&account_id, cookies);
                     }
+                    // The viewer also repeats its current window state now and
+                    // then, so log only the messages that change the slot.
                     IpcMessage::WindowHidden => {
-                        println!("[daemon] window_hidden account={account_id}");
+                        let before = self.slot.clone();
                         self.dispatch_slot_event(SlotEvent::Hidden).await;
+                        if self.slot != before {
+                            println!("[daemon] window_hidden account={account_id}");
+                        }
                     }
                     IpcMessage::WindowShown => {
-                        println!("[daemon] window_shown account={account_id}");
+                        let before = self.slot.clone();
                         self.dispatch_slot_event(SlotEvent::Shown).await;
+                        if self.slot != before {
+                            println!("[daemon] window_shown account={account_id}");
+                        }
                     }
                     IpcMessage::FeedResult { result } => {
                         self.handle_feed_result(&account_id, result).await;
@@ -893,8 +915,9 @@ impl Daemon {
         };
         let non_empty = !cookies.is_empty();
         self.accounts[index].jar.replace(cookies);
+        // fallback_failures is not reset here: a signed-out profile still
+        // has Google cookies, so only a feed that parses counts as success.
         if non_empty {
-            self.accounts[index].fallback_failures = 0;
             if matches!(
                 self.accounts[index].state,
                 PollState::NoCookies | PollState::Stale | PollState::NeedLogin
@@ -917,9 +940,11 @@ impl Daemon {
         };
         let action = match result {
             hushbox_core::ipc::FeedResult::Ok { xml } => {
+                println!("[daemon] account={account_id} fetch_result=ok");
                 self.accounts[index].on_fallback_success(&xml)
             }
             hushbox_core::ipc::FeedResult::NeedLogin => {
+                println!("[daemon] account={account_id} fetch_result=need_login");
                 self.accounts[index].on_fallback_need_login()
             }
             hushbox_core::ipc::FeedResult::Error { kind } => {
