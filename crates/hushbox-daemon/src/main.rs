@@ -301,7 +301,6 @@ struct Daemon {
     spawn_deadline: Option<Instant>,
     fetch_deadline: Option<Instant>,
     shutdown_deadline: Option<Instant>,
-    pending_show_url: Option<String>,
     pending_fallback: Option<String>,
     /// Last logged discovery summary (logged again only when it changes).
     last_discovery: String,
@@ -409,7 +408,6 @@ async fn run(args: Args) -> Result<(), String> {
         spawn_deadline: None,
         fetch_deadline: None,
         shutdown_deadline: None,
-        pending_show_url: None,
         pending_fallback: None,
         last_discovery: String::new(),
         _mock_server: mock_server,
@@ -605,7 +603,6 @@ impl Daemon {
                         mode,
                         url,
                     } => {
-                        self.pending_show_url = url;
                         let mock_base = self._mock_server.as_ref().map(|s| s.session_base());
                         if let Some(base) = &mock_base {
                             let entry = format!("{base}/entry");
@@ -627,7 +624,15 @@ impl Daemon {
                             queue.push_back(SlotEvent::Exited);
                             continue;
                         }
-                        match viewer::spawn_viewer(&self.auth, &account_id, mode, mock_base.as_deref()).await {
+                        match viewer::spawn_viewer(
+                            &self.auth,
+                            &account_id,
+                            mode,
+                            url.as_deref(),
+                            mock_base.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(proc) => {
                                 println!(
                                     "[daemon] viewer_spawn account={account_id} mode={mode:?} pid={}",
@@ -662,15 +667,6 @@ impl Daemon {
             if matches!(self.slot, SlotState::Idle) {
                 if let Some(id) = self.pending_fallback.take() {
                     queue.push_back(SlotEvent::FallbackNeeded { account_id: id });
-                }
-            }
-            if matches!(self.slot, SlotState::Visible { .. }) {
-                if let Some(url) = self.pending_show_url.take() {
-                    self.send_to_viewer(IpcMessage::Show {
-                        account_id: None,
-                        url: Some(url),
-                    })
-                    .await;
                 }
             }
         }
@@ -1033,7 +1029,7 @@ impl Daemon {
             return;
         }
         let non_empty = !cookies.is_empty();
-        self.session.jar.replace(cookies);
+        self.session.replace_cookies(cookies);
         // fallback_failures is not reset here: a signed-out profile still
         // has Google cookies, so only a feed that parses counts as success.
         if non_empty {

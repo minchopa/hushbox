@@ -172,6 +172,16 @@ impl SessionRuntime {
         self.accounts.iter().find(|a| a.email == email)
     }
 
+    /// Replaces the shared session cookie jar and invalidates every cached
+    /// account-index mapping. Named opens stay refused until a fresh poll
+    /// verifies the mapping for the new session.
+    pub fn replace_cookies(&mut self, cookies: Vec<hushbox_core::cookie::CookieEntry>) {
+        self.jar.replace(cookies);
+        for account in self.accounts.iter_mut() {
+            account.seen = false;
+        }
+    }
+
     /// Resolves the current /mail/u/<index>/ of a named account, but only
     /// when the shared session still maps that email to the index verified in
     /// the current round. A stale (unseen), unknown or mismatched account is
@@ -736,5 +746,41 @@ mod tests {
         assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
         assert_eq!(resolved_url(&rt, A), None);
         assert_eq!(resolved_url(&rt, B), None);
+    }
+
+    #[test]
+    fn replaced_cookies_invalidate_mapping_until_reverified() {
+        use hushbox_core::cookie::{CookieEntry, SecretString};
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+        assert_eq!(rt.resolve_open_index(B), Ok(1));
+
+        // A cookie sync swaps the shared session; before the next poll no
+        // old account mapping may open a mailbox.
+        rt.replace_cookies(vec![CookieEntry {
+            name: "SID".into(),
+            value: SecretString::new("new-session".into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(resolved_url(&rt, B), None);
+
+        // The next verified round re-establishes only the real mapping.
+        round(&mut rt, &[Some(feed(B, &[2])), None], now);
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::UnknownAccount));
+        assert_eq!(rt.resolve_open_index(B), Ok(0));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(
+            resolved_url(&rt, B),
+            Some("https://mail.google.com/mail/u/0/".to_string())
+        );
     }
 }

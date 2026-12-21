@@ -1,7 +1,7 @@
 use crate::ipc::AuthState;
 use hushbox_core::cookie::SecretBytes;
 use hushbox_core::ipc::{ViewerMode, TOKEN_LEN};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -112,26 +112,32 @@ pub fn viewer_binary() -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-pub async fn spawn_viewer(
-    auth: &AuthState,
-    account_id: &str,
-    mode: ViewerMode,
-    mock_base: Option<&str>,
-) -> Result<ViewerProc, String> {
-    let binary = viewer_binary()?;
-    let mut token = [0u8; TOKEN_LEN];
-    getrandom::fill(&mut token).map_err(|e| format!("token rng: {e}"))?;
-    let secret = SecretBytes::new(token.to_vec());
-    auth.set(secret, account_id.to_string(), mode);
-
+fn viewer_args(mode: ViewerMode, account_id: &str, initial_url: Option<&str>) -> Vec<String> {
     let mode_arg = match mode {
         ViewerMode::View => "view",
         ViewerMode::Fetch => "fetch",
     };
-    let mut cmd = Command::new(&binary);
-    cmd.arg(mode_arg)
-        .arg("--account")
-        .arg(account_id)
+    let mut args = vec![
+        mode_arg.to_string(),
+        "--account".to_string(),
+        account_id.to_string(),
+    ];
+    if let Some(url) = initial_url {
+        args.push("--initial-url".to_string());
+        args.push(url.to_string());
+    }
+    args
+}
+
+fn viewer_command(
+    binary: &Path,
+    mode: ViewerMode,
+    account_id: &str,
+    initial_url: Option<&str>,
+    mock_base: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(viewer_args(mode, account_id, initial_url))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -148,6 +154,23 @@ pub async fn spawn_viewer(
     {
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
+    cmd
+}
+
+pub async fn spawn_viewer(
+    auth: &AuthState,
+    account_id: &str,
+    mode: ViewerMode,
+    initial_url: Option<&str>,
+    mock_base: Option<&str>,
+) -> Result<ViewerProc, String> {
+    let binary = viewer_binary()?;
+    let mut token = [0u8; TOKEN_LEN];
+    getrandom::fill(&mut token).map_err(|e| format!("token rng: {e}"))?;
+    let secret = SecretBytes::new(token.to_vec());
+    auth.set(secret, account_id.to_string(), mode);
+
+    let mut cmd = viewer_command(&binary, mode, account_id, initial_url, mock_base);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("viewer spawn: {e}"))?;
@@ -229,4 +252,32 @@ pub fn kill_proc(proc: &mut ViewerProc) {
         win_job::terminate(job);
     }
     let _ = proc.child.start_kill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arg_strings(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn viewer_args_pass_only_the_selected_initial_url() {
+        let selected = "https://mail.google.com/mail/u/2/";
+        let args = viewer_args(ViewerMode::View, "main", Some(selected));
+        assert_eq!(
+            arg_strings(&args),
+            vec!["view", "--account", "main", "--initial-url", selected]
+        );
+        assert!(!args.iter().any(|a| a.contains("/mail/u/0/")));
+        assert_eq!(
+            arg_strings(&viewer_args(ViewerMode::View, "main", None)),
+            vec!["view", "--account", "main"]
+        );
+        assert_eq!(
+            arg_strings(&viewer_args(ViewerMode::Fetch, "main", None)),
+            vec!["fetch", "--account", "main"]
+        );
+    }
 }
