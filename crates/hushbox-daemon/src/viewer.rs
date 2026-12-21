@@ -137,7 +137,7 @@ pub async fn spawn_viewer(
         .stderr(Stdio::null());
     if let Some(base) = mock_base {
         cmd.env("HUSHBOX_ENTRY_URL", format!("{base}/entry"));
-        cmd.env("HUSHBOX_FEED_URL", format!("{base}/feed/atom"));
+        cmd.env("HUSHBOX_FEED_URL", format!("{base}/u/0/feed/atom"));
     }
     #[cfg(unix)]
     {

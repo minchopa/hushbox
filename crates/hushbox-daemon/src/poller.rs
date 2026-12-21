@@ -1,4 +1,4 @@
-use hushbox_core::atom::parse_atom;
+use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
 use hushbox_core::service::GNOME_WEB_UA;
@@ -15,13 +15,27 @@ pub const MAX_BACKOFF_SECS: u64 = 600;
 pub const FALLBACK_MIN_INTERVAL_SECS: u64 = 15 * 60;
 pub const FALLBACK_MAX_INTERVAL_SECS: u64 = 60 * 60;
 
+/// State of the shared Google session (one cookie jar for every account).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollState {
     NoCookies,
-    Ok { unread: usize },
+    Ok,
     Offline { failures: u32 },
     Stale,
     NeedLogin,
+}
+
+impl PollState {
+    /// Short name for the log (no counts, no mail data).
+    pub fn label(&self) -> &'static str {
+        match self {
+            PollState::NoCookies => "no_cookies",
+            PollState::Ok => "ok",
+            PollState::Offline { .. } => "offline",
+            PollState::Stale => "stale",
+            PollState::NeedLogin => "need_login",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,16 +48,68 @@ pub enum PollAction {
     Offline,
 }
 
-pub struct AccountRuntime {
-    pub id: String,
-    pub name: String,
-    pub poll_secs: u64,
-    pub feed_url: String,
-    pub jar: CookieJar,
+/// One signed-in Google account: /mail/u/<index>/ in the shared session.
+/// The email (from the feed title) is the stable key; the index can change
+/// when another account signs out.
+pub struct MailAccount {
+    pub email: String,
+    pub index: u32,
     pub tracker: NewMailTracker,
-    pub state: PollState,
     pub unread: usize,
-    pub email: Option<String>,
+    /// Seen in the current discovery round.
+    seen: bool,
+}
+
+impl MailAccount {
+    pub fn new(email: String, index: u32) -> Self {
+        Self {
+            email,
+            index,
+            tracker: NewMailTracker::new(20),
+            unread: 0,
+            seen: true,
+        }
+    }
+
+    fn observe(&mut self, feed: &AtomFeed) -> PollAction {
+        self.unread = feed.entries.len();
+        match self.tracker.observe(&feed.entries) {
+            MailNotification::Baseline { count } => PollAction::Baseline { count },
+            MailNotification::None => PollAction::None,
+            MailNotification::New(titles) => PollAction::NewMail {
+                count: titles.len(),
+                preview_count: titles.len().min(3),
+            },
+            MailNotification::NewAtLeast { count, .. } => PollAction::NewMail {
+                count,
+                preview_count: 3,
+            },
+        }
+    }
+}
+
+/// Result of polling one /mail/u/<index>/feed/atom during discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeStep {
+    /// A feed for an account not seen yet in this round.
+    Account { index: u32, action: PollAction },
+    /// No more accounts: login page, an HTTP error, or an email already
+    /// seen (Gmail sends an index past the last account back to u/0).
+    /// A network failure is not an End: the caller then skips
+    /// `finish_discovery`, so no account is removed. The reason is for the
+    /// log: "repeat", "login" or "http_error".
+    End(&'static str),
+}
+
+/// The shared multi-login session: one cookie jar, one fallback and
+/// back-off state, and the accounts found at /mail/u/0, /mail/u/1, ...
+pub struct SessionRuntime {
+    pub poll_secs: u64,
+    /// Mock feed base for tests (`<base>/u/<n>/feed/atom`); None is Gmail.
+    pub feed_base: Option<String>,
+    pub jar: CookieJar,
+    pub state: PollState,
+    pub accounts: Vec<MailAccount>,
     pub offline_failures: u32,
     pub fallback_failures: u32,
     pub last_fallback: Option<Instant>,
@@ -52,37 +118,39 @@ pub struct AccountRuntime {
     pub next_poll: Instant,
 }
 
-impl PollState {
-    /// Short name for the log (no counts, no mail data).
-    pub fn label(&self) -> &'static str {
-        match self {
-            PollState::NoCookies => "no_cookies",
-            PollState::Ok { .. } => "ok",
-            PollState::Offline { .. } => "offline",
-            PollState::Stale => "stale",
-            PollState::NeedLogin => "need_login",
-        }
-    }
-}
-
-impl AccountRuntime {
-    pub fn new(id: String, name: String, poll_secs: u64, feed_url: String) -> Self {
+impl SessionRuntime {
+    pub fn new(poll_secs: u64, feed_base: Option<String>) -> Self {
         Self {
-            id,
-            name,
             poll_secs,
-            feed_url,
+            feed_base,
             jar: CookieJar::new(),
-            tracker: NewMailTracker::new(20),
             state: PollState::NoCookies,
-            unread: 0,
-            email: None,
+            accounts: Vec::new(),
             offline_failures: 0,
             fallback_failures: 0,
             last_fallback: None,
             fallback_streak: 0,
             next_poll: Instant::now(),
         }
+    }
+
+    pub fn feed_url(&self, index: u32) -> String {
+        match &self.feed_base {
+            Some(base) => format!("{base}/u/{index}/feed/atom"),
+            None => hushbox_core::service::feed_url_for(index),
+        }
+    }
+
+    /// Email of the account found at u/<index> in the current round.
+    pub fn email_at(&self, index: u32) -> Option<&str> {
+        self.accounts
+            .iter()
+            .find(|a| a.seen && a.index == index)
+            .map(|a| a.email.as_str())
+    }
+
+    pub fn account_by_email(&self, email: &str) -> Option<&MailAccount> {
+        self.accounts.iter().find(|a| a.email == email)
     }
 
     pub fn schedule_next(&mut self, now: Instant) {
@@ -123,11 +191,16 @@ impl AccountRuntime {
         self.fallback_streak = self.fallback_streak.saturating_add(1);
     }
 
+    /// The fetch viewer reads only u/0, the first account of the session.
     pub fn on_fallback_success(&mut self, xml: &str) -> PollAction {
         match parse_atom(xml) {
             Ok(feed) => {
-                self.fallback_failures = 0;
-                self.on_feed_ok(feed)
+                self.mark_session_ok();
+                self.start_round();
+                match self.observe(0, &feed) {
+                    Some(action) => action,
+                    None => PollAction::None,
+                }
             }
             Err(_) => self.on_fallback_failure(),
         }
@@ -148,62 +221,122 @@ impl AccountRuntime {
         }
     }
 
-    pub fn on_feed_ok(&mut self, feed: hushbox_core::atom::AtomFeed) -> PollAction {
+    fn mark_session_ok(&mut self) {
         self.offline_failures = 0;
         self.fallback_failures = 0;
-        self.unread = feed.entries.len();
-        self.state = PollState::Ok { unread: self.unread };
-        if let Some(title) = &feed.title {
-            if let Some(email) = hushbox_core::service::feed_title_email(title) {
-                self.email = Some(email);
+        self.state = PollState::Ok;
+    }
+
+    /// Records the feed of the account at `index`. Returns None when the
+    /// feed has no account email or its email was already seen at a lower
+    /// index in this round (see `ProbeStep::End`).
+    fn observe(&mut self, index: u32, feed: &AtomFeed) -> Option<PollAction> {
+        let email = feed
+            .title
+            .as_deref()
+            .and_then(hushbox_core::service::feed_title_email)?;
+        match self.accounts.iter_mut().find(|a| a.email == email) {
+            Some(account) => {
+                if account.seen {
+                    return None;
+                }
+                account.seen = true;
+                account.index = index;
+                Some(account.observe(feed))
             }
-        }
-        match self.tracker.observe(&feed.entries) {
-            MailNotification::Baseline { count } => PollAction::Baseline { count },
-            MailNotification::None => PollAction::None,
-            MailNotification::New(titles) => PollAction::NewMail {
-                count: titles.len(),
-                preview_count: titles.len().min(3),
-            },
-            MailNotification::NewAtLeast { count, .. } => PollAction::NewMail {
-                count,
-                preview_count: 3,
-            },
+            None => {
+                let mut account = MailAccount::new(email, index);
+                let action = account.observe(feed);
+                self.accounts.push(account);
+                Some(action)
+            }
         }
     }
 
-    pub fn apply_http_response(&mut self, status: u16, location: Option<&str>, body: &str, set_cookies: &[String], now: Instant) -> PollAction {
-        let mut action = PollAction::None;
-        let classification = classify_feed_body(status, location, body);
-        match classification {
+    /// Applies the HTTP response for u/0, which decides the session state.
+    /// Returns the account's notification action, or the session action
+    /// (fallback, offline) when u/0 gave no feed.
+    pub fn apply_session_response(
+        &mut self,
+        status: u16,
+        location: Option<&str>,
+        body: &str,
+        set_cookies: &[String],
+        now: Instant,
+    ) -> Result<PollAction, PollAction> {
+        match classify_feed_body(status, location, body) {
             FeedClassification::Feed(feed) => {
                 self.fallback_streak = 0;
-                for header in set_cookies {
-                    self.jar.apply_set_cookie(header);
-                }
-                self.jar.remove_expired();
-                action = self.on_feed_ok(feed);
+                self.apply_cookies(set_cookies);
+                self.mark_session_ok();
+                self.start_round();
+                Ok(self.observe(0, &feed).unwrap_or(PollAction::None))
             }
             FeedClassification::NeedLogin => {
-                // Do not reset fallback_failures here: a signed-out account
+                // Do not reset fallback_failures here: a signed-out session
                 // gets NeedLogin on every HTTP poll, and a reset would keep
                 // it from ever reaching PollState::NeedLogin.
                 self.state = PollState::Stale;
                 if self.fallback_allowed(now) {
                     self.begin_fallback(now);
-                    return PollAction::RequestFallback;
+                    return Err(PollAction::RequestFallback);
                 }
-                return PollAction::None;
+                Err(PollAction::None)
             }
-            FeedClassification::Error(_) => {
-                self.offline_failures = self.offline_failures.saturating_add(1);
-                self.state = PollState::Offline {
-                    failures: self.offline_failures,
-                };
-                return PollAction::Offline;
-            }
+            FeedClassification::Error(_) => Err(self.on_network_error()),
         }
-        action
+    }
+
+    /// Applies the HTTP response for u/<index>, index > 0.
+    pub fn apply_probe_response(
+        &mut self,
+        index: u32,
+        status: u16,
+        location: Option<&str>,
+        body: &str,
+        set_cookies: &[String],
+    ) -> ProbeStep {
+        match classify_feed_body(status, location, body) {
+            FeedClassification::Feed(feed) => {
+                self.apply_cookies(set_cookies);
+                match self.observe(index, &feed) {
+                    Some(action) => ProbeStep::Account { index, action },
+                    None => ProbeStep::End("repeat"),
+                }
+            }
+            FeedClassification::NeedLogin => ProbeStep::End("login"),
+            FeedClassification::Error(_) => ProbeStep::End("http_error"),
+        }
+    }
+
+    /// Ends a complete discovery round. An account not seen at u/0 ..
+    /// u/<n> was signed out in Gmail and is removed. Returns the removed
+    /// emails. After an incomplete round, do not call this: nothing is
+    /// removed and unseen accounts keep their last index.
+    pub fn finish_discovery(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.accounts.retain(|a| {
+            let keep = a.seen;
+            if !keep {
+                removed.push(a.email.clone());
+            }
+            keep
+        });
+        self.accounts.sort_by_key(|a| a.index);
+        removed
+    }
+
+    fn start_round(&mut self) {
+        for a in self.accounts.iter_mut() {
+            a.seen = false;
+        }
+    }
+
+    fn apply_cookies(&mut self, set_cookies: &[String]) {
+        for header in set_cookies {
+            self.jar.apply_set_cookie(header);
+        }
+        self.jar.remove_expired();
     }
 
     pub fn on_network_error(&mut self) -> PollAction {
@@ -269,37 +402,85 @@ pub fn build_http_client() -> Result<reqwest::Client, String> {
 mod tests {
     use super::*;
 
-    fn rt() -> AccountRuntime {
-        AccountRuntime::new(
-            "acct-1".into(),
-            "Personal".into(),
-            60,
-            "https://mail.google.com/mail/u/0/feed/atom".into(),
-        )
+    fn rt() -> SessionRuntime {
+        SessionRuntime::new(60, None)
     }
 
-    const FEED_ONE: &str = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for test@example.invalid</title><entry><id>tag:1</id><title>One</title></entry></feed>"#;
-    const FEED_TWO: &str = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for test@example.invalid</title><entry><id>tag:1</id><title>One</title></entry><entry><id>tag:2</id><title>Two</title></entry></feed>"#;
+    fn feed(email: &str, ids: &[u32]) -> String {
+        let mut entries = String::new();
+        for id in ids {
+            entries.push_str(&format!("<entry><id>tag:{id}</id><title>M{id}</title></entry>"));
+        }
+        format!(r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for {email}</title>{entries}</feed>"#)
+    }
+
+    const A: &str = "a@example.invalid";
+    const B: &str = "b@example.invalid";
+    const C: &str = "c@example.invalid";
+    const LOGIN: Option<&str> = Some("https://accounts.google.com/ServiceLogin");
+
+    /// One discovery round over the given feeds for u/0, u/1, ...; None is
+    /// a login redirect. Returns the actions per index and whether the
+    /// round was complete.
+    fn round(rt: &mut SessionRuntime, feeds: &[Option<String>], now: Instant) -> Vec<PollAction> {
+        let mut out = Vec::new();
+        match &feeds[0] {
+            Some(body) => out.push(rt.apply_session_response(200, None, body, &[], now).unwrap()),
+            None => {
+                out.push(rt.apply_session_response(302, LOGIN, "", &[], now).unwrap_err());
+                return out;
+            }
+        }
+        for (i, f) in feeds.iter().enumerate().skip(1) {
+            let step = match f {
+                Some(body) => rt.apply_probe_response(i as u32, 200, None, body, &[]),
+                None => rt.apply_probe_response(i as u32, 302, LOGIN, "", &[]),
+            };
+            match step {
+                ProbeStep::Account { action, .. } => out.push(action),
+                _ => break,
+            }
+        }
+        rt.finish_discovery();
+        out
+    }
 
     #[test]
-    fn first_poll_baseline_then_new_mail() {
+    fn discovers_accounts_and_notifies_each() {
         let mut rt = rt();
         let now = Instant::now();
-        assert_eq!(
-            rt.apply_http_response(200, None, FEED_ONE, &[], now),
-            PollAction::Baseline { count: 1 }
-        );
-        assert_eq!(rt.state, PollState::Ok { unread: 1 });
-        assert_eq!(rt.email.as_deref(), Some("test@example.invalid"));
-        assert_eq!(
-            rt.apply_http_response(200, None, FEED_TWO, &[], now),
-            PollAction::NewMail { count: 1, preview_count: 1 }
-        );
-        assert_eq!(rt.unread, 2);
-        assert_eq!(
-            rt.apply_http_response(200, None, FEED_TWO, &[], now),
-            PollAction::None
-        );
+        // Gmail sends an index past the last account back to u/0's feed.
+        let acts = round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[7])), Some(feed(A, &[1]))], now);
+        assert_eq!(acts, vec![PollAction::Baseline { count: 1 }, PollAction::Baseline { count: 1 }]);
+        assert_eq!(rt.state, PollState::Ok);
+        assert_eq!(rt.accounts.len(), 2);
+        assert_eq!(rt.account_by_email(B).unwrap().index, 1);
+        let acts = round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[7, 8])), None], now);
+        assert_eq!(acts, vec![PollAction::None, PollAction::NewMail { count: 1, preview_count: 1 }]);
+        assert_eq!(rt.account_by_email(B).unwrap().unread, 2);
+    }
+
+    #[test]
+    fn signed_out_account_is_removed_and_indexes_follow() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), Some(feed(C, &[3])), None], now);
+        assert_eq!(rt.accounts.len(), 3);
+        // A signs out: B and C move down one index.
+        round(&mut rt, &[Some(feed(B, &[2])), Some(feed(C, &[3])), Some(feed(B, &[2]))], now);
+        let emails: Vec<_> = rt.accounts.iter().map(|a| (a.email.as_str(), a.index)).collect();
+        assert_eq!(emails, vec![(B, 0), (C, 1)]);
+    }
+
+    #[test]
+    fn incomplete_round_removes_nothing() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        rt.apply_session_response(200, None, &feed(A, &[1]), &[], now).unwrap();
+        // u/1 failed on the network: no finish_discovery call.
+        assert_eq!(rt.accounts.len(), 2);
+        assert_eq!(rt.account_by_email(B).unwrap().index, 1);
     }
 
     #[test]
@@ -307,18 +488,15 @@ mod tests {
         let mut rt = rt();
         let now = Instant::now();
         assert_eq!(
-            rt.apply_http_response(302, Some("https://accounts.google.com/ServiceLogin"), "", &[], now),
-            PollAction::RequestFallback
+            rt.apply_session_response(302, LOGIN, "", &[], now),
+            Err(PollAction::RequestFallback)
         );
         assert_eq!(rt.state, PollState::Stale);
-        assert_eq!(
-            rt.apply_http_response(302, Some("https://accounts.google.com/ServiceLogin"), "", &[], now),
-            PollAction::None
-        );
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], now), Err(PollAction::None));
         let later = now + Duration::from_secs(15 * 60);
         assert_eq!(
-            rt.apply_http_response(401, None, "Unauthorized", &[], later),
-            PollAction::RequestFallback
+            rt.apply_session_response(401, None, "Unauthorized", &[], later),
+            Err(PollAction::RequestFallback)
         );
     }
 
@@ -326,36 +504,39 @@ mod tests {
     fn fallback_gap_doubles_until_http_works() {
         let mut rt = rt();
         let t0 = Instant::now();
-        let login = Some("https://accounts.google.com/ServiceLogin");
-        assert_eq!(rt.apply_http_response(302, login, "", &[], t0), PollAction::RequestFallback);
+        let fb = Err(PollAction::RequestFallback);
+        let wait = Err(PollAction::None);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], t0), fb);
         let t1 = t0 + Duration::from_secs(15 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], t1), PollAction::RequestFallback);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], t1), fb);
         // Third one waits 30 min, the fourth 60 min, and the gap stays at 60.
         let early = t1 + Duration::from_secs(29 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], early), PollAction::None);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], early), wait);
         let t2 = t1 + Duration::from_secs(30 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], t2), PollAction::RequestFallback);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], t2), fb);
         let early = t2 + Duration::from_secs(59 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], early), PollAction::None);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], early), wait);
         let t3 = t2 + Duration::from_secs(60 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], t3), PollAction::RequestFallback);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], t3), fb);
         assert_eq!(rt.fallback_interval(), Duration::from_secs(60 * 60));
         // A working HTTP poll resets the gap to 15 min.
-        rt.apply_http_response(200, None, FEED_ONE, &[], t3);
+        rt.apply_session_response(200, None, &feed(A, &[1]), &[], t3).unwrap();
         assert_eq!(rt.fallback_streak, 0);
         let t4 = t3 + Duration::from_secs(15 * 60);
-        assert_eq!(rt.apply_http_response(302, login, "", &[], t4), PollAction::RequestFallback);
+        assert_eq!(rt.apply_session_response(302, LOGIN, "", &[], t4), fb);
     }
 
     #[test]
-    fn signed_out_account_reaches_need_login() {
+    fn signed_out_session_reaches_need_login() {
         // HTTP NeedLogin between fallbacks must not reset the failure count.
         let mut rt = rt();
         let mut now = Instant::now();
-        let login = Some("https://accounts.google.com/ServiceLogin");
         let mut last = PollAction::None;
         for _ in 0..3 {
-            assert_eq!(rt.apply_http_response(302, login, "", &[], now), PollAction::RequestFallback);
+            assert_eq!(
+                rt.apply_session_response(302, LOGIN, "", &[], now),
+                Err(PollAction::RequestFallback)
+            );
             last = rt.on_fallback_need_login();
             now += rt.fallback_interval();
         }
@@ -375,9 +556,12 @@ mod tests {
     #[test]
     fn fallback_success_resets_failures_and_notifies() {
         let mut rt = rt();
-        assert_eq!(rt.on_fallback_success(FEED_ONE), PollAction::Baseline { count: 1 });
+        assert_eq!(rt.on_fallback_success(&feed(A, &[1])), PollAction::Baseline { count: 1 });
         assert_eq!(rt.fallback_failures, 0);
-        assert_eq!(rt.on_fallback_success(FEED_TWO), PollAction::NewMail { count: 1, preview_count: 1 });
+        assert_eq!(
+            rt.on_fallback_success(&feed(A, &[1, 2])),
+            PollAction::NewMail { count: 1, preview_count: 1 }
+        );
     }
 
     #[test]
@@ -396,27 +580,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_server_http_poll_and_cookie_fallback() {
+    async fn mock_server_discovers_accounts_with_cookie() {
         use crate::mock::MockFeedServer;
         use hushbox_core::cookie::{CookieEntry, SecretString};
-        let server = MockFeedServer::start(&["acct-test"]).unwrap();
+        let server = MockFeedServer::start(&["acct-a", "acct-b"]).unwrap();
         let client = build_http_client().unwrap();
-        let mut rt = AccountRuntime::new(
-            "acct-test".into(),
-            "Test".into(),
-            60,
-            server.feed_url("acct-test"),
-        );
-        let resp = fetch_http_feed(&client, &rt.feed_url, "").await.unwrap();
+        let mut rt = SessionRuntime::new(60, Some(server.session_base()));
+        let resp = fetch_http_feed(&client, &rt.feed_url(0), "").await.unwrap();
         assert_eq!(resp.status, 401);
-        let action = rt.apply_http_response(
-            resp.status,
-            resp.location.as_deref(),
-            &resp.body,
-            &resp.set_cookies,
-            Instant::now(),
+        assert_eq!(
+            rt.apply_session_response(resp.status, resp.location.as_deref(), &resp.body, &resp.set_cookies, Instant::now()),
+            Err(PollAction::RequestFallback)
         );
-        assert_eq!(action, PollAction::RequestFallback);
 
         rt.jar.replace(vec![CookieEntry {
             name: "SID".into(),
@@ -427,46 +602,35 @@ mod tests {
             http_only: true,
             expires: None,
         }]);
-        let resp = fetch_http_feed(&client, &rt.feed_url, &rt.jar.header())
-            .await
-            .unwrap();
-        assert_eq!(resp.status, 200);
+        let resp = fetch_http_feed(&client, &rt.feed_url(0), &rt.jar.header()).await.unwrap();
         assert_eq!(
-            rt.apply_http_response(
-                resp.status,
-                resp.location.as_deref(),
-                &resp.body,
-                &resp.set_cookies,
-                Instant::now(),
-            ),
-            PollAction::Baseline { count: 1 }
+            rt.apply_session_response(resp.status, resp.location.as_deref(), &resp.body, &resp.set_cookies, Instant::now()),
+            Ok(PollAction::Baseline { count: 1 })
         );
-        let resp = fetch_http_feed(&client, &rt.feed_url, &rt.jar.header())
-            .await
-            .unwrap();
-        assert_eq!(
-            rt.apply_http_response(
-                resp.status,
-                resp.location.as_deref(),
-                &resp.body,
-                &resp.set_cookies,
-                Instant::now(),
-            ),
-            PollAction::NewMail { count: 1, preview_count: 1 }
-        );
+        let mut index = 1;
+        loop {
+            let resp = fetch_http_feed(&client, &rt.feed_url(index), &rt.jar.header()).await.unwrap();
+            match rt.apply_probe_response(index, resp.status, resp.location.as_deref(), &resp.body, &resp.set_cookies) {
+                ProbeStep::Account { .. } => index += 1,
+                _ => break,
+            }
+        }
+        assert_eq!(index, 2);
+        assert!(rt.finish_discovery().is_empty());
+        assert_eq!(rt.accounts.len(), 2);
     }
 
     #[test]
     fn set_cookie_updates_in_memory_jar() {
         let mut rt = rt();
-        let action = rt.apply_http_response(
+        let action = rt.apply_session_response(
             200,
             None,
-            FEED_ONE,
+            &feed(A, &[1]),
             &["SID=rotated; Domain=.google.com; Path=/; Secure".to_string()],
             Instant::now(),
         );
-        assert_eq!(action, PollAction::Baseline { count: 1 });
+        assert_eq!(action, Ok(PollAction::Baseline { count: 1 }));
         assert_eq!(rt.jar.header(), "SID=rotated");
     }
 }

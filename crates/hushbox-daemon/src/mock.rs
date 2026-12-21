@@ -7,15 +7,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Local HTTP mock used by `hushbox-daemon --mock` (M0) and integration tests.
-/// Each account serves an Atom feed: first request has 1 entry, every later
-/// request has 2 entries (one unseen id) so the second poll exercises the
-/// new-mail notification path without any real account.
+/// It plays one multi-login session: account N of the list is served at
+/// `/mock/session/u/N/feed/atom`, and an index past the last account gets a
+/// login redirect. Each feed has 1 entry on its first request and 2 entries
+/// (one unseen id) after that, so the second poll exercises the new-mail
+/// notification path without any real account.
 pub struct MockFeedServer {
     port: u16,
     stop: Arc<AtomicBool>,
 }
 
 struct MockState {
+    accounts: Vec<String>,
     counts: HashMap<String, usize>,
 }
 
@@ -32,6 +35,7 @@ impl MockFeedServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let state = Arc::new(Mutex::new(MockState {
+            accounts: accounts.iter().map(|a| a.to_string()).collect(),
             counts: accounts
                 .iter()
                 .map(|a| (a.to_string(), 0usize))
@@ -52,19 +56,9 @@ impl MockFeedServer {
         Ok(Self { port, stop })
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn feed_url(&self, account_id: &str) -> String {
-        format!(
-            "http://127.0.0.1:{}/mock/{}/feed/atom",
-            self.port, account_id
-        )
-    }
-
-    pub fn base_url(&self, account_id: &str) -> String {
-        format!("http://127.0.0.1:{}/mock/{}", self.port, account_id)
+    /// Base of the mock session: `<base>/entry`, `<base>/u/<n>/feed/atom`.
+    pub fn session_base(&self) -> String {
+        format!("http://127.0.0.1:{}/mock/session", self.port)
     }
 }
 
@@ -107,9 +101,17 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
     let has_valid_cookie = cookie
         .split(';')
         .any(|p| p.trim() == "SID=mock-session-token");
+    // /mock/session/entry or /mock/session/u/<n>/feed/atom
     let segments: Vec<&str> = path.split('/').collect();
-    let account = segments.get(2).copied().unwrap_or("unknown");
-    let kind = segments.get(3).copied().unwrap_or("");
+    let kind = match segments.get(3).copied() {
+        Some("u") => segments.get(5).copied().unwrap_or(""),
+        other => other.unwrap_or(""),
+    };
+    let index: Option<usize> = segments.get(4).and_then(|s| s.parse().ok());
+    let account = {
+        let st = state.lock().unwrap();
+        index.and_then(|i| st.accounts.get(i).cloned())
+    };
     if kind == "entry" {
         let html = "<!doctype html><html><head><title>Mock Gmail</title></head><body><h1>Mock Gmail</h1></body></html>";
         let response = format!(
@@ -143,6 +145,13 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
         let _ = stream.flush();
         return;
     }
+    let Some(account) = account else {
+        let response = "HTTP/1.1 302 Found\r\nLocation: https://accounts.google.com/ServiceLogin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    };
+    let account = account.as_str();
     let count = {
         let mut st = state.lock().unwrap();
         let entry = st.counts.entry(account.to_string()).or_insert(0);

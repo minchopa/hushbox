@@ -27,7 +27,9 @@ pub struct Config {
     pub poll_secs: u64,
     #[serde(default = "default_grace_secs")]
     pub grace_secs: u64,
-    #[serde(default)]
+    /// Per-account profiles of versions before the shared session. Read
+    /// once for the migration, then dropped from the file.
+    #[serde(default, skip_serializing)]
     pub accounts: Vec<AccountConfig>,
 }
 
@@ -135,7 +137,8 @@ mod tests {
         };
         cfg.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded, cfg);
+        // Legacy per-account entries are read but never written back.
+        assert_eq!(loaded, Config { accounts: Vec::new(), ..cfg.clone() });
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("cookie"));
         assert!(!text.contains("token"));

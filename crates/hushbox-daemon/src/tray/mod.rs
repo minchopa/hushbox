@@ -4,31 +4,29 @@ pub type TrayCommandSender = tokio::sync::mpsc::UnboundedSender<TrayCommand>;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
+    /// Opens the account with this email (its /mail/u/N/ in the one
+    /// viewer). An empty or unknown email opens Gmail as it is.
     Open(String),
-    OpenUrl { account_id: String, url: String },
     CheckNow,
-    AddAccount,
-    DeleteAccountRequest(String),
-    DeleteAccountConfirm,
-    DeleteAccountCancel,
     Quit,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct AccountUi {
-    pub id: String,
-    pub name: String,
+    /// The account email: the label in the tray and the id of its item.
+    pub email: String,
     pub unread: usize,
-    pub need_login: bool,
-    pub offline: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct UiState {
+    /// Accounts signed in to the shared Google session, in u/N order.
     pub accounts: Vec<AccountUi>,
     pub status: String,
     pub has_unread: bool,
-    pub pending_delete: Option<String>,
+    /// The shared session needs a new sign-in.
+    pub need_login: bool,
+    pub offline: bool,
 }
 
 pub type SharedUiState = Arc<Mutex<UiState>>;
@@ -62,9 +60,9 @@ impl Badge {
 
 impl UiState {
     pub fn badge(&self) -> Badge {
-        if self.accounts.iter().any(|a| a.need_login) {
+        if self.need_login {
             Badge::Login
-        } else if self.accounts.iter().any(|a| a.offline) {
+        } else if self.offline {
             Badge::Offline
         } else if self.has_unread {
             Badge::Unread
@@ -202,9 +200,9 @@ mod tests {
         assert_eq!(ui.badge(), Badge::Normal);
         ui.has_unread = true;
         assert_eq!(ui.badge(), Badge::Unread);
-        ui.accounts.push(AccountUi { offline: true, ..Default::default() });
+        ui.offline = true;
         assert_eq!(ui.badge(), Badge::Offline);
-        ui.accounts.push(AccountUi { need_login: true, ..Default::default() });
+        ui.need_login = true;
         assert_eq!(ui.badge(), Badge::Login);
     }
 }

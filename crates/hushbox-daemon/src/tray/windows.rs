@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetSystemMetrics, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -19,16 +19,11 @@ pub fn run_tray_thread(
     let handler_tx = cmd_tx.clone();
     let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let id = event.id.0.clone();
-        let cmd = if let Some(account) = id.strip_prefix("open:") {
-            Some(TrayCommand::Open(account.to_string()))
-        } else if let Some(account) = id.strip_prefix("del:") {
-            Some(TrayCommand::DeleteAccountRequest(account.to_string()))
+        let cmd = if let Some(email) = id.strip_prefix("open:") {
+            Some(TrayCommand::Open(email.to_string()))
         } else {
             match id.as_str() {
                 "check" => Some(TrayCommand::CheckNow),
-                "add" => Some(TrayCommand::AddAccount),
-                "confirm" => Some(TrayCommand::DeleteAccountConfirm),
-                "cancel" => Some(TrayCommand::DeleteAccountCancel),
                 "quit" => Some(TrayCommand::Quit),
                 _ => None,
             }
@@ -100,62 +95,35 @@ pub fn run_tray_thread(
 fn signature(ui: &UiState) -> String {
     let mut out = String::new();
     for a in &ui.accounts {
-        out.push_str(&format!("{}|{}|{}|{};", a.id, a.name, a.unread, a.need_login));
+        out.push_str(&format!("{}|{};", a.email, a.unread));
     }
     out.push_str(&format!(
-        "status={}|unread={}|pending={:?}",
-        ui.status, ui.has_unread, ui.pending_delete
+        "status={}|unread={}|login={}",
+        ui.status, ui.has_unread, ui.need_login
     ));
     out
 }
 
 fn build_menu(ui: &UiState) -> Result<Menu, String> {
+    type Accel = tray_icon::menu::accelerator::Accelerator;
     let menu = Menu::new();
+    // One item per signed-in account; it opens that account's inbox in the
+    // one viewer. Accounts are added and removed in Gmail's own account
+    // menu, so the tray has no add or delete items.
     for account in &ui.accounts {
-        let label = if account.need_login {
-            format!("{} ({} · 재로그인 필요)", account.name, account.unread)
-        } else {
-            format!("{} ({})", account.name, account.unread)
-        };
-        let open = MenuItem::with_id(
-            format!("open:{}", account.id),
-            "열기",
-            true,
-            None::<tray_icon::menu::accelerator::Accelerator>,
-        );
-        let delete = MenuItem::with_id(
-            format!("del:{}", account.id),
-            "삭제",
-            true,
-            None::<tray_icon::menu::accelerator::Accelerator>,
-        );
-        let submenu = Submenu::with_items(label, true, &[&open, &delete])
-            .map_err(|e| format!("submenu: {e}"))?;
-        menu.append(&submenu).map_err(|e| format!("menu: {e}"))?;
+        let label = format!("{} ({})", account.email, account.unread);
+        let open = MenuItem::with_id(format!("open:{}", account.email), label, true, None::<Accel>);
+        menu.append(&open).map_err(|e| format!("menu: {e}"))?;
     }
-    if let Some(pending_id) = &ui.pending_delete {
-        if let Some(account) = ui.accounts.iter().find(|a| &a.id == pending_id) {
-            let sep = PredefinedMenuItem::separator();
-            menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
-            let confirm = MenuItem::with_id(
-                "confirm",
-                format!("정말 삭제: {} (확인)", account.name),
-                true,
-                None::<tray_icon::menu::accelerator::Accelerator>,
-            );
-            let cancel = MenuItem::with_id("cancel", "삭제 취소", true, None::<tray_icon::menu::accelerator::Accelerator>);
-            menu.append(&confirm).map_err(|e| format!("menu: {e}"))?;
-            menu.append(&cancel).map_err(|e| format!("menu: {e}"))?;
-        }
+    if ui.accounts.is_empty() || ui.need_login {
+        let label = if ui.need_login { "Gmail 열기 (로그인 필요)" } else { "Gmail 열기" };
+        let open = MenuItem::with_id("open:", label, true, None::<Accel>);
+        menu.append(&open).map_err(|e| format!("menu: {e}"))?;
     }
-    if !ui.accounts.is_empty() || ui.pending_delete.is_some() {
-        let sep = PredefinedMenuItem::separator();
-        menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
-    }
+    let sep = PredefinedMenuItem::separator();
+    menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
     let check = MenuItem::with_id("check", "지금 확인", true, None::<tray_icon::menu::accelerator::Accelerator>);
-    let add = MenuItem::with_id("add", "계정 추가", true, None::<tray_icon::menu::accelerator::Accelerator>);
     menu.append(&check).map_err(|e| format!("menu: {e}"))?;
-    menu.append(&add).map_err(|e| format!("menu: {e}"))?;
     let sep = PredefinedMenuItem::separator();
     menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
     let status_text = if ui.status.is_empty() {

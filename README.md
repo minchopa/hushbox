@@ -6,8 +6,8 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 
 ## Features
 
-- Multi-account support with isolated per-account WebView profiles.
-- System tray for opening accounts, checking mail now, adding or removing accounts, and quitting.
+- Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
+- System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages stay in the app; other links are validated and opened in the system browser.
 - Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
@@ -28,11 +28,12 @@ src-tauri               hushbox-viewer (Tauri v2): the WebView child process.
                         window is closed or the daemon goes away.
 ```
 
-The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one viewer exists at a time; switching accounts stops the current viewer and starts a new one. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
+The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one viewer exists at a time; switching accounts navigates that viewer to the other account's `/mail/u/N/`. The daemon finds the signed-in accounts by reading `/mail/u/0/feed/atom`, `/mail/u/1/feed/atom`, ... until Gmail repeats an account or asks for sign-in, and drops an account that no longer appears. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
 
 ## Security model and known limitations
 
-- Each account uses its own WebView profile directory. On Linux the directory is `0700`; on Windows it inherits the default per-user ACL of `%APPDATA%`.
+- All accounts share one WebView profile directory (`profiles/main`). On Linux the directory is `0700`; on Windows it inherits the default per-user ACL of `%APPDATA%`.
+- Trade-off of the shared session: accounts are no longer isolated from each other. One cookie store (and one in-memory jar in the daemon) holds the sessions of every signed-in account, so a leak of that profile or jar exposes all of them, as with multi-login in an ordinary browser. In return, adding and switching accounts uses Google's standard flow. If accounts must be isolated, use separate OS user accounts.
 - On Linux, the daemon IPC socket is `0600` inside a `0700` runtime directory, and peers are verified with `SO_PEERCRED` to match the current user.
 - On Windows, the named pipe is named after the user SID, uses a current-user-only DACL, is created as the first instance, and rejects remote clients. Clients check that the process serving the pipe runs as the same user before sending anything.
 - The daemon authenticates the viewer with a random 32-byte token passed over stdin, not through argv or environment variables.
@@ -100,7 +101,7 @@ Linux desktop launcher: install `packaging/linux/hushbox.desktop` into your appl
 ### Files and runtime paths
 
 - Config: `~/.config/hushbox/config.toml` (`%APPDATA%\hushbox\config.toml` on Windows)
-- Profiles: `~/.local/share/hushbox/profiles/<account-id>/` (`%APPDATA%\hushbox\profiles\<account-id>\` on Windows)
+- Profile: `~/.local/share/hushbox/profiles/main/` (`%APPDATA%\hushbox\profiles\main\` on Windows). Upgrading from per-account profiles copies the first account's profile to `main` (that account stays signed in), moves every old profile to `profiles/old/`, and needs one sign-in through Gmail's "Add another account" for each other account.
 - Windows daemon log: release builds have no console, so the daemon writes `daemon.log` in its data directory (`%APPDATA%\hushbox`)
 - Linux socket: `$XDG_RUNTIME_DIR/hushbox/daemon.sock`
 - Windows pipe: `\\.\pipe\hushbox-<user SID>`

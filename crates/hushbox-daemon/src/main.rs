@@ -11,11 +11,12 @@ mod slot;
 mod tray;
 mod viewer;
 
-use hushbox_core::config::{AccountConfig, Config};
+use hushbox_core::config::Config;
 use hushbox_core::cookie::{CookieEntry, SecretString};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::paths::AppPaths;
-use poller::{build_http_client, fetch_http_feed, AccountRuntime, PollAction, PollState};
+use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
+use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
 use slot::{SlotAction, SlotEvent, SlotState};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -195,6 +196,79 @@ fn main() {
     }
 }
 
+/// Moves a pre-shared-session install to the one shared profile.
+///
+/// Before, each account had its own WebView profile (profiles/<id>). The
+/// first listed account's profile is copied to profiles/main, so that
+/// account stays signed in. A second Google sign-in cannot be merged into
+/// another profile's cookies, so every other account is added again once,
+/// in Gmail's own "Add another account" menu. All old profile folders are
+/// moved to profiles/old/ (never deleted). Runs once: it does nothing when
+/// profiles/main exists or the config has no legacy accounts.
+fn migrate_legacy_profiles(paths: &AppPaths, cfg: &mut Config) {
+    if cfg.accounts.is_empty() {
+        return;
+    }
+    let Ok(main_dir) = paths.profile_dir(SESSION_PROFILE_ID) else {
+        return;
+    };
+    let old_dir = paths.profiles_dir.join("old");
+    if !main_dir.exists() {
+        let first = cfg
+            .accounts
+            .iter()
+            .filter_map(|a| paths.profile_dir(&a.id).ok())
+            .find(|d| d.is_dir());
+        if let Some(src) = first {
+            match copy_dir(&src, &main_dir) {
+                Ok(()) => println!("[daemon] migrate copied_first_profile=true"),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&main_dir);
+                    println!("[daemon] migrate copy_failed error={e}");
+                    return;
+                }
+            }
+        }
+    }
+    if hushbox_core::paths::ensure_dir_0700(&old_dir).is_err() {
+        println!("[daemon] migrate old_dir_failed");
+        return;
+    }
+    let mut moved = 0;
+    for account in &cfg.accounts {
+        let Ok(src) = paths.profile_dir(&account.id) else {
+            continue;
+        };
+        if !src.is_dir() {
+            continue;
+        }
+        match std::fs::rename(&src, old_dir.join(&account.id)) {
+            Ok(()) => moved += 1,
+            Err(e) => println!("[daemon] migrate move_failed error={e}"),
+        }
+    }
+    cfg.accounts.clear();
+    if let Err(e) = cfg.save(&paths.config_file) {
+        println!("[daemon] config_save_failed error={e}");
+    }
+    println!("[daemon] migrate done moved_to_old={moved}");
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn slot_event_label(ev: &SlotEvent) -> &'static str {
     match ev {
         SlotEvent::OpenRequest { .. } => "open_request",
@@ -215,7 +289,7 @@ fn slot_event_label(ev: &SlotEvent) -> &'static str {
 struct Daemon {
     paths: AppPaths,
     config: Config,
-    accounts: Vec<AccountRuntime>,
+    session: SessionRuntime,
     ui_state: SharedUiState,
     tray: Option<TrayHandle>,
     cmd_tx: TrayCommandSender,
@@ -229,7 +303,8 @@ struct Daemon {
     shutdown_deadline: Option<Instant>,
     pending_show_url: Option<String>,
     pending_fallback: Option<String>,
-    pending_delete: Option<String>,
+    /// Last logged discovery summary (logged again only when it changes).
+    last_discovery: String,
     _mock_server: Option<mock::MockFeedServer>,
     dirty: bool,
     quitting: bool,
@@ -257,75 +332,45 @@ async fn run(args: Args) -> Result<(), String> {
         let config = Config {
             poll_secs: 2,
             grace_secs: args.grace_secs.unwrap_or(180),
-            accounts: vec![
-                AccountConfig {
-                    id: "acct-mock1".into(),
-                    name: "Mock One".into(),
-                    poll_secs: Some(2),
-                },
-                AccountConfig {
-                    id: "acct-mock2".into(),
-                    name: "Mock Two".into(),
-                    poll_secs: Some(2),
-                },
-            ],
+            accounts: Vec::new(),
         };
         (config, Some(server))
     } else {
         let mut cfg = Config::load(&paths.config_file)?;
+        migrate_legacy_profiles(&paths, &mut cfg);
         if let Some(g) = args.grace_secs {
             cfg.grace_secs = g;
         }
         (cfg, None)
     };
 
-    let mut accounts: Vec<AccountRuntime> = Vec::new();
-    for cfg in &config.accounts {
-        paths.ensure_profile_dir(&cfg.id)?;
-        let feed_url = match &mock_server {
-            Some(server) => {
-                let url = server.feed_url(&cfg.id);
-                if !hushbox_core::service::is_loopback_http_url(&url) {
-                    return Err("mock feed URL must be loopback http".into());
-                }
-                url
+    paths.ensure_profile_dir(SESSION_PROFILE_ID)?;
+    let feed_base = match &mock_server {
+        Some(server) => {
+            let base = server.session_base();
+            if !hushbox_core::service::is_loopback_http_url(&base) {
+                return Err("mock feed URL must be loopback http".into());
             }
-            None => hushbox_core::service::FEED_URL.to_string(),
-        };
-        let mut rt = AccountRuntime::new(
-            cfg.id.clone(),
-            cfg.name.clone(),
-            config.account_poll_secs(cfg),
-            feed_url,
-        );
-        if mock_server.is_some() && !args.mock_nocookies {
-            rt.jar.replace(vec![CookieEntry {
-                name: "SID".into(),
-                value: SecretString::new("mock-session-token".into()),
-                domain: Some(".google.com".into()),
-                path: Some("/".into()),
-                secure: true,
-                http_only: true,
-                expires: None,
-            }]);
+            Some(base)
         }
-        accounts.push(rt);
+        None => None,
+    };
+    let mut session = SessionRuntime::new(config.poll_secs, feed_base);
+    if mock_server.is_some() && !args.mock_nocookies {
+        session.jar.replace(vec![CookieEntry {
+            name: "SID".into(),
+            value: SecretString::new("mock-session-token".into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
     }
 
     let ui_state: SharedUiState = Arc::new(Mutex::new(UiState {
-        accounts: accounts
-            .iter()
-            .map(|a| AccountUi {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                unread: 0,
-                need_login: false,
-                offline: false,
-            })
-            .collect(),
         status: "절전 중".into(),
-        has_unread: false,
-        pending_delete: None,
+        ..Default::default()
     }));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
     let tray = match TrayHandle::spawn(ui_state.clone(), cmd_tx.clone()).await {
@@ -352,7 +397,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mut daemon = Daemon {
         paths,
         config,
-        accounts,
+        session,
         ui_state,
         tray,
         cmd_tx,
@@ -366,7 +411,7 @@ async fn run(args: Args) -> Result<(), String> {
         shutdown_deadline: None,
         pending_show_url: None,
         pending_fallback: None,
-        pending_delete: None,
+        last_discovery: String::new(),
         _mock_server: mock_server,
         dirty: true,
         quitting: false,
@@ -374,9 +419,9 @@ async fn run(args: Args) -> Result<(), String> {
 
     let _ = std::io::stdout().flush();
     println!(
-        "[daemon] ready pid={} accounts={} poll_secs={} grace_secs={} mock={} mock_nocookies={}",
+        "[daemon] ready pid={} session={} poll_secs={} grace_secs={} mock={} mock_nocookies={}",
         std::process::id(),
-        daemon.accounts.len(),
+        SESSION_PROFILE_ID,
         daemon.config.poll_secs,
         daemon.config.grace_secs,
         args.mock,
@@ -385,17 +430,7 @@ async fn run(args: Args) -> Result<(), String> {
     let _ = std::io::stdout().flush();
 
     if args.show {
-        let target = args.show_account.clone().or_else(|| daemon.accounts.first().map(|a| a.id.clone()));
-        if let Some(id) = target {
-            if daemon.account_index(&id).is_some() {
-                daemon
-                    .dispatch_slot_event(SlotEvent::OpenRequest {
-                        account_id: id,
-                        url: None,
-                    })
-                    .await;
-            }
-        }
+        daemon.open_account("").await;
     }
 
     let tick_ms = 200;
@@ -430,8 +465,20 @@ impl Daemon {
         self.dirty = true;
     }
 
-    fn account_index(&self, id: &str) -> Option<usize> {
-        self.accounts.iter().position(|a| a.id == id)
+    /// Opens the account with this email at its /mail/u/N/ in the one
+    /// viewer. An empty or unknown email opens Gmail as it is (u/0 when the
+    /// viewer starts). Switching accounts navigates the open viewer.
+    async fn open_account(&mut self, email: &str) {
+        let url = self
+            .session
+            .account_by_email(email)
+            .filter(|_| self._mock_server.is_none())
+            .map(|a| mail_url_for(a.index));
+        self.dispatch_slot_event(SlotEvent::OpenRequest {
+            account_id: SESSION_PROFILE_ID.to_string(),
+            url,
+        })
+        .await;
     }
 
     async fn update_ui(&mut self) {
@@ -444,19 +491,18 @@ impl Daemon {
                 return;
             };
             ui.accounts = self
+                .session
                 .accounts
                 .iter()
                 .map(|a| AccountUi {
-                    id: a.id.clone(),
-                    name: a.name.clone(),
+                    email: a.email.clone(),
                     unread: a.unread,
-                    need_login: a.state == PollState::NeedLogin,
-                    offline: matches!(a.state, PollState::Offline { .. }),
                 })
                 .collect();
-            ui.has_unread = self.accounts.iter().any(|a| a.unread > 0);
-            ui.pending_delete = self.pending_delete.clone();
-            ui.status = if self.accounts.iter().any(|a| a.state == PollState::NeedLogin) {
+            ui.has_unread = self.session.accounts.iter().any(|a| a.unread > 0);
+            ui.need_login = self.session.state == PollState::NeedLogin;
+            ui.offline = matches!(self.session.state, PollState::Offline { .. });
+            ui.status = if ui.need_login {
                 "재로그인 필요".into()
             } else {
                 match &self.slot {
@@ -545,7 +591,7 @@ impl Daemon {
                         url,
                     } => {
                         self.pending_show_url = url;
-                        let mock_base = self._mock_server.as_ref().map(|s| s.base_url(&account_id));
+                        let mock_base = self._mock_server.as_ref().map(|s| s.session_base());
                         if let Some(base) = &mock_base {
                             let entry = format!("{base}/entry");
                             let feed = format!("{base}/feed/atom");
@@ -600,9 +646,7 @@ impl Daemon {
             self.mark_dirty();
             if matches!(self.slot, SlotState::Idle) {
                 if let Some(id) = self.pending_fallback.take() {
-                    if self.account_index(&id).is_some() {
-                        queue.push_back(SlotEvent::FallbackNeeded { account_id: id });
-                    }
+                    queue.push_back(SlotEvent::FallbackNeeded { account_id: id });
                 }
             }
             if matches!(self.slot, SlotState::Visible { .. }) {
@@ -697,99 +741,154 @@ impl Daemon {
             self.dispatch_slot_event(SlotEvent::ShutdownDeadline).await;
         }
 
-        // Polling and fallback checks.
-        let count = self.accounts.len();
-        for index in 0..count {
-            let now_std = StdInstant::now();
-            if self.accounts[index].state == PollState::NeedLogin {
-                continue;
-            }
-            if self.accounts[index].jar.is_empty() {
-                let now_tokio = Instant::now();
-                if self.accounts[index].is_due(now_std) {
-                    if self.accounts[index].fallback_allowed(now_std) {
-                        self.accounts[index].begin_fallback(now_std);
-                        let poll_secs = self.accounts[index].poll_secs;
-                        self.accounts[index].next_poll =
-                            now_std + Duration::from_secs(poll_secs.max(1));
-                        let id = self.accounts[index].id.clone();
-                        println!(
-                            "[daemon] account={id} no_cookies_fallback=true next_fallback_secs={}",
-                            self.accounts[index].fallback_interval().as_secs()
-                        );
-                        self.request_fallback(id).await;
-                    } else {
-                        self.accounts[index].schedule_next(now_std);
-                    }
-                }
-                let _ = now_tokio;
-                continue;
-            }
-            if !self.accounts[index].is_due(now_std) {
-                continue;
-            }
-            let state_before = self.accounts[index].state.label();
-            let cookie_header = self.accounts[index].jar.header();
-            let feed_url = self.accounts[index].feed_url.clone();
-            let action = match fetch_http_feed(&self.client, &feed_url, &cookie_header).await {
-                Ok(resp) => self.accounts[index].apply_http_response(
-                    resp.status,
-                    resp.location.as_deref(),
-                    &resp.body,
-                    &resp.set_cookies,
-                    now_std,
-                ),
-                Err(_) => self.accounts[index].on_network_error(),
-            };
-            let next_now = StdInstant::now();
-            self.accounts[index].schedule_next(next_now);
-            let state_after = self.accounts[index].state.label();
-            if state_after != state_before {
-                println!(
-                    "[daemon] account={} http_poll_state={state_before}->{state_after}",
-                    self.accounts[index].id
-                );
-            }
-            self.handle_poll_action(index, action).await;
-        }
-
+        self.poll_session().await;
         self.update_ui().await;
     }
 
-    async fn handle_poll_action(&mut self, index: usize, action: PollAction) {
-        let id = self.accounts[index].id.clone();
-        let name = self.accounts[index].name.clone();
+    /// One poll round of the shared session: u/0 decides the session state
+    /// (cookies, fallback, offline); u/1, u/2, ... are probed until Gmail
+    /// has no more accounts. A complete round also drops accounts that were
+    /// signed out in Gmail.
+    async fn poll_session(&mut self) {
+        let now_std = StdInstant::now();
+        if self.session.state == PollState::NeedLogin || !self.session.is_due(now_std) {
+            return;
+        }
+        if self.session.jar.is_empty() {
+            if self.session.fallback_allowed(now_std) {
+                self.session.begin_fallback(now_std);
+                let poll_secs = self.session.poll_secs;
+                self.session.next_poll = now_std + Duration::from_secs(poll_secs.max(1));
+                println!(
+                    "[daemon] session no_cookies_fallback=true next_fallback_secs={}",
+                    self.session.fallback_interval().as_secs()
+                );
+                self.request_fallback().await;
+            } else {
+                self.session.schedule_next(now_std);
+            }
+            return;
+        }
+        let state_before = self.session.state.label();
+        let accounts_before: Vec<String> =
+            self.session.accounts.iter().map(|a| a.email.clone()).collect();
+        let first = match fetch_http_feed(&self.client, &self.session.feed_url(0), &self.session.jar.header()).await {
+            Ok(resp) => self.session.apply_session_response(
+                resp.status,
+                resp.location.as_deref(),
+                &resp.body,
+                &resp.set_cookies,
+                now_std,
+            ),
+            Err(_) => Err(self.session.on_network_error()),
+        };
+        match first {
+            Ok(action) => {
+                self.handle_account_action(0, action).await;
+                let mut complete = true;
+                let mut end = "max";
+                let mut index = 1;
+                while index < MAX_ACCOUNTS {
+                    let url = self.session.feed_url(index);
+                    let step = match fetch_http_feed(&self.client, &url, &self.session.jar.header()).await {
+                        Ok(resp) => self.session.apply_probe_response(
+                            index,
+                            resp.status,
+                            resp.location.as_deref(),
+                            &resp.body,
+                            &resp.set_cookies,
+                        ),
+                        Err(_) => {
+                            complete = false;
+                            end = "network";
+                            break;
+                        }
+                    };
+                    match step {
+                        ProbeStep::Account { action, .. } => {
+                            self.handle_account_action(index, action).await;
+                            index += 1;
+                        }
+                        ProbeStep::End(reason) => {
+                            end = reason;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    for _ in self.session.finish_discovery() {
+                        println!("[daemon] account_signed_out");
+                    }
+                }
+                let accounts_after: Vec<String> =
+                    self.session.accounts.iter().map(|a| a.email.clone()).collect();
+                let summary = format!(
+                    "accounts={} probed_until=u/{index} end={end}",
+                    accounts_after.len()
+                );
+                if accounts_after != accounts_before || summary != self.last_discovery {
+                    println!("[daemon] {summary}");
+                    self.last_discovery = summary;
+                    self.mark_dirty();
+                }
+            }
+            Err(action) => self.handle_session_action(action).await,
+        }
+        self.session.schedule_next(StdInstant::now());
+        let state_after = self.session.state.label();
+        if state_after != state_before {
+            println!("[daemon] session http_poll_state={state_before}->{state_after}");
+            self.mark_dirty();
+        }
+    }
+
+    /// Notification for the account at u/<index>. Logs name the index only,
+    /// never the email.
+    async fn handle_account_action(&mut self, index: u32, action: PollAction) {
+        let Some(email) = self.session.email_at(index).map(|e| e.to_string()) else {
+            return;
+        };
         match action {
-            PollAction::None => {}
             PollAction::Baseline { count } => {
-                println!("[daemon] account={id} baseline_entries={count}");
+                println!("[daemon] account=u/{index} baseline_entries={count}");
                 self.mark_dirty();
             }
             PollAction::NewMail { count, .. } => {
-                let notified = notify::notify_new_mail(&id, &name, count, self.cmd_tx.clone());
-                println!("[daemon] account={id} new_mail={count} notified={notified}");
+                let notified = notify::notify_new_mail(&email, &email, count, self.cmd_tx.clone());
+                println!("[daemon] account=u/{index} new_mail={count} notified={notified}");
                 self.mark_dirty();
             }
+            PollAction::None => {
+                self.mark_dirty();
+            }
+            other => self.handle_session_action(other).await,
+        }
+    }
+
+    async fn handle_session_action(&mut self, action: PollAction) {
+        match action {
+            PollAction::None | PollAction::Baseline { .. } | PollAction::NewMail { .. } => {}
             PollAction::NeedLogin => {
-                let notified = notify::notify_need_login(&id, &name, self.cmd_tx.clone());
-                println!("[daemon] account={id} need_login notified={notified}");
+                let notified = notify::notify_need_login("", "Gmail", self.cmd_tx.clone());
+                println!("[daemon] session need_login notified={notified}");
                 self.mark_dirty();
             }
             PollAction::RequestFallback => {
                 println!(
-                    "[daemon] account={id} fallback_requested=true next_fallback_secs={}",
-                    self.accounts[index].fallback_interval().as_secs()
+                    "[daemon] session fallback_requested=true next_fallback_secs={}",
+                    self.session.fallback_interval().as_secs()
                 );
-                self.request_fallback(id).await;
+                self.request_fallback().await;
             }
             PollAction::Offline => {
-                println!("[daemon] account={id} offline=true");
+                println!("[daemon] session offline=true");
                 self.mark_dirty();
             }
         }
     }
 
-    async fn request_fallback(&mut self, account_id: String) {
+    async fn request_fallback(&mut self) {
+        let account_id = SESSION_PROFILE_ID.to_string();
         match self.slot.clone() {
             SlotState::Idle => {
                 self.dispatch_slot_event(SlotEvent::FallbackNeeded { account_id })
@@ -800,7 +899,7 @@ impl Daemon {
             {
                 self.send_to_viewer(IpcMessage::SyncCookies).await;
                 self.send_to_viewer(IpcMessage::FetchFeed).await;
-                println!("[daemon] account={account_id} fallback_via_visible_viewer=true");
+                println!("[daemon] session fallback_via_visible_viewer=true");
             }
             _ => {
                 if self.pending_fallback.is_none() {
@@ -813,27 +912,9 @@ impl Daemon {
     async fn handle_ipc(&mut self, ev: ipc::IpcEvent) {
         match ev {
             ipc::IpcEvent::ClientShow { account_id } => {
-                let id = match account_id {
-                    Some(id) => {
-                        if self.account_index(&id).is_some() {
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    }
-                    None => self
-                        .slot
-                        .active_account()
-                        .map(|s| s.to_string())
-                        .or_else(|| self.accounts.first().map(|a| a.id.clone())),
-                };
-                if let Some(id) = id {
-                    self.dispatch_slot_event(SlotEvent::OpenRequest {
-                        account_id: id,
-                        url: None,
-                    })
-                    .await;
-                }
+                // A second start may name an account email (--account).
+                let email = account_id.unwrap_or_default();
+                self.open_account(&email).await;
             }
             ipc::IpcEvent::ViewerHello {
                 conn_id,
@@ -929,51 +1010,62 @@ impl Daemon {
         self.update_ui().await;
     }
 
+    /// Cookies from the shared profile. Every sync also starts a poll round
+    /// soon, so an account added in Gmail's own menu (the viewer syncs on
+    /// each page load) shows in the tray within seconds.
     fn handle_cookie_sync(&mut self, account_id: &str, cookies: Vec<CookieEntry>) {
-        let Some(index) = self.account_index(account_id) else {
+        if account_id != SESSION_PROFILE_ID {
             return;
-        };
+        }
         let non_empty = !cookies.is_empty();
-        self.accounts[index].jar.replace(cookies);
+        self.session.jar.replace(cookies);
         // fallback_failures is not reset here: a signed-out profile still
         // has Google cookies, so only a feed that parses counts as success.
         if non_empty {
             if matches!(
-                self.accounts[index].state,
+                self.session.state,
                 PollState::NoCookies | PollState::Stale | PollState::NeedLogin
             ) {
-                self.accounts[index].state = PollState::NoCookies;
-                self.accounts[index].next_poll = StdInstant::now();
+                self.session.state = PollState::NoCookies;
+            }
+            let soon = StdInstant::now() + Duration::from_secs(2);
+            if self.session.next_poll > soon {
+                self.session.next_poll = soon;
             }
         }
         println!(
-            "[daemon] account={account_id} cookie_sync count={} empty={}",
-            self.accounts[index].jar.len(),
+            "[daemon] session cookie_sync count={} empty={}",
+            self.session.jar.len(),
             !non_empty
         );
         self.mark_dirty();
     }
 
     async fn handle_feed_result(&mut self, account_id: &str, result: hushbox_core::ipc::FeedResult) {
-        let Some(index) = self.account_index(account_id) else {
+        if account_id != SESSION_PROFILE_ID {
             return;
-        };
+        }
         let action = match result {
             hushbox_core::ipc::FeedResult::Ok { xml } => {
-                println!("[daemon] account={account_id} fetch_result=ok");
-                self.accounts[index].on_fallback_success(&xml)
+                println!("[daemon] session fetch_result=ok");
+                self.session.on_fallback_success(&xml)
             }
             hushbox_core::ipc::FeedResult::NeedLogin => {
-                println!("[daemon] account={account_id} fetch_result=need_login");
-                self.accounts[index].on_fallback_need_login()
+                println!("[daemon] session fetch_result=need_login");
+                self.session.on_fallback_need_login()
             }
             hushbox_core::ipc::FeedResult::Error { kind } => {
-                println!("[daemon] account={account_id} fetch_error={kind}");
-                self.accounts[index].on_fallback_need_login()
+                println!("[daemon] session fetch_error={kind}");
+                self.session.on_fallback_need_login()
             }
         };
-        self.accounts[index].schedule_next(StdInstant::now());
-        self.handle_poll_action(index, action).await;
+        self.session.schedule_next(StdInstant::now());
+        match action {
+            PollAction::Baseline { .. } | PollAction::NewMail { .. } | PollAction::None => {
+                self.handle_account_action(0, action).await
+            }
+            other => self.handle_session_action(other).await,
+        }
     }
 
     async fn handle_tray(&mut self, cmd: TrayCommand) {
@@ -981,51 +1073,14 @@ impl Daemon {
             TrayCommand::Quit => {
                 self.request_quit().await;
             }
-            TrayCommand::Open(id) => {
-                if self.account_index(&id).is_some() {
-                    self.dispatch_slot_event(SlotEvent::OpenRequest {
-                        account_id: id,
-                        url: None,
-                    })
-                    .await;
-                }
-            }
-            TrayCommand::OpenUrl { account_id, url } => {
-                if self.account_index(&account_id).is_some() {
-                    self.dispatch_slot_event(SlotEvent::OpenRequest {
-                        account_id,
-                        url: Some(url),
-                    })
-                    .await;
-                }
+            TrayCommand::Open(email) => {
+                self.open_account(&email).await;
             }
             TrayCommand::CheckNow => {
-                let now = StdInstant::now();
-                for account in self.accounts.iter_mut() {
-                    if account.state != PollState::NeedLogin {
-                        account.next_poll = now;
-                    }
+                if self.session.state != PollState::NeedLogin {
+                    self.session.next_poll = StdInstant::now();
                 }
                 println!("[daemon] check_now");
-            }
-            TrayCommand::AddAccount => {
-                self.add_account().await;
-            }
-            TrayCommand::DeleteAccountRequest(id) => {
-                if self.account_index(&id).is_some() {
-                    self.pending_delete = Some(id);
-                    self.mark_dirty();
-                }
-            }
-            TrayCommand::DeleteAccountConfirm => {
-                if let Some(id) = self.pending_delete.take() {
-                    self.delete_account(&id).await;
-                }
-                self.mark_dirty();
-            }
-            TrayCommand::DeleteAccountCancel => {
-                self.pending_delete = None;
-                self.mark_dirty();
             }
         }
         self.update_ui().await;
@@ -1042,76 +1097,6 @@ impl Daemon {
             })
             .await;
         }
-    }
-
-    async fn add_account(&mut self) {
-        let rand = getrandom::u32().unwrap_or(0);
-        let id = format!("acct-{:08x}", rand);
-        let name = format!("Hushbox {}", self.accounts.len() + 1);
-        if let Err(e) = self.paths.ensure_profile_dir(&id) {
-            println!("[daemon] add_account_failed error={e}");
-            return;
-        }
-        let cfg = AccountConfig {
-            id: id.clone(),
-            name: name.clone(),
-            poll_secs: None,
-        };
-        let poll_secs = self.config.poll_secs;
-        self.config.accounts.push(cfg);
-        if let Err(e) = self.config.save(&self.paths.config_file) {
-            println!("[daemon] config_save_failed error={e}");
-        }
-        self.accounts.push(AccountRuntime::new(
-            id.clone(),
-            name,
-            poll_secs,
-            hushbox_core::service::FEED_URL.to_string(),
-        ));
-        println!("[daemon] account_added account={id}");
-        self.mark_dirty();
-        self.dispatch_slot_event(SlotEvent::OpenRequest {
-            account_id: id,
-            url: None,
-        })
-        .await;
-    }
-
-    async fn delete_account(&mut self, id: &str) {
-        let Some(index) = self.account_index(id) else {
-            return;
-        };
-        if matches!(
-            &self.slot,
-            SlotState::Visible { account_id }
-                | SlotState::Grace { account_id }
-                | SlotState::Spawning { account_id, .. }
-                | SlotState::Fetching { account_id }
-                | SlotState::Stopping { account_id, .. }
-                if account_id == id
-        ) {
-            self.send_to_viewer(IpcMessage::Shutdown {
-                deadline_ms: slot::SHUTDOWN_DEADLINE_MS,
-            })
-            .await;
-            self.retire_viewer(false).await;
-            self.dispatch_slot_event(SlotEvent::Exited).await;
-        }
-        if self.pending_fallback.as_deref() == Some(id) {
-            self.pending_fallback = None;
-        }
-        self.accounts.remove(index);
-        self.config.accounts.retain(|a| a.id != id);
-        if let Err(e) = self.config.save(&self.paths.config_file) {
-            println!("[daemon] config_save_failed error={e}");
-        }
-        if let Ok(dir) = self.paths.profile_dir(id) {
-            if dir.starts_with(&self.paths.profiles_dir) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-        println!("[daemon] account_deleted account={id}");
-        self.mark_dirty();
     }
 
     async fn shutdown_all(&mut self) {

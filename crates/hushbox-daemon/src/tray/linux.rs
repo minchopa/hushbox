@@ -51,73 +51,36 @@ impl Tray for LinuxTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         let snap = self.snapshot();
-        if let Some(account) = snap.accounts.first() {
-            let _ = self.cmd_tx.send(TrayCommand::Open(account.id.clone()));
-        }
+        let email = snap.accounts.first().map(|a| a.email.clone()).unwrap_or_default();
+        let _ = self.cmd_tx.send(TrayCommand::Open(email));
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let snap = self.snapshot();
         let mut items: Vec<MenuItem<Self>> = Vec::new();
-        let mut pending_name: Option<String> = None;
-        for account in snap.accounts {
-            let label = if account.need_login {
-                format!("{} ({} · 재로그인 필요)", account.name, account.unread)
-            } else {
-                format!("{} ({})", account.name, account.unread)
-            };
-            if snap.pending_delete.as_deref() == Some(account.id.as_str()) {
-                pending_name = Some(account.name.clone());
-            }
-            let tx_open = self.cmd_tx.clone();
-            let open_id = account.id.clone();
-            let tx_del = self.cmd_tx.clone();
-            let del_id = account.id.clone();
-            items.push(
-                ksni::menu::SubMenu {
-                    label,
-                    submenu: vec![
-                        StandardItem {
-                            label: "열기".into(),
-                            activate: Box::new(move |_this: &mut Self| {
-                                let _ = tx_open.send(TrayCommand::Open(open_id.clone()));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                        StandardItem {
-                            label: "삭제".into(),
-                            activate: Box::new(move |_this: &mut Self| {
-                                let _ = tx_del.send(TrayCommand::DeleteAccountRequest(del_id.clone()));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    ],
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        if let Some(name) = pending_name {
-            items.push(MenuItem::Separator);
+        // One item per signed-in account; accounts are added and removed in
+        // Gmail's own account menu, so there are no add or delete items.
+        for account in &snap.accounts {
             let tx = self.cmd_tx.clone();
+            let email = account.email.clone();
             items.push(
                 StandardItem {
-                    label: format!("정말 삭제: {name} (확인)"),
+                    label: format!("{} ({})", account.email, account.unread),
                     activate: Box::new(move |_this: &mut Self| {
-                        let _ = tx.send(TrayCommand::DeleteAccountConfirm);
+                        let _ = tx.send(TrayCommand::Open(email.clone()));
                     }),
                     ..Default::default()
                 }
                 .into(),
             );
+        }
+        if snap.accounts.is_empty() || snap.need_login {
             let tx = self.cmd_tx.clone();
             items.push(
                 StandardItem {
-                    label: "삭제 취소".into(),
+                    label: if snap.need_login { "Gmail 열기 (로그인 필요)".into() } else { "Gmail 열기".into() },
                     activate: Box::new(move |_this: &mut Self| {
-                        let _ = tx.send(TrayCommand::DeleteAccountCancel);
+                        let _ = tx.send(TrayCommand::Open(String::new()));
                     }),
                     ..Default::default()
                 }
@@ -133,17 +96,6 @@ impl Tray for LinuxTray {
                 label: "지금 확인".into(),
                 activate: Box::new(move |_this: &mut Self| {
                     let _ = tx.send(TrayCommand::CheckNow);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        let tx = self.cmd_tx.clone();
-        items.push(
-            StandardItem {
-                label: "계정 추가".into(),
-                activate: Box::new(move |_this: &mut Self| {
-                    let _ = tx.send(TrayCommand::AddAccount);
                 }),
                 ..Default::default()
             }

@@ -2,6 +2,21 @@ pub const PROTO_VERSION: u8 = 1;
 pub const FEED_URL: &str = "https://mail.google.com/mail/u/0/feed/atom";
 pub const GMAIL_ENTRY_URL: &str = "https://mail.google.com/mail/u/0/";
 pub const COOKIE_SCOPE_URL: &str = FEED_URL;
+/// Profile id of the one shared WebView profile. It holds a Google
+/// multi-login session: every signed-in account is /mail/u/<index>/ in it.
+pub const SESSION_PROFILE_ID: &str = "main";
+/// Most signed-in accounts the daemon probes (u/0 .. u/MAX_ACCOUNTS-1).
+pub const MAX_ACCOUNTS: u32 = 10;
+
+/// Atom feed of the account at multi-login index `index`.
+pub fn feed_url_for(index: u32) -> String {
+    format!("https://mail.google.com/mail/u/{index}/feed/atom")
+}
+
+/// Gmail inbox of the account at multi-login index `index`.
+pub fn mail_url_for(index: u32) -> String {
+    format!("https://mail.google.com/mail/u/{index}/")
+}
 /// Windows AppUserModelID that toasts from the daemon and the viewer carry.
 /// The daemon registers it under HKCU with the app name and icon.
 pub const WINDOWS_APP_ID: &str = "Hushbox.Daemon";
