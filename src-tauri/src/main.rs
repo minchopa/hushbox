@@ -612,7 +612,6 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
                 // Off the main thread: this runs inside the page-load handler.
                 let app = window.app_handle().clone();
                 thread::spawn(move || {
-                    send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
                     let _ = ctx.client.send(&IpcMessage::FeedResult {
                         result: FeedResult::NeedLogin,
                     });
@@ -633,7 +632,6 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
     let ctx = ctx.clone();
     let window = window.clone();
     thread::spawn(move || {
-        send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
         let feed_url = ctx.feed_url.clone();
         let result = match webview_js::fetch_feed_via_webview(&window, &feed_url) {
             Ok((status, text)) => match classify_fetched_body(status, &text) {
@@ -648,8 +646,12 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
             },
         };
         let result = hushbox_core::ipc::bounded_feed_result(result);
+        let ok = matches!(result, FeedResult::Ok { .. });
         let _ = ctx.client.send(&IpcMessage::FeedResult { result });
         ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+        if ok {
+            send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+        }
         if exit_after {
             let _ = ctx.client.send(&IpcMessage::Exiting {
                 reason: "fetch_done".into(),
