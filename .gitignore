@@ -1,0 +1,14 @@
+target/
+src-tauri/target/
+src-tauri/gen/
+profiles/
+*.log
+.env*
+secrets*
+*.pem
+*.p12
+*.jks
+*.keystore
+local.properties
+*.key
+credentials*

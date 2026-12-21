@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hushbox
+Comment=Lightweight webmail tray client (two-process Rust daemon + WebView)
+Exec=hushbox-daemon --show
+Icon=mail-message-new
+Terminal=false
+Categories=Network;Email;
+StartupNotify=false
+X-GNOME-Autostart-enabled=false

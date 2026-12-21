@@ -1,0 +1,180 @@
+# DESIGN.md — Hushbox v2 (순수 Rust 데몬 + WebView 자식 분리)
+
+- **개정일**: 2026-12-17 (v1 2026-12-16 대체)
+- **상태**: v0.1 구현 기준 문서. 2-프로세스 구조를 채택한다.
+- **근거**: 단일 Tauri 프로세스는 창 destroy 후에도 174~214MB가 남았다(GTK/Mesa 상주, WebKitNetworkProcess 잔류). 프로세스를 끝내는 것 말고는 이 메모리를 돌려받을 방법이 없다.
+- **표기**: "검증 필요"는 아직 실측하지 않은 가정이다. 데몬 메모리 수치는 전부 목표이며 M0에서 처음 측정한다.
+
+## 0. 판정 요약
+1. 바이너리를 둘로 나눈다. 상주하는 `hushbox-daemon`은 GTK/WebKit/Mesa를 링크하지 않는 순수 Rust이고, `hushbox-viewer`(Tauri v2)는 필요할 때만 떠서 끝나면 프로세스째 종료한다.
+2. 유예 타이머와 생명주기는 데몬이 소유한다. viewer는 시키는 대로 숨고, 동기화하고, 종료한다.
+3. viewer는 동시에 최대 1개다. 계정 전환은 "현재 viewer 종료 → 새 viewer 실행"이다.
+4. IPC는 Unix domain socket / Windows named pipe만 쓴다. loopback TCP는 쓰지 않는다.
+5. 데몬은 쿠키를 메모리에만 둔다(v0.1). 디스크 사본을 따로 만들지 않고, 데몬 재시작 때는 숨김 viewer로 다시 받아온다.
+6. v1의 계정별 독립 프로필, Atom 피드 폴링 단일 경로, Safari 계열 UA, 원격 페이지 IPC 권한 없음은 그대로 유지한다.
+
+## 1. 프로세스 경계
+
+| | `hushbox-daemon` | `hushbox-viewer` |
+|---|---|---|
+| 수명 | 로그인 세션 동안 상주 | 열람·로그인·폴백 조회 때만. 끝나면 exit |
+| 책임 | 트레이, 알림, Atom 폴링, 계정/설정, 상태 기계, viewer 실행·감시, IPC 서버 | Gmail WebView 창, 로그인, 내비게이션·다운로드 규칙, 쿠키 추출, 폴백 피드 조회 |
+| 금지 | gtk, gdk, glib, webkit2gtk, tauri, tao, wry, winit 의존 | 트레이, 폴링, 알림, 타이머 판단 |
+| 프로필 디렉터리 | 만들고 권한만 관리. 내용은 읽지 않는다 | 자기 계정 프로필만 사용 |
+
+- 데몬은 같은 디렉터리의 `hushbox-viewer`를 `current_exe()` 기준으로 찾는다. 경로 재지정 환경변수는 debug 빌드에서만 허용한다.
+- viewer는 데몬이 실행한 경우에만 동작한다. 인자 없이 직접 실행되면 데몬에 `Show`를 보내고 끝난다(데몬이 없으면 데몬을 먼저 띄운다).
+- 같은 프로필을 두 프로세스가 동시에 열지 않는다(WebKit 데이터 디렉터리 충돌).
+- 고아 방지: viewer는 IPC 연결이 끊기면 즉시 종료한다. Linux는 viewer를 별도 프로세스 그룹으로 띄워 종료 시한을 넘기면 그룹째 SIGKILL, Windows는 Job Object(`KILL_ON_JOB_CLOSE`)에 넣는다.
+
+### viewer 실행 모드
+- `view --account <id>`: 창을 보여 준다. 로그인도 이 모드다(별도 로그인 창 없음).
+- `fetch --account <id>`: 창을 보이지 않고 Gmail 엔트리 페이지를 연 뒤 same-origin `fetch(feed, {credentials:'include'})`의 raw text와 쿠키를 데몬에 보내고 종료한다(same-origin fetch 방식. 피드 URL로 직접 이동하지 않는다). 제한 시간 45초.
+
+## 2. 트레이·알림·HTTP 크레이트
+
+| 기능 | Linux | Windows | 비고 |
+|---|---|---|---|
+| 트레이 | `ksni` (StatusNotifierItem, D-Bus) | `tray-icon` + `muda` | `tray-icon`은 Linux에서 GTK를 끌어오므로 `cfg(windows)`에서만 의존 |
+| 알림 | `notify-rust` (zbus 백엔드) | `notify-rust` (WinRT 토스트) | Linux는 `default` 액션으로 클릭 수신 |
+| IPC | `interprocess` local socket (tokio) | 같은 크레이트의 named pipe | |
+| HTTP | `reqwest` (`rustls-tls-native-roots`, default-features 끔) | 동일 | OS 루트 인증서 저장소 사용(TLS 검사 프록시 환경 포함). OpenSSL 미사용 |
+| 런타임 | `tokio` `current_thread` | 동일 + 메인 스레드는 Win32 메시지 펌프 | |
+| 기타 | `roxmltree`, `serde`, `toml`, `directories`, `zeroize`, `rustix` | `windows-sys` | |
+
+- 트레이 메뉴(왼쪽 클릭 이벤트가 없어도 모두 조작 가능): 계정별 `이름 (안 읽은 수)` 항목(클릭 시 그 계정 열기), `지금 확인`, `계정 추가`, 상태 줄(`절전 중`/`열람 중`/`재로그인 필요`), `종료`.
+- 아이콘은 바이너리에 내장한 픽스맵 2종(평상시/안 읽음)이다. 테마 아이콘에 기대지 않는다.
+- GNOME에 StatusNotifierWatcher가 없으면(확장 꺼짐) 데몬은 트레이 없이 계속 돈다. 이때는 런처 재실행이 창을 연다.
+- 알림 클릭은 해당 계정 viewer를 열고 그 메일 링크로 이동한다. Windows 토스트 클릭 수신은 AUMID 등록에 달려 있어 v0.1에서는 "되면 좋음"이다(검증 필요).
+- 데몬 메모리가 M0에서 25MB를 넘으면 순서대로 줄인다: `reqwest`→`ureq`, tokio 제거 후 `ksni` blocking API, 스레드 수 축소.
+
+## 3. IPC와 쿠키 동기화
+
+### 전송과 인증
+- Linux: `$XDG_RUNTIME_DIR/hushbox/daemon.sock`. 디렉터리 0700, 소켓 0600, 접속마다 `SO_PEERCRED`로 uid 일치를 확인한다.
+- Windows: `\\.\pipe\hushbox-<사용자 SID>`. 현재 사용자만 허용하는 DACL, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`. 클라이언트는 접속 뒤 파이프 서버 프로세스의 사용자 SID가 자기와 같은지 확인한다.
+- 단일 인스턴스: 소켓/파이프를 잡은 쪽이 데몬이다. 두 번째 실행은 접속해서 `Show`만 보내고 끝난다.
+- viewer 인증: 데몬이 실행마다 32바이트 난수 토큰을 만들어 viewer의 stdin으로 넘긴다(argv·환경변수 금지). viewer의 첫 메시지 `Hello`에 토큰이 맞지 않으면 연결을 끊는다. 토큰 없는 연결은 `Show`만 보낼 수 있다.
+- 프레임: `u32 LE 길이 + JSON(serde)`, 최대 256KiB(길이 헤더로 할당 전에 거절), 프로토콜 버전 필드 포함. 버전이 다르면 거절한다.
+
+### 메시지
+```text
+viewer → daemon
+  Hello{proto, token, account_id, mode}
+  Ready                              // mail.google.com 로드 완료
+  CookieSync{cookies:[{name,value,domain,path,secure,http_only,expires}]}
+  WindowHidden | WindowShown
+  FeedResult{Ok{xml} | NeedLogin | Error{kind}}
+  Exiting{reason}
+daemon → viewer
+  Show{url?}                         // url은 viewer가 허용 목록으로 다시 검증
+  SyncCookies
+  FetchFeed
+  Shutdown{deadline_ms}
+client(두 번째 실행) → daemon
+  Show{account_id?}
+```
+
+### 쿠키 규칙
+- 추출 범위: `cookies_for_url("https://mail.google.com/mail/u/0/feed/atom")` 결과만. 다른 도메인 쿠키는 보내지 않는다.
+- 추출 시점: `Ready` 직후, 열람 중 10분마다, `WindowHidden` 때, `Shutdown` 처리 직전, 데몬의 `SyncCookies` 요청 때.
+- 데몬 보관: 계정별 메모리 jar만. 값은 `zeroize` 래퍼에 담고 `Debug`/`Display`는 이름과 개수만 낸다. 폴링 응답의 `Set-Cookie`는 이 jar에만 반영하고 viewer 프로필에는 되쓰지 않는다.
+- 디스크: 데몬은 쿠키를 저장하지 않는다. OS 키링 암호화 저장은 v0.2 후보다. 데몬이 재시작하면 계정마다 `fetch` 모드를 한 번씩 순차 실행해 다시 받는다.
+- 프로세스 보호(Linux): 데몬 시작 시 `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`.
+- 로그: 쿠키·토큰·메일 제목/발신자·피드 본문을 남기지 않는다. 계정은 내부 id로만 적는다. IPC 프레임 덤프 금지.
+- 남는 한계(숨기지 않는다): WebView(Linux WebKitGTK, Windows WebView2)는 프로필 안에 쿠키를 저장한다. 보호 수단은 사용자 전용 디렉터리(Linux 0700)뿐이며, 같은 사용자 권한의 악성 프로세스는 막지 못한다. 브라우저와 같은 수준이다.
+
+## 4. 상태 기계와 다중 계정
+
+### viewer 슬롯(데몬에 1개)
+| 상태 | 이벤트 | 다음 상태 / 동작 |
+|---|---|---|
+| `Idle`(절전) | 열기 요청(트레이·알림·두 번째 실행) | `Spawning(a)`: viewer `view` 실행, 토큰 전달 |
+| `Idle` | 폴백 필요 | `Fetching(a)`: viewer `fetch` 실행 |
+| `Spawning(a)` | `Hello` 정상 | `Visible(a)` |
+| `Spawning(a)` | 15초 내 `Hello` 없음 / 조기 종료 | kill → `Idle`, 오류 알림 1회 |
+| `Visible(a)` | `WindowHidden` | `Grace(a)`: 유예 타이머 시작(기본 180초, 설정 가능) |
+| `Visible(a)` / `Grace(a)` | 같은 계정 열기 요청 | `Show` 전송 → `Visible(a)`, 타이머 취소 |
+| `Visible(a)` / `Grace(a)` | 다른 계정 b 열기 요청 | `Stopping(a, next=b)` |
+| `Grace(a)` | 유예 만료 | `Stopping(a)` |
+| `Stopping(a, next?)` | 진입 시 | `Shutdown{5000}` 전송. viewer는 `CookieSync` 후 exit |
+| `Stopping` | 종료 확인 | `next` 있으면 `Spawning(next)`, 없으면 `Idle` |
+| `Stopping` | 시한 초과 | 프로세스 그룹 kill → 위와 동일 |
+| `Fetching(a)` | `FeedResult` 또는 45초 초과 | 결과 반영, 종료 확인 → `Idle`. 대기 중인 열기 요청이 있으면 바로 처리 |
+| 모든 상태 | viewer 예기치 않은 종료 | `Idle`. 자동 재실행은 하지 않는다 |
+| 모든 상태 | `종료` 메뉴 | viewer에 `Shutdown` → 데몬 exit |
+
+- viewer는 창 닫기(X, `Ctrl+W`)를 종료로 처리하지 않고 창만 숨긴 뒤 `WindowHidden`을 보낸다. 스스로 타이머를 돌리지 않는다.
+- 열기 요청은 폴백 조회보다 항상 우선한다. `Fetching` 중에 열기 요청이 오면 조회를 끊고 연다.
+
+### 계정별 폴링 상태
+`NoCookies` → `Ok{unread}` ↔ `Offline`(네트워크 오류, 지수 백오프 최대 10분) / `Stale`(401·로그인 리다이렉트, 폴백 대기) → `NeedLogin`.
+- 주기 기본 60초(설정). 첫 성공 폴링은 기준선만 잡고 알리지 않는다. 처음 보는 `entry id`만 알리고, 한 번에 20개가 차면 "새 메일 20개 이상"으로 묶는다.
+- `Stale`이 되면: 그 계정 viewer가 살아 있으면 `SyncCookies`/`FetchFeed`를 시키고, 슬롯이 `Idle`이면 `fetch` 모드를 실행한다. 다른 계정 viewer가 떠 있으면 그 viewer가 끝날 때까지 미룬다.
+- 폴백은 계정당 15분에 1회까지다. 연속 3회 실패하면 `NeedLogin`으로 두고 폴링을 멈추며 알림을 1회 낸다. 조용히 실패하지 않는다.
+- 계정 이메일은 피드 제목에서 읽는다. 페이지를 긁는 스크립트를 넣지 않는다.
+
+### 계정 관리
+- 추가: 데몬이 id(`acct-<난수>`)와 프로필 디렉터리(0700)를 만들고 `view`로 연다. 로그인 뒤 첫 `CookieSync`와 첫 폴링 성공으로 등록이 끝난다.
+- 삭제: viewer 종료 확인 → 메모리 jar 삭제 → 프로필 디렉터리 삭제. 삭제 전 트레이 메뉴에서 확인을 받는다.
+- 경로: 설정 `~/.config/hushbox/config.toml`(계정 id·표시 이름·주기만, 비밀 없음), 프로필 `~/.local/share/hushbox/profiles/<id>/`. Windows는 `%APPDATA%`·`%LOCALAPPDATA%` 대응 경로. 개발용 `profiles/`는 계속 `.gitignore` 대상이다.
+
+## 5. viewer 내부 규칙 (v1 유지)
+- **UA**: Linux는 GNOME Web 형태의 Safari 계열 UA. Chrome 위장 금지. Windows WebView2는 기본 UA.
+- **IPC 격리**: `capabilities`에 권한·`remote.urls` 없음. 원격 페이지는 Tauri 명령을 하나도 부르지 못한다(S3에서 ACL 거부 확인). 데몬과의 통신은 Rust 쪽에서만 한다.
+- **주입 스크립트**: 웹 `Notification` 차단 한 가지(중복 알림 방지).
+- **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 기본 브라우저로 연다. `google.com/url?q=`는 `q`를 꺼내 외부로.
+- **새 창**: 별도 창은 열지 않는다. 기본 팝업 창에는 내비게이션·다운로드 처리기가 붙지 않기 때문이다. 앱 안 대상은 메인 창에서 열고, 그 외는 링크 클릭과 같은 규칙(외부 브라우저 또는 거부)을 따른다.
+- **첨부**: 다운로드는 기본 다운로드 폴더. 파일 이름에서 경로 구분자, `:`, 예약 장치 이름, 제어문자를 거르고, 같은 이름이 있으면 `이름 (1).확장자`로 저장해 덮어쓰지 않는다. 업로드는 네이티브 선택기. `dragDropEnabled=false`.
+- **단축키**: Gmail 단축키는 건드리지 않는다. `Ctrl+R` 새로고침, `Ctrl+±/0` 확대, `Ctrl+W`·X 숨김. `Ctrl+Q`와 계정 전환은 데몬에 요청한다.
+- **Wayland**: 기본 실행은 그대로 두고 `WEBKIT_DISABLE_DMABUF_RENDERER=1`은 설정 옵션으로 둔다(활성 메모리 약 35MB 차이).
+
+## 6. 디렉터리 구조
+```text
+Cargo.toml                    workspace
+crates/hushbox-core/            GUI 의존 0: IPC 메시지 타입·프레임, atom 파서, 새 메일 판정, 설정·경로, 쿠키 타입
+crates/hushbox-daemon/
+  src/main.rs                 조립, 단일 인스턴스, 프로세스 보호
+  src/slot.rs                 viewer 슬롯 상태 기계, 실행·감시·kill
+  src/poller.rs               계정별 폴링 상태, 백오프
+  src/ipc.rs                  서버, 피어 확인, 토큰
+  src/jar.rs                  메모리 쿠키 jar
+  src/notify.rs
+  src/tray/{mod,linux,windows}.rs
+src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
+  src/main.rs, lib.rs         모드 분기(view/fetch)
+  src/ipc_client.rs, window.rs, navigation.rs, cookies.rs, fetch.rs
+  capabilities/default.json, inject/gmail.js
+packaging/linux/hushbox.desktop     Exec=hushbox-daemon --show
+scripts/measure_idle.sh       프로세스 트리 PSS 측정(measure_s3.sh 확장)
+.github/workflows/build.yml   Linux 빌드·테스트·의존성 검사, Windows 빌드
+```
+
+## 7. 마일스톤 (앞 단계가 통과해야 다음으로)
+- **M0 메모리 관문**: workspace 분리, 데몬 뼈대(트레이 + 모의 서버 폴링 2계정 + 알림). 통과 조건은 아래 완료 기준 1·2번. 미달이면 2절의 축소 순서를 적용하고, 그래도 25MB를 넘으면 멈추고 보고한다.
+- **M1 생명주기**: IPC, 토큰, 슬롯 상태 기계, 유예, 강제 종료, 두 번째 실행. 통과 조건은 완료 기준 3번.
+- **M2 쿠키·폴링**: `CookieSync`, 실제 피드 폴링, `fetch` 폴백, `NeedLogin`. 실제 계정 로그인이 필요하다(아래 결정 사항 1).
+- **M3 다중 계정**: 추가·삭제·전환, 계정 격리 확인.
+- **M4 viewer 기능**: 5절 이관과 확인.
+- **M5 마감**: `.desktop`, CI, 24시간 연속 동작, Windows 빌드.
+
+## 8. 완료 기준 (Ubuntu 26.04 Wayland 실측, PSS는 프로세스 트리 합계)
+1. 절전 상태(viewer 종료 10분 뒤, 2계정 폴링 중) PSS 25MB 이하. 15MB 이하는 희망 목표.
+2. `cargo tree -p hushbox-daemon`에 gtk/gdk/glib/webkit2gtk/tauri/tao/wry 없음. `ldd hushbox-daemon`에 gtk·webkit·gallium·LLVM 없음. CI에서 검사한다.
+3. 유예 만료 또는 계정 전환 뒤 5초 안에 viewer와 WebKit 보조 프로세스(WebProcess, NetworkProcess, glycin, bwrap)가 0개. 데몬을 강제 종료해도 viewer가 남지 않는다.
+4. 절전 상태에서 새 메일 도착 후 폴링 주기 + 30초 안에 알림, 중복 0건, 24시간 연속 동작. 그동안 폴백 실행 횟수를 함께 보고한다.
+5. 절전에서 열기 요청 후 받은편지함 표시까지 걸린 시간을 보고한다(목표 5초, viewer를 새로 띄우므로 검증 필요). 재로그인은 없어야 한다.
+6. 2계정 쿠키 격리. 로그·저장소·설정 파일에 쿠키/토큰 없음. 프로필·런타임 디렉터리 0700, 소켓 0600. 다른 uid의 접속과 토큰 틀린 `Hello`가 거절된다(테스트 포함).
+7. 활성 1계정 메모리는 같은 PC의 Chrome Gmail 앱 실측치와 나란히 보고한다(목표치 없음. S3 기준 미로그인 화면에서 약 390~424MB).
+8. 외부 링크, 첨부 다운로드·끌어다 놓기 업로드, Gmail 단축키 정상.
+9. 단위 테스트: 프레임 인코딩·크기 제한, 슬롯 상태 전이 전부, 폴링 상태 전이, atom 파서, 새 메일 판정, 허용 목록.
+10. Windows: CI에서 두 바이너리 빌드 성공. 실기 동작은 v0.1에서 약속하지 않고 스모크 결과만 보고한다.
+
+## 9. v0.1 제외
+`mailto` 처리기, 로그인 시 자동 시작, IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 자동 업데이트, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
+
+## 10. 검증되지 않은 것과 결정 필요 사항
+1. **실제 Gmail 계정 로그인 검증이 필요하다.** 2단계 인증 통과, 실제 쿠키로 Atom 피드 200 응답, 데몬 요청이 WebView 세션을 깨지 않는지는 실제 계정 로그인으로 확인해야 한다. 여기서 실패하면 폴백(`fetch` 모드)을 기본 경로로 바꾸고, 그 경우 폴링 때마다 viewer가 잠깐 뜨므로 주기를 5분 이상으로 늘려야 한다.
+2. (2026-12-17 결정) 알림 지연은 기본 60초 폴링으로 충분하다. IMAP 옵션은 앞당기지 않는다.
+3. (2026-12-17 결정) 기능 기준은 "표준 화면 기능 유지, Chrome 전용 기능(오프라인 메일, Gmail 내 Meet 통화) 제외"다.
+4. Windows 실기 동작(트레이 메시지 펌프, 토스트 클릭, named pipe DACL)은 추가 검증이 필요하다.

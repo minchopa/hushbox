@@ -1,0 +1,630 @@
+// Release builds on Windows are GUI-subsystem apps, so no console window opens.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod ipc_client;
+mod open_ext;
+mod webview_js;
+
+use hushbox_core::cookie::{CookieEntry, SecretString};
+use hushbox_core::feed::{classify_fetched_body, FeedClassification};
+use hushbox_core::ipc::{
+    FeedResult, IpcMessage, ViewerMode, PROTO_VERSION, TOKEN_LEN,
+};
+use hushbox_core::navigation::{decide_navigation, decide_new_window, NavDecision};
+use hushbox_core::paths::AppPaths;
+use hushbox_core::service::resolve_viewer_endpoints;
+use ipc_client::IpcClient;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
+use tauri::{
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+
+struct ViewerCtx {
+    client: Arc<IpcClient>,
+    entry_url: String,
+    feed_url: String,
+    mode: ViewerMode,
+    window: Mutex<Option<WebviewWindow>>,
+    ready_sent: AtomicBool,
+    fetch_once: AtomicBool,
+    fetch_result_sent: AtomicBool,
+    shutting_down: AtomicBool,
+    done: AtomicBool,
+}
+
+impl ViewerCtx {
+    fn window(&self) -> Option<WebviewWindow> {
+        self.window.lock().ok().and_then(|w| w.clone())
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        direct_show();
+        return;
+    }
+    let (mode, account_id) = match parse_viewer_args(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("hushbox-viewer: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run_viewer(mode, account_id) {
+        eprintln!("hushbox-viewer: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn parse_viewer_args(args: &[String]) -> Result<(ViewerMode, String), String> {
+    let mode = match args.first().map(|s| s.as_str()) {
+        Some("view") => ViewerMode::View,
+        Some("fetch") => ViewerMode::Fetch,
+        other => return Err(format!("unknown mode: {other:?}")),
+    };
+    let mut account: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--account" => {
+                i += 1;
+                account = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--account needs a value".to_string())?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    let account = account.ok_or_else(|| "--account is required".to_string())?;
+    hushbox_core::config::validate_account_id(&account)?;
+    Ok((mode, account))
+}
+
+/// Tauri (tao) sets only the window's small icon (ICON_SMALL). Without an
+/// ICON_BIG, the taskbar and Alt+Tab fall back to Explorer's cached icon for
+/// the exe path, which can still be an older icon after the exe is replaced.
+/// Set ICON_BIG from the exe's own icon resource so the taskbar always shows
+/// the current icon.
+#[cfg(windows)]
+fn set_big_icon(window: &WebviewWindow) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, IMAGE_ICON, LR_DEFAULTCOLOR,
+        SM_CXICON, SM_CYICON, WM_SETICON,
+    };
+    // tauri-build embeds the app icon under this id
+    // (tauri_utils::platform::WINDOWS_APP_ICON_RESOURCE_ID).
+    const APP_ICON_ID: u16 = 32512;
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // SAFETY: plain Win32 calls; the resource id is passed as MAKEINTRESOURCE,
+    // and the icon handle stays alive for the life of the process.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let icon = LoadImageW(
+            module,
+            APP_ICON_ID as usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd.0 as _, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
+    }
+}
+
+fn sibling_binary(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    exe.parent().unwrap_or_else(|| std::path::Path::new(".")).join(name)
+}
+
+fn direct_show() {
+    let paths = match AppPaths::from_env() {
+        Ok(p) => p,
+        Err(_) => std::process::exit(1),
+    };
+    if ipc_client::send_show_direct(&paths.socket_path, None, None).is_ok() {
+        return;
+    }
+    let daemon = {
+        #[cfg(debug_assertions)]
+        {
+            std::env::var_os("HUSHBOX_DAEMON_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| sibling_binary(if cfg!(windows) { "hushbox-daemon.exe" } else { "hushbox-daemon" }))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            sibling_binary(if cfg!(windows) { "hushbox-daemon.exe" } else { "hushbox-daemon" })
+        }
+    };
+    let mut cmd = std::process::Command::new(daemon);
+    cmd.arg("--show")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // CREATE_NO_WINDOW: the daemon never gets a console, even when this viewer
+    // was started from a terminal.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let _ = cmd.spawn();
+}
+
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default()
+}
+
+fn read_token_from_stdin() -> Result<Vec<u8>, String> {
+    let mut token = vec![0u8; TOKEN_LEN];
+    std::io::stdin()
+        .read_exact(&mut token)
+        .map_err(|_| "runtime token missing on stdin".to_string())?;
+    Ok(token)
+}
+
+fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
+    let entry_env = std::env::var("HUSHBOX_ENTRY_URL").ok();
+    let feed_env = std::env::var("HUSHBOX_FEED_URL").ok();
+    let (entry_url, feed_url) = resolve_viewer_endpoints(
+        cfg!(debug_assertions),
+        entry_env.as_deref(),
+        feed_env.as_deref(),
+    )?;
+    let paths = AppPaths::from_env()?;
+    let profile = paths.ensure_profile_dir(&account_id)?;
+    let token = read_token_from_stdin()?;
+    let client = Arc::new(
+        IpcClient::connect(&paths.socket_path)?.with_context(account_id.clone(), mode),
+    );
+    client.send(&IpcMessage::Hello {
+        proto: PROTO_VERSION,
+        token: hushbox_core::cookie::SecretBytes::new(token),
+        account_id: account_id.clone(),
+        mode,
+    })?;
+    // Do not initialize Tauri/WebView2 until the daemon has verified the
+    // stdin token and acknowledged the Hello on this same connection.
+    client.wait_for_hello_ack(ipc_client::HELLO_ACK_TIMEOUT)?;
+
+    let ctx = Arc::new(ViewerCtx {
+        client: client.clone(),
+        entry_url: entry_url.clone(),
+        feed_url: feed_url.clone(),
+        mode,
+        window: Mutex::new(None),
+        ready_sent: AtomicBool::new(false),
+        fetch_once: AtomicBool::new(false),
+        fetch_result_sent: AtomicBool::new(false),
+        shutting_down: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+    });
+
+    let ctx_setup = ctx.clone();
+    let profile_for_setup = profile.clone();
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let ctx = ctx_setup.clone();
+            let profile = profile_for_setup.clone();
+            let app_handle = app.handle().clone();
+
+            let mut builder = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::External(Url::parse("about:blank").unwrap()),
+            )
+            .title("Hushbox")
+            .inner_size(1280.0, 900.0)
+            .visible(mode == ViewerMode::View)
+            .data_directory(profile)
+            .initialization_script(include_str!("../inject/gmail.js"))
+            .disable_drag_drop_handler();
+            #[cfg(target_os = "linux")]
+            {
+                builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
+            }
+            let ctx_page = ctx.clone();
+            let ctx_new = ctx.clone();
+            let extra_host: Option<String> = Some(host_of(&ctx.entry_url));
+            let extra_host_nav = extra_host.clone();
+            let extra_host_new = extra_host.clone();
+            builder = builder
+                .on_navigation(move |url| {
+                    if let Some(extra) = &extra_host_nav {
+                        if url.host_str() == Some(extra.as_str()) {
+                            return true;
+                        }
+                    }
+                    match decide_navigation(url.as_str()) {
+                        NavDecision::InApp => true,
+                        NavDecision::OpenExtracted(target) => {
+                            open_ext::open_external(&target);
+                            false
+                        }
+                        NavDecision::External(target) => {
+                            open_ext::open_external(&target);
+                            false
+                        }
+                        NavDecision::Deny => false,
+                    }
+                })
+                // Popups never open as separate windows: a default popup window
+                // would skip the navigation and download handlers above. An
+                // in-app target loads in the main view instead (and passes
+                // on_navigation there); everything else follows the same rules
+                // as a click.
+                .on_new_window(move |url, _features| {
+                    let load_in_main = |url: Url| {
+                        if let Some(w) = ctx_new.window() {
+                            let _ = w.navigate(url);
+                        }
+                    };
+                    if let Some(extra) = &extra_host_new {
+                        if url.host_str() == Some(extra.as_str()) {
+                            load_in_main(url);
+                            return NewWindowResponse::Deny;
+                        }
+                    }
+                    match decide_new_window(url.as_str()) {
+                        NavDecision::InApp if matches!(url.scheme(), "https" | "http") => {
+                            load_in_main(url);
+                        }
+                        NavDecision::InApp | NavDecision::Deny => {}
+                        NavDecision::OpenExtracted(target) | NavDecision::External(target) => {
+                            open_ext::open_external(&target);
+                        }
+                    }
+                    NewWindowResponse::Deny
+                })
+                .on_download(move |_webview, event| {
+                    match event {
+                        DownloadEvent::Requested { url, destination } => {
+                            *destination = open_ext::download_destination(&url, destination);
+                        }
+                        DownloadEvent::Finished { path, success, .. } => {
+                            if success {
+                                open_ext::notify_download_done(path.as_deref());
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .on_page_load(move |window, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                        on_page_finished(ctx_page.clone(), window, payload.url().clone());
+                    }
+                });
+
+            let window = builder.build().map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            set_big_icon(&window);
+            if let Ok(mut slot) = ctx.window.lock() {
+                *slot = Some(window.clone());
+            }
+
+            let win_close = window.clone();
+            let ctx_close = ctx.clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    hide_window(&win_close, &ctx_close);
+                }
+            });
+
+            install_key_handler(&window, &ctx);
+
+            let ctx_reader = ctx.clone();
+            let ctx_closed = ctx.clone();
+            ctx.client.start_reader(
+                move |msg| handle_daemon_message(&ctx_reader, msg),
+                move || on_daemon_closed(&ctx_closed),
+            )?;
+
+            if mode == ViewerMode::Fetch {
+                let ctx_timeout = ctx.clone();
+                let app_timeout = app_handle.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(45));
+                    if !ctx_timeout.done.load(Ordering::SeqCst) {
+                        let _ = ctx_timeout.client.send(&IpcMessage::FeedResult {
+                            result: FeedResult::Error {
+                                kind: "timeout".into(),
+                            },
+                        });
+                        let _ = ctx_timeout
+                            .client
+                            .send(&IpcMessage::Exiting { reason: "timeout".into() });
+                        finish_viewer(&ctx_timeout, &app_timeout);
+                    }
+                });
+            } else {
+                let ctx_timer = ctx.clone();
+                thread::spawn(move || loop {
+                    for _ in 0..600 {
+                        thread::sleep(Duration::from_secs(1));
+                        if ctx_timer.done.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                    if !ctx_timer.done.load(Ordering::SeqCst) {
+                        if let Some(w) = ctx_timer.window() {
+                            send_cookie_sync(&w, &ctx_timer.client, &ctx_timer.feed_url);
+                        }
+                    }
+                });
+            }
+
+            let _ = window.navigate(Url::parse(&ctx.entry_url).unwrap());
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|e| e.to_string())?;
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::ExitRequested { code: None, .. } = event {
+            // Viewer exit is controlled by daemon Shutdown/EOF handling.
+        }
+    });
+    Ok(())
+}
+
+fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        use webkit2gtk::WebViewExt;
+        let window_clone = window.clone();
+        let ctx_clone = ctx.clone();
+        let _ = window.with_webview(move |wv| {
+            let webview = wv.inner();
+            let webview_keys = webview.clone();
+            let win = window_clone.clone();
+            let ctx_keys = ctx_clone.clone();
+            webview.connect_key_press_event(move |_widget, event| {
+                let state = event.state();
+                if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                let Some(key) = event.keyval().name() else {
+                    return gtk::glib::Propagation::Proceed;
+                };
+                let key = key.to_ascii_lowercase();
+                match key.as_str() {
+                    "w" | "x" => {
+                        hide_window(&win, &ctx_keys);
+                        gtk::glib::Propagation::Stop
+                    }
+                    "q" => {
+                        let _ = ctx_keys.client.send(&IpcMessage::QuitRequest);
+                        gtk::glib::Propagation::Stop
+                    }
+                    "r" => {
+                        let _ = win.reload();
+                        gtk::glib::Propagation::Stop
+                    }
+                    "plus" | "equal" | "kp_add" => {
+                        let z = (webview_keys.zoom_level() + 0.1).min(3.0);
+                        webview_keys.set_zoom_level(z);
+                        gtk::glib::Propagation::Stop
+                    }
+                    "minus" | "kp_subtract" => {
+                        let z = (webview_keys.zoom_level() - 0.1).max(0.5);
+                        webview_keys.set_zoom_level(z);
+                        gtk::glib::Propagation::Stop
+                    }
+                    "0" | "kp_0" => {
+                        webview_keys.set_zoom_level(1.0);
+                        gtk::glib::Propagation::Stop
+                    }
+                    _ => gtk::glib::Propagation::Proceed,
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (window, ctx);
+    }
+}
+
+fn hide_window(window: &WebviewWindow, ctx: &ViewerCtx) {
+    let _ = window.hide();
+    let _ = ctx.client.send(&IpcMessage::WindowHidden);
+    send_cookie_sync(window, &ctx.client, &ctx.feed_url);
+}
+
+fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str) {
+    let Ok(url) = Url::parse(feed_url) else {
+        return;
+    };
+    let cookies: Vec<CookieEntry> = match window.cookies_for_url(url) {
+        Ok(list) => list
+            .into_iter()
+            .map(|c| CookieEntry {
+                name: c.name().to_string(),
+                value: SecretString::new(c.value().to_string()),
+                domain: c.domain().map(|s| s.to_string()),
+                path: c.path().map(|s| s.to_string()),
+                secure: c.secure().unwrap_or(false),
+                http_only: c.http_only().unwrap_or(false),
+                expires: None,
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    let _ = client.send(&IpcMessage::CookieSync { cookies });
+}
+
+fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
+    if url.scheme() == "about" {
+        return;
+    }
+    let expected_host = host_of(&ctx.entry_url);
+    match ctx.mode {
+        ViewerMode::View => {
+            if url.host_str() == Some(expected_host.as_str()) {
+                if !ctx.ready_sent.swap(true, Ordering::SeqCst) {
+                    let _ = ctx.client.send(&IpcMessage::Ready);
+                }
+                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+            }
+        }
+        ViewerMode::Fetch => {
+            if ctx.fetch_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let host = url.host_str().unwrap_or("").to_string();
+            if host != expected_host {
+                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+                let _ = ctx.client.send(&IpcMessage::FeedResult {
+                    result: FeedResult::NeedLogin,
+                });
+                ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+                let _ = ctx.client.send(&IpcMessage::Exiting {
+                    reason: "need_login".into(),
+                });
+                let app = window.app_handle().clone();
+                let ctx_finish = ctx.clone();
+                thread::spawn(move || finish_viewer(&ctx_finish, &app));
+            } else {
+                spawn_feed_fetch(&ctx, &window, true);
+            }
+        }
+    }
+}
+
+fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bool) {
+    let ctx = ctx.clone();
+    let window = window.clone();
+    thread::spawn(move || {
+        send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+        let feed_url = ctx.feed_url.clone();
+        let result = match webview_js::fetch_feed_via_webview(&window, &feed_url) {
+            Ok((status, text)) => match classify_fetched_body(status, &text) {
+                FeedClassification::Feed(_) => FeedResult::Ok { xml: text },
+                FeedClassification::NeedLogin => FeedResult::NeedLogin,
+                FeedClassification::Error(_) => FeedResult::Error {
+                    kind: format!("http_{status}"),
+                },
+            },
+            Err(_) => FeedResult::Error {
+                kind: "fetch_failed".into(),
+            },
+        };
+        let result = hushbox_core::ipc::bounded_feed_result(result);
+        let _ = ctx.client.send(&IpcMessage::FeedResult { result });
+        ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+        if exit_after {
+            let _ = ctx.client.send(&IpcMessage::Exiting {
+                reason: "fetch_done".into(),
+            });
+            let app = window.app_handle().clone();
+            finish_viewer(&ctx, &app);
+        } else {
+            ctx.fetch_result_sent.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
+    match msg {
+        IpcMessage::Show { url, .. } => {
+            if ctx.mode != ViewerMode::View {
+                return;
+            }
+            let Some(window) = ctx.window() else { return };
+            let _ = window.show();
+            let _ = window.set_focus();
+            if let Some(target) = url {
+                match decide_navigation(&target) {
+                    NavDecision::InApp => {
+                        if let Ok(u) = Url::parse(&target) {
+                            let _ = window.navigate(u);
+                        }
+                    }
+                    NavDecision::OpenExtracted(t) | NavDecision::External(t) => {
+                        open_ext::open_external(&t)
+                    }
+                    NavDecision::Deny => {}
+                }
+            }
+            let _ = ctx.client.send(&IpcMessage::WindowShown);
+        }
+        IpcMessage::SyncCookies => {
+            if let Some(window) = ctx.window() {
+                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+            }
+        }
+        IpcMessage::FetchFeed => {
+            if ctx.mode == ViewerMode::View {
+                if ctx.fetch_result_sent.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(window) = ctx.window() {
+                    spawn_feed_fetch(ctx, &window, false);
+                }
+            }
+        }
+        IpcMessage::Shutdown { .. } => {
+            if ctx.shutting_down.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if let Some(window) = ctx.window() {
+                send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+            }
+            let _ = ctx.client.send(&IpcMessage::Exiting {
+                reason: "shutdown".into(),
+            });
+            if let Some(window) = ctx.window() {
+                let app = window.app_handle().clone();
+                finish_viewer(ctx, &app);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn on_daemon_closed(ctx: &Arc<ViewerCtx>) {
+    if ctx.done.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = ctx.window() {
+        let _ = window.destroy();
+        let app = window.app_handle().clone();
+        app.exit(0);
+    } else {
+        std::process::exit(0);
+    }
+}
+
+fn finish_viewer(ctx: &ViewerCtx, app: &AppHandle) {
+    if ctx.done.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = ctx.window() {
+        let _ = window.destroy();
+    }
+    app.exit(0);
+}
+
+#[allow(dead_code)]
+fn _unused(_: Instant) {}

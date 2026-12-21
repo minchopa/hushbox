@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Viewer capability: no permissions and no remote.urls, so remote (Gmail/Google) pages cannot invoke any Tauri command.",
+  "windows": ["main"],
+  "permissions": []
+}

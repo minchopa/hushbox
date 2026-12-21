@@ -1,0 +1,81 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: the jobs only read the repository and upload artifacts.
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
+            libssl-dev librsvg2-dev libayatana-appindicator3-dev
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Daemon dependency gate (cargo tree)
+        run: |
+          if cargo tree -p hushbox-daemon | grep -Ei '(^|[ /])(gtk|gdk|glib|webkit2gtk|tauri|tao|wry)(-| |$)'; then
+            echo "forbidden GUI dependency in hushbox-daemon" >&2
+            exit 1
+          fi
+      - name: Daemon dependency gate (ldd)
+        run: |
+          if ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'; then
+            echo "forbidden shared library in hushbox-daemon" >&2
+            exit 1
+          fi
+      - name: Idle memory gate (smoke)
+        run: |
+          mkdir -p /tmp/gd-ci/run /tmp/gd-ci/config /tmp/gd-ci/data
+          chmod 700 /tmp/gd-ci/run
+          XDG_CONFIG_HOME=/tmp/gd-ci/config XDG_DATA_HOME=/tmp/gd-ci/data \
+          XDG_RUNTIME_DIR=/tmp/gd-ci/run HUSHBOX_NO_NOTIFY=1 \
+            ./target/release/hushbox-daemon --mock > /tmp/gd-ci/daemon.log 2>&1 &
+          DPID=$!
+          for i in $(seq 1 40); do grep -q 'ready pid=' /tmp/gd-ci/daemon.log && break; sleep 0.25; done
+          sleep 4
+          ./scripts/measure_idle.sh "$DPID" ci-idle > /tmp/gd-ci/measure.log
+          cat /tmp/gd-ci/measure.log
+          PSS_KB=$(grep -o 'tree_pss_kb=[0-9]*' /tmp/gd-ci/measure.log | head -1 | cut -d= -f2)
+          kill "$DPID" 2>/dev/null || true
+          if [ "${PSS_KB:-999999}" -gt 25600 ]; then
+            echo "idle PSS ${PSS_KB} kB exceeds 25 MiB" >&2
+            exit 1
+          fi
+      - name: Upload daemon binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hushbox-linux
+          path: |
+            target/release/hushbox-daemon
+            target/release/hushbox-viewer
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build workspace
+        run: cargo build --release --workspace
+      - name: Test core and daemon
+        run: cargo test -p hushbox-core -p hushbox-daemon
+      - name: Upload binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hushbox-windows
+          path: |
+            target/release/hushbox-daemon.exe
+            target/release/hushbox-viewer.exe

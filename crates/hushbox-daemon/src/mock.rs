@@ -1,0 +1,170 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Local HTTP mock used by `hushbox-daemon --mock` (M0) and integration tests.
+/// Each account serves an Atom feed: first request has 1 entry, every later
+/// request has 2 entries (one unseen id) so the second poll exercises the
+/// new-mail notification path without any real account.
+pub struct MockFeedServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+struct MockState {
+    counts: HashMap<String, usize>,
+}
+
+impl MockFeedServer {
+    pub fn start(accounts: &[&str]) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("mock bind: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("mock nonblocking: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("mock addr: {e}"))?
+            .port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let state = Arc::new(Mutex::new(MockState {
+            counts: accounts
+                .iter()
+                .map(|a| (a.to_string(), 0usize))
+                .collect(),
+        }));
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+            while !stop2.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => handle_conn(stream, port, &state),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self { port, stop })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn feed_url(&self, account_id: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/mock/{}/feed/atom",
+            self.port, account_id
+        )
+    }
+
+    pub fn base_url(&self, account_id: &str) -> String {
+        format!("http://127.0.0.1:{}/mock/{}", self.port, account_id)
+    }
+}
+
+impl Drop for MockFeedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 8192];
+    let mut req = Vec::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() > 32 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&req);
+    let first = text.lines().next().unwrap_or("");
+    let path = first.split_whitespace().nth(1).unwrap_or("/");
+    let cookie = text
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("cookie") {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let has_valid_cookie = cookie
+        .split(';')
+        .any(|p| p.trim() == "SID=mock-session-token");
+    let segments: Vec<&str> = path.split('/').collect();
+    let account = segments.get(2).copied().unwrap_or("unknown");
+    let kind = segments.get(3).copied().unwrap_or("");
+    if kind == "entry" {
+        let html = "<!doctype html><html><head><title>Mock Gmail</title></head><body><h1>Mock Gmail</h1></body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: SID=mock-session-token; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    if kind != "feed" {
+        let body = "not found";
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    if !has_valid_cookie {
+        let body = "Unauthorized";
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    let count = {
+        let mut st = state.lock().unwrap();
+        let entry = st.counts.entry(account.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    let entries = if count <= 1 { 1 } else { 2 };
+    let title_email = format!("{}@example.invalid", account);
+    let mut entries_xml = String::new();
+    for i in 1..=entries {
+        entries_xml.push_str(&format!(
+            "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"http://127.0.0.1:{port}/mock/{account}/msg/{i}\"/><modified>2026-12-17T00:00:00Z</modified><summary>mock</summary></entry>"
+        ));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Gmail - Inbox for {title_email}</title>{entries_xml}</feed>"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        xml.len(),
+        xml
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
