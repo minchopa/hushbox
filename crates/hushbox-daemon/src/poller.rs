@@ -1,7 +1,7 @@
 use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
-use hushbox_core::service::GNOME_WEB_UA;
+use hushbox_core::service::{GNOME_WEB_UA, MAX_ACCOUNTS};
 use std::time::{Duration, Instant};
 
 use crate::jar::CookieJar;
@@ -89,6 +89,25 @@ impl MailAccount {
 }
 
 /// Result of polling one /mail/u/<index>/feed/atom during discovery.
+/// Why opening a named account was refused. Never fall back to u/0 when a
+/// named account cannot be matched to its currently verified index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDenied {
+    UnknownAccount,
+    Unverified,
+    IndexMismatch,
+}
+
+impl OpenDenied {
+    pub fn label(&self) -> &'static str {
+        match self {
+            OpenDenied::UnknownAccount => "unknown_account",
+            OpenDenied::Unverified => "unverified",
+            OpenDenied::IndexMismatch => "index_mismatch",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeStep {
     /// A feed for an account not seen yet in this round.
@@ -151,6 +170,24 @@ impl SessionRuntime {
 
     pub fn account_by_email(&self, email: &str) -> Option<&MailAccount> {
         self.accounts.iter().find(|a| a.email == email)
+    }
+
+    /// Resolves the current /mail/u/<index>/ of a named account, but only
+    /// when the shared session still maps that email to the index verified in
+    /// the current round. A stale (unseen), unknown or mismatched account is
+    /// refused instead of falling back to u/0.
+    pub fn resolve_open_index(&self, email: &str) -> Result<u32, OpenDenied> {
+        let Some(account) = self.account_by_email(email) else {
+            return Err(OpenDenied::UnknownAccount);
+        };
+        if !matches!(self.state, PollState::Ok) || !account.seen || account.index >= MAX_ACCOUNTS {
+            return Err(OpenDenied::Unverified);
+        }
+        match self.email_at(account.index) {
+            Some(current) if current == email => Ok(account.index),
+            Some(_) => Err(OpenDenied::IndexMismatch),
+            None => Err(OpenDenied::Unverified),
+        }
     }
 
     pub fn schedule_next(&mut self, now: Instant) {
@@ -632,5 +669,72 @@ mod tests {
         );
         assert_eq!(action, Ok(PollAction::Baseline { count: 1 }));
         assert_eq!(rt.jar.header(), "SID=rotated");
+    }
+
+    fn resolved_url(rt: &SessionRuntime, email: &str) -> Option<String> {
+        rt.resolve_open_index(email)
+            .ok()
+            .map(|index| rt.feed_url(index).replace("/feed/atom", "/"))
+    }
+
+    #[test]
+    fn reordered_accounts_never_open_another_inbox() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        // A signs out: B moves to u/0.
+        round(&mut rt, &[Some(feed(B, &[2])), None], now);
+        assert_eq!(rt.resolve_open_index(B), Ok(0));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::UnknownAccount));
+        assert_eq!(
+            resolved_url(&rt, B),
+            Some("https://mail.google.com/mail/u/0/".to_string())
+        );
+        assert_eq!(resolved_url(&rt, A), None);
+    }
+
+    #[test]
+    fn partial_probe_failure_keeps_stale_account_closed() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        // Next round: B is now u/0, then u/1 fails on the network so
+        // finish_discovery is not called. A keeps its old index 0 unseen.
+        assert!(rt
+            .apply_session_response(200, None, &feed(B, &[2]), &[], now)
+            .is_ok());
+        assert_eq!(rt.resolve_open_index(B), Ok(0));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(
+            resolved_url(&rt, B),
+            Some("https://mail.google.com/mail/u/0/".to_string())
+        );
+    }
+
+    #[test]
+    fn deleted_account_past_notification_does_not_open_default() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        round(&mut rt, &[Some(feed(B, &[2])), None], now);
+        let remaining: Vec<_> = rt.accounts.iter().map(|a| a.email.clone()).collect();
+        assert_eq!(remaining, vec![B.to_string()]);
+        // A notification for the removed account still carries A's email.
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::UnknownAccount));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(resolved_url(&rt, B), Some("https://mail.google.com/mail/u/0/".to_string()));
+    }
+
+    #[test]
+    fn failed_session_poll_denies_named_open() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        assert_eq!(rt.on_network_error(), PollAction::Offline);
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(resolved_url(&rt, B), None);
     }
 }
