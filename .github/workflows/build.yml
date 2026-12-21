@@ -46,13 +46,18 @@ jobs:
             ./target/release/hushbox-daemon --mock > /tmp/gd-ci/daemon.log 2>&1 &
           DPID=$!
           for i in $(seq 1 40); do grep -q 'ready pid=' /tmp/gd-ci/daemon.log && break; sleep 0.25; done
+          if ! kill -0 "$DPID" 2>/dev/null; then
+            echo "daemon exited before idle measurement" >&2
+            cat /tmp/gd-ci/daemon.log >&2
+            exit 1
+          fi
           sleep 4
-          ./scripts/measure_idle.sh "$DPID" ci-idle > /tmp/gd-ci/measure.log
+          bash ./scripts/measure_idle.sh "$DPID" ci-idle > /tmp/gd-ci/measure.log
           cat /tmp/gd-ci/measure.log
           PSS_KB=$(grep -o 'tree_pss_kb=[0-9]*' /tmp/gd-ci/measure.log | head -1 | cut -d= -f2)
           kill "$DPID" 2>/dev/null || true
-          if [ "${PSS_KB:-999999}" -gt 25600 ]; then
-            echo "idle PSS ${PSS_KB} kB exceeds 25 MiB" >&2
+          if [ -z "${PSS_KB:-}" ] || [ "$PSS_KB" -eq 0 ] || [ "$PSS_KB" -gt 25600 ]; then
+            echo "idle PSS '${PSS_KB:-missing}' kB is invalid or exceeds 25 MiB" >&2
             exit 1
           fi
       - name: Upload daemon binary

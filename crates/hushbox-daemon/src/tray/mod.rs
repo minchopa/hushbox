@@ -92,7 +92,15 @@ impl TrayHandle {
     ) -> Result<Self, String> {
         use ksni::TrayMethods;
         let tray = linux::LinuxTray::new(state.clone(), cmd_tx);
-        let handle = tray.spawn().await.map_err(|e| format!("tray: {e}"))?;
+        // Keep watching D-Bus for org.kde.StatusNotifierWatcher if it is not
+        // yet running at daemon startup (e.g. desktop login race or GNOME
+        // AppIndicators enabled later). Headless sessions without a D-Bus
+        // session bus still fail immediately and run without a tray.
+        let handle = tray
+            .assume_sni_available(true)
+            .spawn()
+            .await
+            .map_err(|e| format!("tray: {e}"))?;
         Ok(Self { handle, state })
     }
 
