@@ -28,6 +28,7 @@ use tauri::{
 struct ViewerCtx {
     client: Arc<IpcClient>,
     entry_url: String,
+    initial_url: String,
     feed_url: String,
     mode: ViewerMode,
     window: Mutex<Option<WebviewWindow>>,
@@ -52,26 +53,34 @@ fn main() {
         direct_show();
         return;
     }
-    let (mode, account_id) = match parse_viewer_args(&args) {
+    let parsed = match parse_viewer_args(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("hushbox-viewer: {e}");
             std::process::exit(2);
         }
     };
-    if let Err(e) = run_viewer(mode, account_id) {
+    if let Err(e) = run_viewer(parsed.mode, parsed.account_id, parsed.initial_url) {
         eprintln!("hushbox-viewer: {e}");
         std::process::exit(1);
     }
 }
 
-fn parse_viewer_args(args: &[String]) -> Result<(ViewerMode, String), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewerArgs {
+    mode: ViewerMode,
+    account_id: String,
+    initial_url: Option<String>,
+}
+
+fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
     let mode = match args.first().map(|s| s.as_str()) {
         Some("view") => ViewerMode::View,
         Some("fetch") => ViewerMode::Fetch,
         other => return Err(format!("unknown mode: {other:?}")),
     };
     let mut account: Option<String> = None;
+    let mut initial_url: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -83,13 +92,47 @@ fn parse_viewer_args(args: &[String]) -> Result<(ViewerMode, String), String> {
                         .clone(),
                 );
             }
+            "--initial-url" => {
+                i += 1;
+                initial_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--initial-url needs a value".to_string())?
+                        .clone(),
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
     }
     let account = account.ok_or_else(|| "--account is required".to_string())?;
     hushbox_core::config::validate_account_id(&account)?;
-    Ok((mode, account))
+    Ok(ViewerArgs {
+        mode,
+        account_id: account,
+        initial_url,
+    })
+}
+
+/// Chooses the one URL the new viewer window starts at. A requested account
+/// URL must stay on the viewer entry host and be an allowed in-app URL; an
+/// invalid request is rejected instead of silently falling back to u/0.
+fn initial_navigation_url(entry_url: &str, requested: Option<&str>) -> Result<Url, String> {
+    let entry = Url::parse(entry_url).map_err(|e| format!("entry url: {e}"))?;
+    let Some(raw) = requested else {
+        return Ok(entry);
+    };
+    let url = Url::parse(raw).map_err(|e| format!("initial url: {e}"))?;
+    let same_host = match (url.host_str(), entry.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    if !same_host || url.port_or_known_default() != entry.port_or_known_default() {
+        return Err("initial url host does not match the viewer entry host".into());
+    }
+    if !matches!(decide_navigation(raw), NavDecision::InApp) {
+        return Err("initial url is not an allowed in-app URL".into());
+    }
+    Ok(url)
 }
 
 /// Tauri (tao) sets only the window's small icon (ICON_SMALL). Without an
@@ -183,7 +226,11 @@ fn read_token_from_stdin() -> Result<Vec<u8>, String> {
     Ok(token)
 }
 
-fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
+fn run_viewer(
+    mode: ViewerMode,
+    account_id: String,
+    initial_url: Option<String>,
+) -> Result<(), String> {
     let entry_env = std::env::var("HUSHBOX_ENTRY_URL").ok();
     let feed_env = std::env::var("HUSHBOX_FEED_URL").ok();
     let (entry_url, feed_url) = resolve_viewer_endpoints(
@@ -191,6 +238,7 @@ fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
         entry_env.as_deref(),
         feed_env.as_deref(),
     )?;
+    let initial_url = initial_navigation_url(&entry_url, initial_url.as_deref())?.to_string();
     let paths = AppPaths::from_env()?;
     let profile = paths.ensure_profile_dir(&account_id)?;
     let token = read_token_from_stdin()?;
@@ -210,6 +258,7 @@ fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
     let ctx = Arc::new(ViewerCtx {
         client: client.clone(),
         entry_url: entry_url.clone(),
+        initial_url,
         feed_url: feed_url.clone(),
         mode,
         window: Mutex::new(None),
@@ -379,7 +428,7 @@ fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
                 });
             }
 
-            let _ = window.navigate(Url::parse(&ctx.entry_url).unwrap());
+            let _ = window.navigate(Url::parse(&ctx.initial_url).unwrap());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -707,3 +756,63 @@ fn finish_viewer(ctx: &ViewerCtx, app: &AppHandle) {
 
 #[allow(dead_code)]
 fn _unused(_: Instant) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_navigation_uses_the_selected_account_url_only() {
+        let entry = "https://mail.google.com/mail/u/0/";
+        let selected = "https://mail.google.com/mail/u/2/";
+        let chosen = initial_navigation_url(entry, Some(selected)).unwrap();
+        assert_eq!(chosen.as_str(), selected);
+        assert_ne!(chosen.path(), "/mail/u/0/");
+        // With no selected account the viewer opens the plain entry once.
+        let plain = initial_navigation_url(entry, None).unwrap();
+        assert_eq!(plain.as_str(), entry);
+    }
+
+    #[test]
+    fn initial_navigation_rejects_other_hosts_without_fallback() {
+        let entry = "https://mail.google.com/mail/u/0/";
+        for bad in [
+            "https://evil.example/mail/u/1/",
+            "https://mail.google.com.evil.example/mail/u/1/",
+            "https://accounts.google.com/",
+            "http://mail.google.com/mail/u/1/",
+            "https://www.google.com/url?q=https://mail.google.com/mail/u/1/",
+        ] {
+            assert!(
+                initial_navigation_url(entry, Some(bad)).is_err(),
+                "should reject {bad:?} instead of opening another URL"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_initial_url_argument() {
+        let args: Vec<String> = [
+            "view",
+            "--account",
+            "main",
+            "--initial-url",
+            "https://mail.google.com/mail/u/1/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_viewer_args(&args).unwrap();
+        assert_eq!(parsed.mode, ViewerMode::View);
+        assert_eq!(parsed.account_id, "main");
+        assert_eq!(
+            parsed.initial_url.as_deref(),
+            Some("https://mail.google.com/mail/u/1/")
+        );
+        let plain: Vec<String> = ["view", "--account", "main"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(parse_viewer_args(&plain).unwrap().initial_url, None);
+    }
+}
