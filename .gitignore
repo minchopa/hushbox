@@ -12,3 +12,6 @@ secrets*
 local.properties
 *.key
 credentials*
+token.json
+session.json
+cookies.txt

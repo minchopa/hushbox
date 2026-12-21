@@ -466,14 +466,29 @@ impl Daemon {
     }
 
     /// Opens the account with this email at its /mail/u/N/ in the one
-    /// viewer. An empty or unknown email opens Gmail as it is (u/0 when the
-    /// viewer starts). Switching accounts navigates the open viewer.
+    /// viewer. An empty email opens Gmail as it is (u/0 when the viewer
+    /// starts). A named account opens only when the current session round
+    /// confirms its index; unknown, signed-out or unverified accounts are
+    /// denied instead of falling back to u/0. Switching accounts navigates
+    /// the open viewer.
     async fn open_account(&mut self, email: &str) {
-        let url = self
-            .session
-            .account_by_email(email)
-            .filter(|_| self._mock_server.is_none())
-            .map(|a| mail_url_for(a.index));
+        let url = if email.is_empty() {
+            None
+        } else {
+            match self.session.resolve_open_index(email) {
+                Ok(index) => {
+                    if self._mock_server.is_some() {
+                        None
+                    } else {
+                        Some(mail_url_for(index))
+                    }
+                }
+                Err(reason) => {
+                    println!("[daemon] open_denied reason={}", reason.label());
+                    return;
+                }
+            }
+        };
         self.dispatch_slot_event(SlotEvent::OpenRequest {
             account_id: SESSION_PROFILE_ID.to_string(),
             url,
