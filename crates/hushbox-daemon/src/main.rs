@@ -845,9 +845,11 @@ impl Daemon {
                         self.handle_cookie_sync(&account_id, cookies);
                     }
                     IpcMessage::WindowHidden => {
+                        println!("[daemon] window_hidden account={account_id}");
                         self.dispatch_slot_event(SlotEvent::Hidden).await;
                     }
                     IpcMessage::WindowShown => {
+                        println!("[daemon] window_shown account={account_id}");
                         self.dispatch_slot_event(SlotEvent::Shown).await;
                     }
                     IpcMessage::FeedResult { result } => {

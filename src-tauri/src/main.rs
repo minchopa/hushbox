@@ -331,6 +331,9 @@ fn run_viewer(mode: ViewerMode, account_id: String) -> Result<(), String> {
             });
 
             install_key_handler(&window, &ctx);
+            if mode == ViewerMode::View {
+                watch_minimize(window.clone(), ctx.clone());
+            }
 
             let ctx_reader = ctx.clone();
             let ctx_closed = ctx.clone();
@@ -446,6 +449,40 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     }
 }
 
+/// A minimized window counts as hidden: report it to the daemon, which then
+/// starts the same grace timer as for a closed window and retires the viewer
+/// (and every WebView helper process) when it expires. Restoring the window
+/// from the taskbar before that reports it as shown and cancels the timer.
+///
+/// No toolkit event reports minimize on every platform (tao has none on
+/// Windows, and GTK only through window-state changes), so the state is
+/// polled once a second. On Wayland most compositors do not report the
+/// minimized state at all; there only closing the window retires the viewer.
+fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
+    thread::spawn(move || {
+        let mut was_minimized = false;
+        while !ctx.done.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(1));
+            let Ok(minimized) = window.is_minimized() else {
+                continue;
+            };
+            if minimized == was_minimized {
+                continue;
+            }
+            was_minimized = minimized;
+            // No cookie sync here: reading WebView2 cookies while the window
+            // is minimized can block this thread for good, and then the
+            // restore below would never be reported. The daemon still gets
+            // cookies from the periodic sync and before shutdown.
+            if minimized {
+                let _ = ctx.client.send(&IpcMessage::WindowHidden);
+            } else if window.is_visible().unwrap_or(false) {
+                let _ = ctx.client.send(&IpcMessage::WindowShown);
+            }
+        }
+    });
+}
+
 fn hide_window(window: &WebviewWindow, ctx: &ViewerCtx) {
     let _ = window.hide();
     let _ = ctx.client.send(&IpcMessage::WindowHidden);
@@ -553,6 +590,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
             }
             let Some(window) = ctx.window() else { return };
             let _ = window.show();
+            let _ = window.unminimize();
             let _ = window.set_focus();
             if let Some(target) = url {
                 match decide_navigation(&target) {

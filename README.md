@@ -1,6 +1,6 @@
 # Hushbox
 
-Hushbox is an ultra-lightweight desktop webmail client built with Rust and Tauri v2. It splits the app into two processes: a small resident daemon written in pure Rust (~10 MB idle) and a WebView viewer that exits completely, along with its helper processes, when you close the window.
+Hushbox is an ultra-lightweight desktop webmail client built with Rust and Tauri v2. It splits the app into two processes: a small resident daemon written in pure Rust (~10 MB idle) and a WebView viewer that exits completely, along with its helper processes, when you close or minimize the window.
 
 Hushbox currently supports Gmail and Google Workspace. Service-specific endpoints, hosts, and feed parsing are isolated so additional webmail providers can be added later.
 
@@ -28,7 +28,7 @@ src-tauri               hushbox-viewer (Tauri v2): the WebView child process.
                         window is closed or the daemon goes away.
 ```
 
-The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one viewer exists at a time; switching accounts stops the current viewer and starts a new one. After the window is hidden or closed, the daemon shuts the viewer down and reclaims its memory.
+The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one viewer exists at a time; switching accounts stops the current viewer and starts a new one. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
 
 ## Security model and known limitations
 
