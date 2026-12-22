@@ -9,6 +9,7 @@ mod notify;
 mod poller;
 mod slot;
 mod tray;
+mod update;
 mod viewer;
 
 use hushbox_core::config::Config;
@@ -17,6 +18,8 @@ use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::paths::AppPaths;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
 use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
+use hushbox_update::install::InstallDir;
+use hushbox_update::version::Version;
 use slot::{SlotAction, SlotEvent, SlotState};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -36,6 +39,10 @@ struct Args {
     show: bool,
     show_account: Option<String>,
     grace_secs: Option<u64>,
+    /// Started by the daemon of this version as part of an update.
+    after_update: Option<Version>,
+    /// Only pass an update request to the running daemon.
+    update: bool,
 }
 
 fn parse_args() -> Args {
@@ -58,8 +65,17 @@ fn parse_args() -> Args {
                 i += 1;
                 args.grace_secs = raw.get(i).and_then(|s| s.parse().ok());
             }
+            "--update" => args.update = true,
+            "--after-update" => {
+                i += 1;
+                args.after_update = raw.get(i).and_then(|s| Version::parse(s));
+                if args.after_update.is_none() {
+                    eprintln!("[daemon] --after-update needs a version");
+                    std::process::exit(2);
+                }
+            }
             "--help" | "-h" => {
-                println!("usage: hushbox-daemon [--show] [--mock] [--grace-secs N]");
+                println!("usage: hushbox-daemon [--show] [--update] [--version] [--mock] [--grace-secs N]");
                 std::process::exit(0);
             }
             _ => {}
@@ -182,6 +198,12 @@ fn redirect_missing_stdio_to_log() {
 }
 
 fn main() {
+    // First of all: the updater runs this on a file it has not installed yet
+    // and reads our stdout.
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!("hushbox-daemon {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     #[cfg(windows)]
     redirect_missing_stdio_to_log();
     if let Err(e) = harden_process() {
@@ -313,23 +335,49 @@ struct Daemon {
     queued_open: Option<(String, Instant)>,
     last_discovery: String,
     _mock_server: Option<mock::MockFeedServer>,
+    ipc_tx: ipc::EventSender,
+    /// `None` only while an update hands over to the new daemon.
+    ipc_server: Option<ipc::IpcServer>,
+    updater: update::Updater,
+    /// The new daemon after a successful update; this one exits then.
+    successor: Option<update::Successor>,
+    /// `--grace-secs`, passed on to the next version.
+    grace_arg: Option<u64>,
     dirty: bool,
     quitting: bool,
 }
 
 async fn run(args: Args) -> Result<(), String> {
     let paths = AppPaths::from_env()?;
+    if args.update {
+        ipc::send_update_request(&paths.socket_path).await?;
+        println!("[daemon] update_request_sent");
+        return Ok(());
+    }
     paths.ensure_base_dirs()?;
+    let install = InstallDir::new(viewer::install_dir()?);
+    match args.after_update {
+        Some(from) => install.expect_handover(from, update::current_version())?,
+        None => {
+            if let update::Startup::Exit = update::recover_at_start(&install).await {
+                return Ok(());
+            }
+        }
+    }
 
     // Single instance: bind the socket/pipe first; if another daemon owns it,
     // send Show to it and exit. A Unix socket file is removed and rebound only
     // when connect() is refused (no listener); other probe errors abort.
-    let listener = match ipc::bind_listener(&paths.socket_path, args.show_account.clone()).await? {
-        ipc::BindResult::ExistingInstance => {
-            println!("[daemon] existing_instance_show_sent");
-            return Ok(());
+    let listener = if args.after_update.is_some() {
+        ipc::bind_listener_waiting(&paths.socket_path, update::REBIND_WAIT).await?
+    } else {
+        match ipc::bind_listener(&paths.socket_path, args.show_account.clone()).await? {
+            ipc::BindResult::ExistingInstance => {
+                println!("[daemon] existing_instance_show_sent");
+                return Ok(());
+            }
+            ipc::BindResult::Listener(l) => l,
         }
-        ipc::BindResult::Listener(l) => l,
     };
     #[cfg(windows)]
     notify::register_app_id(&paths.data_dir);
@@ -339,6 +387,7 @@ async fn run(args: Args) -> Result<(), String> {
         let config = Config {
             poll_secs: 2,
             grace_secs: args.grace_secs.unwrap_or(180),
+            update_check: false,
             accounts: Vec::new(),
         };
         (config, Some(server))
@@ -394,12 +443,14 @@ async fn run(args: Args) -> Result<(), String> {
     let client = build_http_client()?;
     let auth = ipc::AuthState::default();
     let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<ipc::IpcEvent>();
-    let auth_server = auth.clone();
-    tokio::spawn(async move {
-        if let Err(e) = ipc::run_server(listener, ipc_tx, auth_server).await {
-            println!("[daemon] ipc_server_error={e}");
-        }
-    });
+    let ipc_server = ipc::IpcServer::start(listener, ipc_tx.clone(), auth.clone());
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<update::UpdateMsg>();
+    let updater = update::Updater::new(
+        config.update_check && !args.mock,
+        install.clone(),
+        paths.data_dir.join("update.json"),
+        update_tx,
+    );
 
     let mut daemon = Daemon {
         paths,
@@ -422,6 +473,11 @@ async fn run(args: Args) -> Result<(), String> {
         queued_open: None,
         last_discovery: String::new(),
         _mock_server: mock_server,
+        ipc_tx,
+        ipc_server: Some(ipc_server),
+        updater,
+        successor: None,
+        grace_arg: args.grace_secs,
         dirty: true,
         quitting: false,
     };
@@ -437,6 +493,12 @@ async fn run(args: Args) -> Result<(), String> {
         args.mock_nocookies
     );
     let _ = std::io::stdout().flush();
+
+    // Only a daemon that got this far reports success to the old one.
+    if let Some(from) = args.after_update {
+        install.commit(from, update::current_version())?;
+        println!("[daemon] update_commit from={from} to={}", update::current_version());
+    }
 
     if args.show {
         daemon.open_account("").await;
@@ -462,6 +524,9 @@ async fn run(args: Args) -> Result<(), String> {
             Some(ev) = ipc_rx.recv() => {
                 daemon.handle_ipc(ev).await;
             }
+            Some(msg) = update_rx.recv() => {
+                daemon.handle_update(msg).await;
+            }
             Some(()) = term_rx.recv() => {
                 daemon.request_quit().await;
             }
@@ -471,7 +536,14 @@ async fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    daemon.shutdown_all().await;
+    if let Some(successor) = daemon.successor.take() {
+        // The socket path belongs to the new daemon now: leave it alone.
+        let quit = term_rx.try_recv().is_ok()
+            || std::iter::from_fn(|| cmd_rx.try_recv().ok()).any(|c| matches!(c, TrayCommand::Quit));
+        daemon.finish_hand_over(successor, quit);
+    } else {
+        daemon.shutdown_all().await;
+    }
     println!("[daemon] exit");
     let _ = std::io::stdout().flush();
     Ok(())
@@ -565,6 +637,7 @@ impl Daemon {
             ui.has_unread = self.session.accounts.iter().any(|a| a.unread > 0);
             ui.need_login = self.session.state == PollState::NeedLogin;
             ui.session_ok = self.session.state == PollState::Ok;
+            ui.update = self.updater.ui();
             ui.offline = matches!(self.session.state, PollState::Offline { .. });
             ui.status = if ui.need_login {
                 "재로그인 필요".into()
@@ -815,6 +888,7 @@ impl Daemon {
             self.poll_session().await;
         }
         self.resume_queued_open().await;
+        self.updater.tick();
         self.update_ui().await;
     }
 
@@ -989,6 +1063,7 @@ impl Daemon {
                 let email = account_id.unwrap_or_default();
                 self.open_account(&email).await;
             }
+            ipc::IpcEvent::UpdateRequest => self.request_update().await,
             ipc::IpcEvent::ViewerHello {
                 conn_id,
                 account_id,
@@ -1165,12 +1240,13 @@ impl Daemon {
                 }
                 println!("[daemon] check_now");
             }
+            TrayCommand::UpdateApply | TrayCommand::UpdateOpenPage => self.request_update().await,
         }
         self.update_ui().await;
     }
 
     async fn request_quit(&mut self) {
-        if self.quitting {
+        if self.quitting || !self.updater.prepare_quit().await {
             return;
         }
         self.quitting = true;
@@ -1183,6 +1259,21 @@ impl Daemon {
     }
 
     async fn shutdown_all(&mut self) {
+        self.stop_viewer().await;
+        if let Some(server) = self.ipc_server.take() {
+            server.stop(&self.paths.socket_path).await;
+        }
+    }
+
+    /// Forgets a viewer that `stop_viewer` has ended.
+    fn reset_slot(&mut self) {
+        self.slot = SlotState::Idle;
+        self.pending_fallback = None;
+        self.pending_fetch_epoch = None;
+        self.sync_deadlines(Instant::now());
+    }
+
+    async fn stop_viewer(&mut self) {
         if self.viewer.is_some() {
             self.send_to_viewer(IpcMessage::Shutdown {
                 deadline_ms: slot::SHUTDOWN_DEADLINE_MS,
@@ -1211,6 +1302,5 @@ impl Daemon {
                 self.retire_viewer(true).await;
             }
         }
-        let _ = std::fs::remove_file(&self.paths.socket_path);
     }
 }

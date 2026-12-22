@@ -1,3 +1,4 @@
+use hushbox_update::state::UpdateState;
 use std::sync::{Arc, Mutex};
 
 pub type TrayCommandSender = tokio::sync::mpsc::UnboundedSender<TrayCommand>;
@@ -8,7 +9,58 @@ pub enum TrayCommand {
     /// viewer). An empty or unknown email opens Gmail as it is.
     Open(String),
     CheckNow,
+    /// Installs the offered update, or retries a failed one.
+    UpdateApply,
+    /// Same item in manual mode. The daemon decides again at the click.
+    UpdateOpenPage,
     Quit,
+}
+
+/// The updater's menu item; `None` shows no item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateUi {
+    #[default]
+    None,
+    Install(String),
+    OpenPage(String),
+    Busy(String),
+    Retry(String),
+}
+
+impl From<&UpdateState> for UpdateUi {
+    fn from(state: &UpdateState) -> Self {
+        match state {
+            UpdateState::Idle => Self::None,
+            UpdateState::Available { version, manual: false } => Self::Install(version.tag()),
+            UpdateState::Available { version, manual: true } => Self::OpenPage(version.tag()),
+            UpdateState::Downloading { percent, .. } => Self::Busy(format!("다운로드 {percent}%")),
+            UpdateState::Verifying { .. } => Self::Busy("확인".into()),
+            UpdateState::Applying { .. } => Self::Busy("교체".into()),
+            UpdateState::Failed { version, .. } => Self::Retry(version.tag()),
+        }
+    }
+}
+
+impl UpdateUi {
+    /// Label and command; an item without a command is disabled.
+    pub fn item(&self) -> Option<(String, Option<TrayCommand>)> {
+        Some(match self {
+            Self::None => return None,
+            Self::Install(tag) => (
+                format!("업데이트 설치 후 재시작 ({tag})"),
+                Some(TrayCommand::UpdateApply),
+            ),
+            Self::OpenPage(tag) => (
+                format!("새 버전 {tag} — 릴리스 페이지 열기"),
+                Some(TrayCommand::UpdateOpenPage),
+            ),
+            Self::Busy(step) => (format!("업데이트 중… ({step})"), None),
+            Self::Retry(tag) => (
+                format!("업데이트 실패 — 다시 시도 ({tag})"),
+                Some(TrayCommand::UpdateApply),
+            ),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -29,6 +81,7 @@ pub struct UiState {
     pub offline: bool,
     /// The last poll succeeded, so opening a named account can work.
     pub session_ok: bool,
+    pub update: UpdateUi,
 }
 
 pub type SharedUiState = Arc<Mutex<UiState>>;
@@ -115,6 +168,11 @@ impl TrayHandle {
         let _ = self.handle.update(|_tray| ()).await;
     }
 
+    /// Removes the icon; returns once it is gone.
+    pub async fn close(self) {
+        self.handle.shutdown().await;
+    }
+
     pub fn state(&self) -> &SharedUiState {
         &self.state
     }
@@ -161,6 +219,9 @@ impl TrayHandle {
 
     pub async fn refresh(&self) {}
 
+    /// Dropping the handle stops the tray thread and waits for it.
+    pub async fn close(self) {}
+
     pub fn state(&self) -> &SharedUiState {
         &self.state
     }
@@ -191,6 +252,8 @@ impl TrayHandle {
     }
 
     pub async fn refresh(&self) {}
+
+    pub async fn close(self) {}
 }
 
 #[cfg(test)]
@@ -207,6 +270,29 @@ mod tests {
         // The last frame ends exactly at the end of the file.
         let end = (16 * 16 + 20 * 20 + 24 * 24) * 16 + 4 * 32 * 32 * 4;
         assert_eq!(end, 36096);
+    }
+
+    #[test]
+    fn update_item_follows_the_state() {
+        use hushbox_update::version::Version;
+        let version = Version::new(0, 2, 0);
+        let item = |s: UpdateState| UpdateUi::from(&s).item();
+        assert!(item(UpdateState::Idle).is_none());
+        let (label, cmd) = item(UpdateState::Available { version, manual: false }).unwrap();
+        assert_eq!(label, "업데이트 설치 후 재시작 (v0.2.0)");
+        assert!(matches!(cmd, Some(TrayCommand::UpdateApply)));
+        let (label, cmd) = item(UpdateState::Available { version, manual: true }).unwrap();
+        assert_eq!(label, "새 버전 v0.2.0 — 릴리스 페이지 열기");
+        assert!(matches!(cmd, Some(TrayCommand::UpdateOpenPage)));
+        let (label, cmd) = item(UpdateState::Downloading { version, percent: 42 }).unwrap();
+        assert_eq!(label, "업데이트 중… (다운로드 42%)");
+        assert!(cmd.is_none());
+        assert!(item(UpdateState::Verifying { version }).unwrap().1.is_none());
+        assert!(item(UpdateState::Applying { version }).unwrap().1.is_none());
+        let failed = UpdateState::Failed { version, reason: "x".into(), rolled_back: true };
+        let (label, cmd) = item(failed).unwrap();
+        assert_eq!(label, "업데이트 실패 — 다시 시도 (v0.2.0)");
+        assert!(matches!(cmd, Some(TrayCommand::UpdateApply)));
     }
 
     #[test]

@@ -85,6 +85,7 @@ pub enum IpcEvent {
     ClientShow {
         account_id: Option<String>,
     },
+    UpdateRequest,
 }
 
 pub async fn read_frame_async<R: AsyncRead + Unpin>(
@@ -138,6 +139,14 @@ pub struct PlatformListener {
 #[cfg(not(unix))]
 pub struct PlatformListener {
     inner: interprocess::local_socket::tokio::Listener,
+}
+
+/// Result of trying to become the one listener, without sending anything.
+#[cfg(unix)]
+enum Bound {
+    Listener(PlatformListener),
+    /// A live daemon answered on the socket.
+    Live(tokio::net::UnixStream),
 }
 
 /// What to do with an existing socket path after `bind` reported AddrInUse,
@@ -233,28 +242,98 @@ async fn probe_existing(path: &Path) -> Result<tokio::net::UnixStream, std::io::
 
 #[cfg(unix)]
 pub async fn bind_listener(path: &Path, show_account: Option<String>) -> Result<BindResult, String> {
+    match bind_or_connect(path).await? {
+        Bound::Listener(listener) => Ok(BindResult::Listener(listener)),
+        Bound::Live(mut stream) => {
+            // A live daemon accepted the connection. Even if the Show write
+            // fails, never unlink its socket.
+            let show = IpcMessage::Show {
+                account_id: show_account,
+                url: None,
+            };
+            write_frame_async(&mut stream, &show)
+                .await
+                .map_err(|e| format!("existing instance did not take show: {e}"))?;
+            Ok(BindResult::ExistingInstance)
+        }
+    }
+}
+
+/// One attempt to bind during an update hand-over; it never sends Show.
+#[cfg(unix)]
+async fn try_bind(path: &Path) -> Result<PlatformListener, String> {
+    match bind_or_connect(path).await? {
+        Bound::Listener(listener) => Ok(listener),
+        Bound::Live(_) => Err("another daemon is still listening".into()),
+    }
+}
+
+/// Binds while the other daemon of an update may still be closing its
+/// listener: retries for `wait`.
+pub async fn bind_listener_waiting(path: &Path, wait: Duration) -> Result<PlatformListener, String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match try_bind(path).await {
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// `hushbox-daemon --update`: hands the request to the running daemon. It only
+/// connects, so it never becomes the daemon or touches the socket file.
+pub async fn send_update_request(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut stream = probe_existing(path).await.map_err(|e| format!("connect: {e}"))?;
+    #[cfg(not(unix))]
+    let mut stream = {
+        let _ = path;
+        win::connect().await?
+    };
+    write_frame_async(&mut stream, &IpcMessage::UpdateRequest)
+        .await
+        .map_err(|e| format!("send: {e}"))
+}
+
+/// The running accept loop. An update has to stop it, because a new daemon
+/// takes a live listener for an existing instance.
+pub struct IpcServer {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl IpcServer {
+    pub fn start(listener: PlatformListener, events: EventSender, auth: AuthState) -> Self {
+        let task = tokio::spawn(async move {
+            if let Err(e) = run_server(listener, events, auth).await {
+                println!("[daemon] ipc_server_error={e}");
+            }
+        });
+        Self { task }
+    }
+
+    /// Returns once the listener is closed.
+    pub async fn stop(self, path: &Path) {
+        // Remove the file while we still own the listener: afterwards the path
+        // may already belong to another daemon.
+        let _ = std::fs::remove_file(path);
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+#[cfg(unix)]
+async fn bind_or_connect(path: &Path) -> Result<Bound, String> {
     let dir = path
         .parent()
         .ok_or_else(|| "socket path has no parent directory".to_string())?;
     prepare_socket_dir(dir)?;
     match bind_and_restrict(path) {
-        Ok(listener) => Ok(BindResult::Listener(PlatformListener { inner: listener })),
+        Ok(listener) => Ok(Bound::Listener(PlatformListener { inner: listener })),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             let action = match probe_existing(path).await {
-                Ok(mut stream) => {
-                    // A live daemon accepted the connection. Even if the Show
-                    // write fails, never unlink its socket.
-                    write_frame_async(
-                        &mut stream,
-                        &IpcMessage::Show {
-                            account_id: show_account,
-                            url: None,
-                        },
-                    )
-                    .await
-                    .map_err(|e| format!("existing instance did not take show: {e}"))?;
-                    return Ok(BindResult::ExistingInstance);
-                }
+                Ok(stream) => return Ok(Bound::Live(stream)),
                 Err(e) => match stale_action(e.kind()) {
                     StaleAction::Refuse => {
                         return Err(format!(
@@ -278,7 +357,7 @@ pub async fn bind_listener(path: &Path, show_account: Option<String>) -> Result<
                 }
             }
             let listener = bind_and_restrict(path).map_err(|e| format!("bind socket: {e}"))?;
-            Ok(BindResult::Listener(PlatformListener { inner: listener }))
+            Ok(Bound::Listener(PlatformListener { inner: listener }))
         }
         Err(e) => Err(format!("bind socket: {e}")),
     }
@@ -395,6 +474,11 @@ pub async fn bind_listener(_path: &Path, show_account: Option<String>) -> Result
 }
 
 #[cfg(not(unix))]
+async fn try_bind(_path: &Path) -> Result<PlatformListener, String> {
+    win::bind()
+}
+
+#[cfg(not(unix))]
 pub async fn send_client_show(
     _path: &Path,
     account_id: Option<String>,
@@ -448,6 +532,9 @@ async fn handle_conn<S>(
         IpcMessage::Show { account_id, .. } => {
             let _ = events.send(IpcEvent::ClientShow { account_id });
             return;
+        }
+        IpcMessage::UpdateRequest => {
+            let _ = events.send(IpcEvent::UpdateRequest);
         }
         IpcMessage::Hello {
             proto,
@@ -653,6 +740,46 @@ mod tests {
                 }
                 other => panic!("unexpected {other:?}"),
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn update_request_only_reaches_a_running_daemon() {
+            let dir = test_dir("upd");
+            let path = dir.join("d.sock");
+            // No daemon: an error, and nothing is created.
+            assert!(send_update_request(&path).await.is_err());
+            assert!(!path.exists());
+
+            let listener = bind_listener_waiting(&path, Duration::ZERO).await.unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let server = IpcServer::start(listener, tx, AuthState::default());
+            send_update_request(&path).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(IpcEvent::UpdateRequest)));
+            server.stop(&path).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn hand_over_waits_for_the_old_listener_without_show() {
+            let dir = test_dir("hand");
+            let path = dir.join("d.sock");
+            let listener = bind_listener_waiting(&path, Duration::ZERO).await.unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let old = IpcServer::start(listener, tx, AuthState::default());
+
+            // The old daemon still listens: no bind, and no window opens there.
+            assert!(bind_listener_waiting(&path, Duration::from_millis(250)).await.is_err());
+            assert!(path.exists());
+            let waiting = bind_listener_waiting(&path, Duration::from_secs(5));
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                old.stop(&path).await;
+            };
+            let (new, ()) = tokio::join!(waiting, stop);
+            new.unwrap();
+            assert!(path.exists());
+            assert!(rx.try_recv().is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
 

@@ -13,6 +13,10 @@ fn default_grace_secs() -> u64 {
     DEFAULT_GRACE_SECS
 }
 
+fn default_update_check() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountConfig {
     pub id: String,
@@ -27,6 +31,9 @@ pub struct Config {
     pub poll_secs: u64,
     #[serde(default = "default_grace_secs")]
     pub grace_secs: u64,
+    /// Ask GitHub once a day for a newer release. `false`: no request at all.
+    #[serde(default = "default_update_check")]
+    pub update_check: bool,
     /// Per-account profiles of versions before the shared session. Read
     /// once for the migration, then dropped from the file.
     #[serde(default, skip_serializing)]
@@ -38,6 +45,7 @@ impl Default for Config {
         Self {
             poll_secs: DEFAULT_POLL_SECS,
             grace_secs: DEFAULT_GRACE_SECS,
+            update_check: true,
             accounts: Vec::new(),
         }
     }
@@ -129,6 +137,7 @@ mod tests {
         let cfg = Config {
             poll_secs: 30,
             grace_secs: 120,
+            update_check: false,
             accounts: vec![AccountConfig {
                 id: "acct-1".into(),
                 name: "Personal".into(),
@@ -143,6 +152,12 @@ mod tests {
         assert!(!text.contains("cookie"));
         assert!(!text.contains("token"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_check_is_on_unless_turned_off() {
+        assert!(toml::from_str::<Config>("").unwrap().update_check);
+        assert!(!toml::from_str::<Config>("update_check = false").unwrap().update_check);
     }
 
     #[test]

@@ -104,6 +104,22 @@ impl Tray for LinuxTray {
             }
             .into(),
         );
+        if let Some((label, command)) = snap.update.item() {
+            let tx = self.cmd_tx.clone();
+            items.push(
+                StandardItem {
+                    label,
+                    enabled: command.is_some(),
+                    activate: Box::new(move |_this: &mut Self| {
+                        if let Some(command) = &command {
+                            let _ = tx.send(command.clone());
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {

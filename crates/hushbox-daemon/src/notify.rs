@@ -140,6 +140,49 @@ pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayComma
     }
 }
 
+/// A click does what the tray item does: install, or open the release page.
+pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandSender) {
+    if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
+        return;
+    }
+    let (body, action, command) = if manual {
+        ("누르면 릴리스 페이지를 엽니다", "열기", TrayCommand::UpdateOpenPage)
+    } else {
+        ("누르면 설치하고 재시작합니다", "설치", TrayCommand::UpdateApply)
+    };
+    let mut notification = new_notification();
+    notification
+        .summary(&format!("Hushbox {version} 사용 가능"))
+        .body(body)
+        .action("default", action);
+    if let Ok(handle) = notification.show() {
+        std::thread::spawn(move || {
+            handle.wait_for_action(move |action| {
+                if action == "default" {
+                    println!("[daemon] notification_click kind=update");
+                    let _ = cmd_tx.send(command.clone());
+                }
+            });
+        });
+    }
+}
+
+pub fn notify_update_failed(version: &str, reason: &str, rolled_back: bool) {
+    if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
+        return;
+    }
+    let body = if rolled_back {
+        format!("이전 버전으로 복구했습니다 ({reason})")
+    } else {
+        format!("설치하지 못했습니다 ({reason})")
+    };
+    let mut notification = new_notification();
+    notification
+        .summary(&format!("Hushbox {version} 업데이트 실패"))
+        .body(&body);
+    let _ = notification.show();
+}
+
 pub fn notify_viewer_error(cmd_tx: TrayCommandSender) {
     let _ = cmd_tx;
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
