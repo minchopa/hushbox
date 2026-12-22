@@ -4,7 +4,7 @@ use minisign_verify::{PublicKey, Signature};
 /// starts with `RW`). It is empty until the release key exists. With an empty
 /// or malformed key the updater never installs anything by itself: it stays in
 /// manual mode and only opens the release page (see README, "Releasing").
-pub const PRODUCTION_PUBKEY: &str = "";
+pub const PRODUCTION_PUBKEY: &str = "RWTDXEV54G5/Z9ExaBBGFOf5dfdtTOkHGF4iE/ccCtl2VHAaXFVyz5N+";
 
 /// A usable public key. Downloading needs one, so there is no way to reach the
 /// install step without a signature check.
