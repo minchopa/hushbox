@@ -51,7 +51,10 @@ impl Tray for LinuxTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         let snap = self.snapshot();
-        let email = snap.accounts.first().map(|a| a.email.clone()).unwrap_or_default();
+        let email = match snap.accounts.first() {
+            Some(first) if !snap.needs_plain_open() => first.email.clone(),
+            _ => String::new(),
+        };
         let _ = self.cmd_tx.send(TrayCommand::Open(email));
     }
 
@@ -74,7 +77,7 @@ impl Tray for LinuxTray {
                 .into(),
             );
         }
-        if snap.accounts.is_empty() || snap.need_login {
+        if snap.needs_plain_open() {
             let tx = self.cmd_tx.clone();
             items.push(
                 StandardItem {

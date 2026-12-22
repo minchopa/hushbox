@@ -26,6 +26,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tray::{AccountUi, SharedUiState, TrayCommand, TrayCommandSender, TrayHandle, UiState};
 
+/// How long a click on a not yet confirmed account stays valid.
+const QUEUED_OPEN_SECS: u64 = 30;
+
 #[derive(Debug, Default)]
 struct Args {
     mock: bool,
@@ -304,6 +307,10 @@ struct Daemon {
     pending_fetch_epoch: Option<u64>,
     pending_fallback: Option<String>,
     /// Last logged discovery summary (logged again only when it changes).
+    /// Account of the latest open request; empty for a plain open.
+    last_named_open: String,
+    /// Named open waiting for a poll to confirm the account, and its limit.
+    queued_open: Option<(String, Instant)>,
     last_discovery: String,
     _mock_server: Option<mock::MockFeedServer>,
     dirty: bool,
@@ -411,6 +418,8 @@ async fn run(args: Args) -> Result<(), String> {
         shutdown_deadline: None,
         pending_fetch_epoch: None,
         pending_fallback: None,
+        last_named_open: String::new(),
+        queued_open: None,
         last_discovery: String::new(),
         _mock_server: mock_server,
         dirty: true,
@@ -433,6 +442,14 @@ async fn run(args: Args) -> Result<(), String> {
         daemon.open_account("").await;
     }
 
+    // One listener for the whole run: a signal that arrives while an arm below
+    // is working stays queued.
+    let (term_tx, mut term_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        termination_signal().await;
+        let _ = term_tx.send(()).await;
+    });
+
     let tick_ms = 200;
     loop {
         tokio::select! {
@@ -445,7 +462,7 @@ async fn run(args: Args) -> Result<(), String> {
             Some(ev) = ipc_rx.recv() => {
                 daemon.handle_ipc(ev).await;
             }
-            _ = termination_signal() => {
+            Some(()) = term_rx.recv() => {
                 daemon.request_quit().await;
             }
         }
@@ -469,9 +486,13 @@ impl Daemon {
     /// viewer. An empty email opens Gmail as it is (u/0 when the viewer
     /// starts). A named account opens only when the current session round
     /// confirms its index; unknown, signed-out or unverified accounts are
-    /// denied instead of falling back to u/0. Switching accounts navigates
-    /// the open viewer.
+    /// denied instead of falling back to u/0. An account that is only
+    /// unverified (each cookie sync resets that for a few seconds) opens as
+    /// soon as a poll confirms it. Switching accounts navigates the open
+    /// viewer.
     async fn open_account(&mut self, email: &str) {
+        self.queued_open = None;
+        self.last_named_open = email.to_string();
         let url = if email.is_empty() {
             None
         } else {
@@ -486,6 +507,12 @@ impl Daemon {
                 }
                 Err(reason) => {
                     println!("[daemon] open_denied reason={}", reason.label());
+                    if reason == poller::OpenDenied::Unverified
+                        && self.session.state != PollState::NeedLogin
+                    {
+                        self.queue_named_open();
+                        self.session.next_poll = StdInstant::now();
+                    }
                     return;
                 }
             }
@@ -495,6 +522,26 @@ impl Daemon {
             url,
         })
         .await;
+    }
+
+    fn queue_named_open(&mut self) {
+        if !self.last_named_open.is_empty() {
+            let until = Instant::now() + Duration::from_secs(QUEUED_OPEN_SECS);
+            self.queued_open = Some((self.last_named_open.clone(), until));
+        }
+    }
+
+    /// Opens the queued account once the current round has confirmed it.
+    async fn resume_queued_open(&mut self) {
+        let Some((email, until)) = self.queued_open.clone() else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.queued_open = None;
+            println!("[daemon] queued_open_expired");
+        } else if self.session.resolve_open_index(&email).is_ok() {
+            self.open_account(&email).await;
+        }
     }
 
     async fn update_ui(&mut self) {
@@ -517,6 +564,7 @@ impl Daemon {
                 .collect();
             ui.has_unread = self.session.accounts.iter().any(|a| a.unread > 0);
             ui.need_login = self.session.state == PollState::NeedLogin;
+            ui.session_ok = self.session.state == PollState::Ok;
             ui.offline = matches!(self.session.state, PollState::Offline { .. });
             ui.status = if ui.need_login {
                 "재로그인 필요".into()
@@ -761,7 +809,12 @@ impl Daemon {
             self.dispatch_slot_event(SlotEvent::ShutdownDeadline).await;
         }
 
-        self.poll_session().await;
+        // A starting viewer waits only a few seconds for its HelloAck; a poll on
+        // a slow network would hold up this loop for longer.
+        if !matches!(self.slot, SlotState::Spawning { .. }) {
+            self.poll_session().await;
+        }
+        self.resume_queued_open().await;
         self.update_ui().await;
     }
 
@@ -1041,6 +1094,7 @@ impl Daemon {
         let preserved = self.session.replace_cookies_with_source(cookies, from_fetch);
         if !preserved && self.slot.discard_pending_open().is_some() {
             println!("[daemon] session pending_open_discarded");
+            self.queue_named_open();
         }
         // fallback_failures is not reset here: a signed-out profile still
         // has Google cookies, so only a feed that parses counts as success.
@@ -1086,6 +1140,7 @@ impl Daemon {
         println!("[daemon] session {log_line}");
         if self.slot.discard_pending_open().is_some() {
             println!("[daemon] session pending_open_discarded reason=fetch_result");
+            self.queue_named_open();
         }
         self.session.schedule_next(StdInstant::now());
         match action {

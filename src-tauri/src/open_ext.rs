@@ -45,11 +45,31 @@ pub fn open_external(raw: &str) {
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+        // Own process group: the daemon may kill the viewer's group, and a
+        // browser started here must survive that.
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let _ = cmd.spawn();
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::process::CommandExt;
+        // The daemon's job object kills everything the viewer started, so a
+        // browser first started by ShellExecuteW would die with the window.
+        // Start the URL handler outside the job; the URL has no spaces or
+        // quotes (see validate_external_url).
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let rundll = PathBuf::from(root).join("System32").join("rundll32.exe");
+            let started = std::process::Command::new(rundll)
+                .arg("url.dll,FileProtocolHandler")
+                .arg(&target)
+                .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+                .spawn();
+            if started.is_ok() {
+                return;
+            }
+        }
         let operation: Vec<u16> = std::ffi::OsStr::new("open")
             .encode_wide()
             .chain(std::iter::once(0))

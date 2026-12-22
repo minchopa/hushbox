@@ -98,8 +98,8 @@ fn signature(ui: &UiState) -> String {
         out.push_str(&format!("{}|{};", a.email, a.unread));
     }
     out.push_str(&format!(
-        "status={}|unread={}|login={}",
-        ui.status, ui.has_unread, ui.need_login
+        "status={}|unread={}|login={}|ok={}",
+        ui.status, ui.has_unread, ui.need_login, ui.session_ok
     ));
     out
 }
@@ -115,7 +115,7 @@ fn build_menu(ui: &UiState) -> Result<Menu, String> {
         let open = MenuItem::with_id(format!("open:{}", account.email), label, true, None::<Accel>);
         menu.append(&open).map_err(|e| format!("menu: {e}"))?;
     }
-    if ui.accounts.is_empty() || ui.need_login {
+    if ui.needs_plain_open() {
         let label = if ui.need_login { "Gmail 열기 (로그인 필요)" } else { "Gmail 열기" };
         let open = MenuItem::with_id("open:", label, true, None::<Accel>);
         menu.append(&open).map_err(|e| format!("menu: {e}"))?;
