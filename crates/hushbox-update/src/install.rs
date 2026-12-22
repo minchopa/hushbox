@@ -66,6 +66,9 @@ pub enum Phase {
     Swapped,
     /// The new daemon reached `ready`.
     Committed,
+    /// The update failed and the old files are being put back. Stays until
+    /// both are.
+    RollingBack,
     /// The old files are back in place.
     RolledBack,
 }
@@ -83,7 +86,7 @@ pub struct Journal {
 impl Journal {
     /// A swap was started and neither finished nor undone.
     pub fn is_open(&self) -> bool {
-        matches!(self.phase, Phase::Swapping | Phase::Swapped)
+        matches!(self.phase, Phase::Swapping | Phase::Swapped | Phase::RollingBack)
     }
 }
 
@@ -272,7 +275,8 @@ impl SystemLauncher {
 pub struct ApplyError {
     pub reason: String,
     /// The old pair is in place again. `false` means the rollback itself
-    /// failed; the next start repairs it from the journal.
+    /// failed: `old/` is kept, and the next attempt or start repairs it from
+    /// the journal.
     pub rolled_back: bool,
 }
 
@@ -480,6 +484,22 @@ impl InstallDir {
         serde_json::from_slice(&fs::read(self.journal_path()).ok()?).ok()
     }
 
+    /// The journal of an update that is neither finished nor undone. While
+    /// there is one, `old/` must not be deleted. A journal that cannot be read
+    /// is an error as long as there are backups it may speak of.
+    fn open_journal(&self) -> Result<Option<Journal>, String> {
+        let parsed = match fs::read(self.journal_path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => Err(e.to_string()),
+            Ok(data) => serde_json::from_slice::<Journal>(&data).map_err(|e| e.to_string()),
+        };
+        match parsed {
+            Ok(journal) => Ok(Some(journal).filter(Journal::is_open)),
+            Err(_) if !Binary::SWAP_ORDER.iter().any(|b| self.backup(*b).exists()) => Ok(None),
+            Err(e) => Err(format!("journal: {e}")),
+        }
+    }
+
     fn write_journal(&self, from: Version, to: Version, phase: Phase) -> Result<(), String> {
         let journal = Journal {
             from: from.to_string(),
@@ -518,7 +538,8 @@ impl InstallDir {
     // ------------------------------------------------------- swap, rollback
 
     /// Replaces both files by the staged ones. On error the old files are put
-    /// back before this returns.
+    /// back before this returns. If an earlier update is still half undone,
+    /// this only completes that rollback and returns an error.
     pub fn swap(
         &self,
         _lock: &UpdateLock,
@@ -528,6 +549,13 @@ impl InstallDir {
         mode: SwapMode,
     ) -> Result<(), ApplyError> {
         let untouched = |reason: String| ApplyError { reason, rolled_back: true };
+        // Before anything else: `old/` may hold the only copy of an old file.
+        match self.finish_rollback(from, ops, mode) {
+            Ok(false) => {}
+            // Restoring may have moved files over the staged ones.
+            Ok(true) => return Err(untouched("an earlier failed update was undone first; try again".into())),
+            Err(reason) => return Err(ApplyError { reason, rolled_back: false }),
+        }
         for binary in Binary::SWAP_ORDER {
             if !self.staged(binary).is_file() {
                 return Err(untouched(format!("{} is not staged", binary.file_name())));
@@ -579,13 +607,52 @@ impl InstallDir {
             private_dir(&self.new_dir()).map_err(io::Error::other)?;
             rename_with_retry(ops, &current, &self.staged(binary))?;
         }
-        rename_with_retry(ops, &old, &current)?;
+        if let Err(e) = rename_with_retry(ops, &old, &current) {
+            // Better the new file than none: it can start and repair this.
+            if mode == SwapMode::MoveAside && !current.exists() {
+                let _ = rename_with_retry(ops, &self.staged(binary), &current);
+            }
+            return Err(e);
+        }
         // Renaming one link of a file over another link of it does nothing.
         match fs::remove_file(&old) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
         sync_dir(&self.dir)
+    }
+
+    /// Puts the old files back. The journal stays open until both are, even
+    /// if the new daemon had already committed.
+    fn undo(&self, from: Version, to: Version, ops: &impl FileOps, mode: SwapMode) -> Result<(), String> {
+        // Restore even if this fails, as on a full disk: renames still work.
+        let _ = self.write_journal(from, to, Phase::RollingBack);
+        self.restore(ops, mode)?;
+        self.write_journal(from, to, Phase::RolledBack)
+    }
+
+    /// Completes a rollback that failed half-way in this session. Returns
+    /// whether there was one. The caller holds the lock.
+    fn finish_rollback(&self, me: Version, ops: &impl FileOps, mode: SwapMode) -> Result<bool, String> {
+        let Some(journal) = self.open_journal()? else {
+            return Ok(false);
+        };
+        let versions = Version::parse(&journal.from).zip(Version::parse(&journal.to));
+        match versions {
+            Some((from, to)) if from == me => self.undo(from, to, ops, mode).map(|()| true),
+            // The old files do not belong to this daemon: `recover` decides.
+            _ => Err("an earlier update is unfinished; restart Hushbox".into()),
+        }
+    }
+
+    /// Before a retry: completes a rollback that failed half-way, so that both
+    /// files are the ones of the running version `me` again.
+    pub fn repair(&self, me: Version, ops: &impl FileOps, mode: SwapMode) -> Result<(), String> {
+        if check_private_dir(&self.staging()).is_err() || matches!(self.open_journal(), Ok(None)) {
+            return Ok(());
+        }
+        let _lock = self.try_lock()?.ok_or("another update is running")?;
+        self.finish_rollback(me, ops, mode).map(|_| ())
     }
 
     fn roll_back(
@@ -596,10 +663,7 @@ impl InstallDir {
         ops: &impl FileOps,
         mode: SwapMode,
     ) -> ApplyError {
-        let restored = self
-            .restore(ops, mode)
-            .and_then(|()| self.write_journal(from, to, Phase::RolledBack));
-        match restored {
+        match self.undo(from, to, ops, mode) {
             Ok(()) => ApplyError { reason, rolled_back: true },
             Err(e) => ApplyError {
                 reason: format!("{reason}; {e}"),
@@ -696,7 +760,7 @@ impl InstallDir {
         let Ok(Some(_lock)) = self.try_lock() else {
             return false;
         };
-        if self.read_journal().is_some_and(|j| j.is_open()) {
+        if !matches!(self.open_journal(), Ok(None)) {
             return true;
         }
         for marker in [self.pending_marker(), self.claimed_marker(), self.aborted_marker()] {
@@ -752,8 +816,7 @@ impl InstallDir {
         match plan {
             RecoveryPlan::Nothing => Ok(Recovery::Nothing),
             RecoveryPlan::KeepOld => {
-                self.restore(ops, mode)?;
-                self.write_journal(from, to, Phase::RolledBack)?;
+                self.undo(from, to, ops, mode)?;
                 Ok(Recovery::RolledBack)
             }
             RecoveryPlan::Finish => {
@@ -761,8 +824,7 @@ impl InstallDir {
                 Ok(Recovery::Finished)
             }
             RecoveryPlan::RestoreAndRelaunch => {
-                self.restore(ops, mode)?;
-                self.write_journal(from, to, Phase::RolledBack)?;
+                self.undo(from, to, ops, mode)?;
                 Ok(Recovery::Relaunch)
             }
             RecoveryPlan::Abandon => {
@@ -821,14 +883,20 @@ pub fn recovery_plan(after_update: bool, journal: Option<&Journal>, files: &File
         return RecoveryPlan::Nothing;
     };
     let me = files.me.to_string();
+    // The daemon is replaced last, so with its backup there was one of the
+    // viewer too. If that is gone, a rollback has already put it back.
+    let rolling_back = journal.phase == Phase::RollingBack && files.old_daemon;
+    let viewer_is_old = files.viewer.is_some_and(|v| v.to_string() == journal.from);
     if me == journal.from {
         RecoveryPlan::KeepOld
     } else if me != journal.to {
         // Another version was installed by hand since.
         RecoveryPlan::Abandon
+    } else if rolling_back {
+        RecoveryPlan::RestoreAndRelaunch
     } else if files.viewer == Some(files.me) {
         RecoveryPlan::Finish
-    } else if files.old_daemon && files.old_viewer {
+    } else if files.old_daemon && (files.old_viewer || viewer_is_old) {
         RecoveryPlan::RestoreAndRelaunch
     } else {
         RecoveryPlan::Abandon
@@ -968,8 +1036,15 @@ mod tests {
             // New daemon, but the pair does not match.
             (false, Some(Swapped), files(NEW, true, true, Some(OLD)), P::RestoreAndRelaunch),
             (false, Some(Swapped), files(NEW, true, true, None), P::RestoreAndRelaunch),
-            // ... and there is nothing to restore from.
-            (false, Some(Swapped), files(NEW, false, true, Some(OLD)), P::Abandon),
+            // A rollback put back the viewer only.
+            (false, Some(Swapped), files(NEW, false, true, Some(OLD)), P::RestoreAndRelaunch),
+            (false, Some(RollingBack), files(NEW, false, true, Some(OLD)), P::RestoreAndRelaunch),
+            (false, Some(RollingBack), files(NEW, false, true, None), P::RestoreAndRelaunch),
+            // ... the daemon only, or nothing at all.
+            (false, Some(RollingBack), files(OLD, true, false, Some(NEW)), P::KeepOld),
+            (false, Some(RollingBack), files(NEW, true, true, Some(NEW)), P::RestoreAndRelaunch),
+            // The pair does not match and there is nothing to restore from.
+            (false, Some(Swapped), files(NEW, false, true, None), P::Abandon),
             (false, Some(Swapped), files(NEW, false, false, None), P::Abandon),
             // Somebody installed another version by hand.
             (false, Some(Swapped), files(OTHER, true, true, Some(OTHER)), P::Abandon),

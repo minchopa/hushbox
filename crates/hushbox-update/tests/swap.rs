@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 use support::*;
 
+const OTHER: Version = Version::new(0, 3, 0);
 const MODES: [SwapMode; 2] = [SwapMode::LinkOver, SwapMode::MoveAside];
 
 /// Works for `budget` operations, then fails until refilled.
@@ -17,15 +18,21 @@ struct FlakyFiles {
     budget: Cell<u32>,
     /// Fails for renames into this path only.
     broken_target: Option<std::path::PathBuf>,
+    /// Fails for renames of this backup back into place.
+    broken_restore: Option<std::path::PathBuf>,
 }
 
 impl FlakyFiles {
     fn good() -> Self {
-        Self { budget: Cell::new(u32::MAX), broken_target: None }
+        Self { budget: Cell::new(u32::MAX), broken_target: None, broken_restore: None }
     }
 
     fn after(budget: u32) -> Self {
-        Self { budget: Cell::new(budget), broken_target: None }
+        Self { budget: Cell::new(budget), broken_target: None, broken_restore: None }
+    }
+
+    fn cannot_restore(t: &TestInstall, binary: Binary) -> Self {
+        Self { broken_restore: Some(backup(t, binary)), ..Self::good() }
     }
 
     fn spend(&self) -> io::Result<()> {
@@ -48,6 +55,9 @@ impl FileOps for FlakyFiles {
         self.spend()?;
         // Moving the new file in fails, moving the old one back does not.
         if self.broken_target.as_deref() == Some(to) && from.parent().unwrap().ends_with("new") {
+            return Err(io::Error::other("injected"));
+        }
+        if self.broken_restore.as_deref() == Some(from) {
             return Err(io::Error::other("injected"));
         }
         std::fs::rename(from, to)
@@ -74,6 +84,7 @@ struct FakeLauncher<'a> {
     killed: Cell<bool>,
 }
 
+#[derive(Debug)]
 struct FakeProcess {
     polls: u32,
 }
@@ -133,15 +144,23 @@ fn args() -> Vec<String> {
 }
 
 async fn hand_over(t: &TestInstall, behaviour: NewDaemon, mode: SwapMode) -> (Result<(), ApplyError>, bool) {
+    hand_over_with(t, behaviour, mode, &FlakyFiles::good()).await
+}
+
+async fn hand_over_with(
+    t: &TestInstall,
+    behaviour: NewDaemon,
+    mode: SwapMode,
+    ops: &FlakyFiles,
+) -> (Result<(), ApplyError>, bool) {
     t.stage_new();
-    let lock = t.install.try_lock().unwrap().unwrap();
-    let ops = FlakyFiles::good();
-    t.install.swap(&lock, OLD, NEW, &ops, mode).unwrap();
+    let lock = lock(t);
+    t.install.swap(&lock, OLD, NEW, ops, mode).unwrap();
     assert!(t.is_pair(NEW));
     let launcher = FakeLauncher { install: &t.install, behaviour, killed: Cell::new(false) };
     let result = t
         .install
-        .hand_over(&lock, OLD, NEW, &launcher, &args(), LIMITS, &ops, mode)
+        .hand_over(&lock, OLD, NEW, &launcher, &args(), LIMITS, ops, mode)
         .await
         .map(|_| ());
     (result, launcher.killed.get())
@@ -160,6 +179,147 @@ fn cleans_up(t: &TestInstall) -> bool {
             false
         }
     })
+}
+
+/// Like `cleans_up`: waits out a fork that still shares the last lock.
+fn lock(t: &TestInstall) -> UpdateLock {
+    (0..100)
+        .find_map(|_| {
+            t.install.try_lock().unwrap().or_else(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            })
+        })
+        .expect("the lock is free")
+}
+
+fn backup(t: &TestInstall, binary: Binary) -> std::path::PathBuf {
+    t.staging().join("old").join(binary.file_name())
+}
+
+/// The new daemon failed and `broken` could not be put back.
+async fn partly_rolled_back(behaviour: NewDaemon, mode: SwapMode, broken: Binary) -> TestInstall {
+    let t = TestInstall::new();
+    let ops = FlakyFiles::cannot_restore(&t, broken);
+    let error = hand_over_with(&t, behaviour, mode, &ops).await.0.unwrap_err();
+    assert!(!error.rolled_back && error.reason.contains(broken.program()), "{error:?}");
+    assert_unfinished(&t, broken);
+    t
+}
+
+/// `broken` is still the new version, the other file the old one, and the
+/// backup of `broken` is untouched even by a clean-up.
+fn assert_unfinished(t: &TestInstall, broken: Binary) {
+    assert!(cleans_up(t), "nothing to wait for");
+    assert_eq!(std::fs::read(backup(t, broken)).unwrap(), program(broken, OLD));
+    for binary in Binary::SWAP_ORDER {
+        let version = if binary == broken { NEW } else { OLD };
+        assert_eq!(std::fs::read(t.install.binary(binary)).unwrap(), program(binary, version));
+    }
+    assert!(t.install.read_journal().unwrap().is_open());
+}
+
+const PARTIAL: [(NewDaemon, Binary); 4] = [
+    (NewDaemon::DiesAtOnce, Binary::Viewer),
+    (NewDaemon::DiesAtOnce, Binary::Daemon),
+    // The journal already said `committed` when the rollback began.
+    (NewDaemon::CommitsThenDies, Binary::Viewer),
+    (NewDaemon::CommitsThenDies, Binary::Daemon),
+];
+
+#[tokio::test]
+async fn retry_after_a_partial_rollback_restores_the_pair_first() {
+    for mode in MODES {
+        for (behaviour, broken) in PARTIAL {
+            let t = partly_rolled_back(behaviour, mode, broken).await;
+            // Still broken: no new swap, the backup stays, however often.
+            for _ in 0..2 {
+                t.stage_new();
+                let ops = FlakyFiles::cannot_restore(&t, broken);
+                let error = t.install.swap(&lock(&t), OLD, NEW, &ops, mode).unwrap_err();
+                assert!(!error.rolled_back, "{error:?}");
+                assert_unfinished(&t, broken);
+            }
+            // Another running version must not use these backups.
+            let error = t.install.swap(&lock(&t), NEW, OTHER, &FlakyFiles::good(), mode).unwrap_err();
+            assert!(!error.rolled_back, "{error:?}");
+            assert_unfinished(&t, broken);
+
+            // The cause is gone: the old pair comes back, then updates work.
+            t.stage_new();
+            let error = t.install.swap(&lock(&t), OLD, OTHER, &FlakyFiles::good(), mode).unwrap_err();
+            assert!(error.rolled_back, "{error:?}");
+            assert!(t.is_pair(OLD));
+            let journal = t.install.read_journal().unwrap();
+            assert_eq!((journal.phase, journal.to), (Phase::RolledBack, NEW.to_string()));
+            t.stage_new();
+            t.install.swap(&lock(&t), OLD, NEW, &FlakyFiles::good(), mode).unwrap();
+            assert!(t.is_pair(NEW));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_after_a_partial_rollback_restores_the_pair() {
+    for mode in MODES {
+        for (behaviour, broken) in PARTIAL {
+            let t = partly_rolled_back(behaviour, mode, broken).await;
+            // The daemon file that is installed is the one that starts.
+            let (me, expected) = match broken {
+                Binary::Viewer => (OLD, Recovery::RolledBack),
+                Binary::Daemon => (NEW, Recovery::Relaunch),
+            };
+            let wait = Duration::from_secs(2);
+            let ops = FlakyFiles::cannot_restore(&t, broken);
+            t.install.recover(me, &TextProbe, &ops, mode, wait).await.unwrap_err();
+            assert_unfinished(&t, broken);
+            let recovery = t.install.recover(me, &TextProbe, &FlakyFiles::good(), mode, wait).await;
+            assert_eq!(recovery.unwrap(), expected, "{mode:?} {broken:?}");
+            assert!(t.is_pair(OLD));
+            assert_eq!(phase(&t), Phase::RolledBack);
+            assert!(cleans_up(&t));
+            assert!(t.is_pair(OLD));
+        }
+    }
+}
+
+/// Neither file came back: the new daemon had failed, so a restart must not
+/// declare the update finished.
+#[tokio::test]
+async fn restart_after_a_rollback_that_restored_nothing() {
+    for mode in MODES {
+        let t = TestInstall::new();
+        t.stage_new();
+        let guard = lock(&t);
+        t.install.swap(&guard, OLD, NEW, &FlakyFiles::good(), mode).unwrap();
+        let launcher =
+            FakeLauncher { install: &t.install, behaviour: NewDaemon::DiesAtOnce, killed: Cell::new(false) };
+        let error = t
+            .install
+            .hand_over(&guard, OLD, NEW, &launcher, &args(), LIMITS, &FlakyFiles::after(0), mode)
+            .await
+            .unwrap_err();
+        assert!(!error.rolled_back && t.is_pair(NEW), "{error:?}");
+        drop(guard);
+        let recovery = t
+            .install
+            .recover(NEW, &TextProbe, &FlakyFiles::good(), mode, Duration::from_secs(2))
+            .await;
+        assert_eq!(recovery.unwrap(), Recovery::Relaunch);
+        assert!(t.is_pair(OLD));
+    }
+}
+
+#[tokio::test]
+async fn unreadable_journal_keeps_the_backups() {
+    let t = partly_rolled_back(NewDaemon::DiesAtOnce, SwapMode::NATIVE, Binary::Viewer).await;
+    std::fs::write(t.staging().join("journal.json"), b"{").unwrap();
+    t.stage_new();
+    let error = t.install.swap(&lock(&t), OLD, NEW, &SystemFiles, SwapMode::NATIVE).unwrap_err();
+    assert!(!error.rolled_back, "{error:?}");
+    assert!(cleans_up(&t));
+    let kept = std::fs::read(backup(&t, Binary::Viewer)).unwrap();
+    assert_eq!(kept, program(Binary::Viewer, OLD));
 }
 
 #[tokio::test]
@@ -260,6 +420,7 @@ fn second_file_failure_restores_the_first() {
         let ops = FlakyFiles {
             budget: Cell::new(u32::MAX),
             broken_target: Some(t.install.binary(Binary::Daemon)),
+            broken_restore: None,
         };
         let error = t.install.swap(&lock, OLD, NEW, &ops, mode).unwrap_err();
         assert!(error.rolled_back && error.reason.contains("hushbox-daemon"), "{error:?}");

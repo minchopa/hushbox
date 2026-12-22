@@ -226,7 +226,24 @@ impl Updater {
             }
             return UpdateAction::None;
         }
+        // Before the manual-mode check: a half-undone update may be the reason
+        // that this install looks unusable.
+        let repaired = if self.machine.is_busy() {
+            Ok(())
+        } else {
+            self.install.repair(self.current, &SystemFiles, SwapMode::NATIVE)
+        };
         let manual = self.can_install();
+        if let Err(reason) = repaired {
+            println!("[daemon] update_repair_failed error={reason}");
+            use hushbox_update::state::UpdateState as S;
+            if let (Ok(()), S::Available { version, .. } | S::Failed { version, .. }) =
+                (&manual, self.machine.state())
+            {
+                // No new download on top of a mixed pair; the next click tries again.
+                return UpdateAction::NotifyFailed { version: *version, reason, rolled_back: false };
+            }
+        }
         if let Err(reason) = &manual {
             println!("[daemon] update_manual reason={reason}");
         }
@@ -655,6 +672,46 @@ mod tests {
             assert_eq!(s.requests.load(Ordering::SeqCst), 1);
             std::fs::remove_dir_all(&s.dir).unwrap();
         }
+    }
+
+    /// A click after a half-failed rollback restores the pair before anything
+    /// is downloaded, and downloads nothing while that is impossible.
+    #[tokio::test]
+    async fn retry_repairs_a_partial_rollback_first() {
+        use hushbox_update::install::Binary;
+        let mut s = setup("repair", true, "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3");
+        s.updater.on_request();
+        check_result(&mut s).await;
+        let version = Version::new(99, 0, 0);
+
+        // The daemon is back, the viewer is still the new one.
+        let install = s.updater.install.clone();
+        install.prepare_staging().unwrap();
+        let staging = s.dir.join(".hushbox-update");
+        let backup = staging.join("old").join(Binary::Viewer.file_name());
+        std::fs::create_dir(staging.join("old")).unwrap();
+        std::fs::write(&backup, b"x").unwrap();
+        std::fs::write(install.binary(Binary::Viewer), b"new").unwrap();
+        let journal = |from: Version| {
+            let text = format!(r#"{{"from":"{from}","to":"99.0.0","phase":"rolling_back"}}"#);
+            std::fs::write(staging.join("journal.json"), text).unwrap();
+        };
+
+        // Backups of another version: refused, kept.
+        journal(Version::new(0, 0, 1));
+        let action = s.updater.on_request();
+        assert!(matches!(action, UpdateAction::NotifyFailed { rolled_back: false, .. }), "{action:?}");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"x");
+        s.updater.tick();
+        assert!(backup.exists(), "the clean-up keeps it too");
+
+        journal(current_version());
+        assert_eq!(s.updater.on_request(), UpdateAction::StartDownload(version));
+        for binary in Binary::SWAP_ORDER {
+            assert_eq!(std::fs::read(install.binary(binary)).unwrap(), b"x");
+        }
+        assert!(!install.read_journal().unwrap().is_open());
+        std::fs::remove_dir_all(&s.dir).unwrap();
     }
 
     #[tokio::test]
