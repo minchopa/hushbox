@@ -61,10 +61,11 @@ impl SlotState {
     }
 
     /// Drops a queued reopen URL when the session changes underneath a
-    /// stopping viewer, so the next spawn cannot open a stale account.
+    /// stopping viewer, so the next spawn cannot open a stale account. A
+    /// queued open without a URL names no account and stays queued.
     pub fn discard_pending_open(&mut self) -> Option<PendingOpen> {
         match self {
-            SlotState::Stopping { next, .. } => next.take(),
+            SlotState::Stopping { next, .. } => next.take_if(|open| open.url.is_some()),
             _ => None,
         }
     }
@@ -619,6 +620,17 @@ mod tests {
             transition(&mut s, SlotEvent::Quit, 180),
             vec![SlotAction::ExitDaemon]
         );
+    }
+
+    #[test]
+    fn session_change_keeps_a_plain_open() {
+        let mut s = SlotState::Fetching { account_id: "main".into() };
+        transition(&mut s, open("main"), 180);
+        assert!(s.discard_pending_open().is_none());
+        let actions = transition(&mut s, SlotEvent::Exited, 180);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, SlotAction::SpawnViewer { mode: ViewerMode::View, .. })));
     }
 
     #[test]

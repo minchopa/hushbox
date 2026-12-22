@@ -6,6 +6,8 @@ use crate::atom::AtomEntry;
 #[derive(Debug, Default, Clone)]
 pub struct NewMailTracker {
     seen: Option<Vec<String>>,
+    /// Latest `modified` time (UTC, RFC 3339) seen so far.
+    newest: Option<String>,
     max_reported: usize,
 }
 
@@ -21,12 +23,25 @@ impl NewMailTracker {
     pub fn new(max_reported: usize) -> Self {
         Self {
             seen: None,
+            newest: None,
             max_reported: if max_reported == 0 { 20 } else { max_reported },
         }
     }
 
     pub fn observe(&mut self, entries: &[AtomEntry]) -> Notification {
         let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        // The feed lists only the newest 20 unread messages, so reading one pulls an older,
+        // never-seen message in. Only entries at least as recent as the last poll are new mail.
+        let newest_before = self.newest.clone();
+        let is_recent = |e: &AtomEntry| match (&e.modified, &newest_before) {
+            (Some(m), Some(n)) => m >= n,
+            _ => true,
+        };
+        if let Some(latest) = entries.iter().filter_map(|e| e.modified.as_ref()).max() {
+            if self.newest.as_ref().is_none_or(|n| latest > n) {
+                self.newest = Some(latest.clone());
+            }
+        }
         match &mut self.seen {
             None => {
                 let count = ids.len();
@@ -34,12 +49,21 @@ impl NewMailTracker {
                 Notification::Baseline { count }
             }
             Some(seen) => {
-                let new_ids: Vec<String> = ids
+                let unseen: Vec<&AtomEntry> =
+                    entries.iter().filter(|e| !seen.contains(&e.id)).collect();
+                let new_ids: Vec<String> = unseen
                     .iter()
-                    .filter(|id| !seen.contains(id))
-                    .cloned()
+                    .filter(|e| is_recent(e))
+                    .map(|e| e.id.clone())
                     .collect();
+                let older: Vec<String> = unseen
+                    .iter()
+                    .filter(|e| !is_recent(e))
+                    .map(|e| e.id.clone())
+                    .collect();
+                seen.extend(older);
                 if new_ids.is_empty() {
+                    trim_seen(seen);
                     return Notification::None;
                 }
                 let titles: Vec<String> = entries
@@ -55,13 +79,17 @@ impl NewMailTracker {
                     };
                 }
                 seen.extend(new_ids.iter().cloned());
-                if seen.len() > 500 {
-                    let drop = seen.len() - 500;
-                    seen.drain(0..drop);
-                }
+                trim_seen(seen);
                 Notification::New(titles)
             }
         }
+    }
+}
+
+fn trim_seen(seen: &mut Vec<String>) {
+    if seen.len() > 500 {
+        let drop = seen.len() - 500;
+        seen.drain(0..drop);
     }
 }
 
@@ -94,6 +122,22 @@ mod tests {
             Notification::New(vec!["B".to_string()])
         );
         assert_eq!(t.observe(&[b, a]), Notification::None);
+    }
+
+    #[test]
+    fn older_unread_mail_entering_the_feed_is_not_new() {
+        let dated = |id: usize| AtomEntry {
+            modified: Some(format!("2026-12-20T00:{id:02}:00Z")),
+            ..entry(&format!("id-{id}"), &format!("T{id}"))
+        };
+        let mut t = NewMailTracker::new(20);
+        let feed: Vec<_> = (10..30).rev().map(dated).collect();
+        assert_eq!(t.observe(&feed), Notification::Baseline { count: 20 });
+        // The newest one was read, so an older unread message takes the free place.
+        let feed: Vec<_> = (9..29).rev().map(dated).collect();
+        assert_eq!(t.observe(&feed), Notification::None);
+        let feed: Vec<_> = (10..29).chain([31]).rev().map(dated).collect();
+        assert_eq!(t.observe(&feed), Notification::New(vec!["T31".to_string()]));
     }
 
     #[test]

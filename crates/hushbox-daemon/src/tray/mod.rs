@@ -27,6 +27,8 @@ pub struct UiState {
     /// The shared session needs a new sign-in.
     pub need_login: bool,
     pub offline: bool,
+    /// The last poll succeeded, so opening a named account can work.
+    pub session_ok: bool,
 }
 
 pub type SharedUiState = Arc<Mutex<UiState>>;
@@ -59,6 +61,11 @@ impl Badge {
 }
 
 impl UiState {
+    /// Shows a plain "Gmail 열기" item: named accounts cannot open right now.
+    pub fn needs_plain_open(&self) -> bool {
+        self.accounts.is_empty() || !self.session_ok
+    }
+
     pub fn badge(&self) -> Badge {
         if self.need_login {
             Badge::Login

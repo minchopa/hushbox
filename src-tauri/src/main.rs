@@ -464,7 +464,7 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
                 };
                 let key = key.to_ascii_lowercase();
                 match key.as_str() {
-                    "w" | "x" => {
+                    "w" => {
                         hide_window(&win, &ctx_keys);
                         gtk::glib::Propagation::Stop
                     }
