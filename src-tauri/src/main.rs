@@ -565,15 +565,58 @@ fn sync_cookies_in_background(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     thread::spawn(move || send_cookie_sync(&window, &ctx.client, &ctx.feed_url, false));
 }
 
-/// Blocking cookie read and send. Call only from a thread that is not the
-/// main thread (see `sync_cookies_in_background`).
-fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, from_fetch: bool) {
-    let Ok(url) = Url::parse(feed_url) else {
-        return;
-    };
-    let cookies: Vec<CookieEntry> = match window.cookies_for_url(url) {
-        Ok(list) => list
-            .into_iter()
+fn cookie_fingerprint(
+    cookies: &[CookieEntry],
+) -> Vec<(&str, &str, Option<&str>, Option<&str>, bool, bool)> {
+    let mut out: Vec<_> = cookies
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.value.expose(),
+                c.domain.as_deref(),
+                c.path.as_deref(),
+                c.secure,
+                c.http_only,
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn same_cookie_session(before: &[CookieEntry], after: &[CookieEntry]) -> bool {
+    !before.is_empty() && !after.is_empty() && cookie_fingerprint(before) == cookie_fingerprint(after)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostFetchSync {
+    None,
+    Preserve,
+    Revalidate,
+}
+
+fn post_fetch_sync(
+    ok: bool,
+    before: Option<&[CookieEntry]>,
+    after: &[CookieEntry],
+) -> PostFetchSync {
+    if !ok {
+        return PostFetchSync::None;
+    }
+    match before {
+        Some(before) if same_cookie_session(before, after) => PostFetchSync::Preserve,
+        _ => PostFetchSync::Revalidate,
+    }
+}
+
+/// Blocking cookie read. Call only from a thread that is not the main thread
+/// (see `sync_cookies_in_background`).
+fn read_feed_cookies(window: &WebviewWindow, feed_url: &str) -> Option<Vec<CookieEntry>> {
+    let url = Url::parse(feed_url).ok()?;
+    let list = window.cookies_for_url(url).ok()?;
+    Some(
+        list.into_iter()
             .map(|c| CookieEntry {
                 name: c.name().to_string(),
                 value: SecretString::new(c.value().to_string()),
@@ -584,12 +627,22 @@ fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, 
                 expires: None,
             })
             .collect(),
-        Err(_) => return,
-    };
+    )
+}
+
+fn send_cookies(client: &IpcClient, cookies: Vec<CookieEntry>, from_fetch: bool) {
     let _ = client.send(&IpcMessage::CookieSync {
         cookies,
         from_fetch,
     });
+}
+
+/// Blocking cookie read and send. Call only from a thread that is not the
+/// main thread (see `sync_cookies_in_background`).
+fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, from_fetch: bool) {
+    if let Some(cookies) = read_feed_cookies(window, feed_url) {
+        send_cookies(client, cookies, from_fetch);
+    }
 }
 
 fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
@@ -635,6 +688,7 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
     let ctx = ctx.clone();
     let window = window.clone();
     thread::spawn(move || {
+        let before_cookies = read_feed_cookies(&window, &ctx.feed_url);
         let feed_url = ctx.feed_url.clone();
         let result = match webview_js::fetch_feed_via_webview(&window, &feed_url) {
             Ok((status, text)) => match classify_fetched_body(status, &text) {
@@ -650,10 +704,26 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
         };
         let result = hushbox_core::ipc::bounded_feed_result(result);
         let ok = matches!(result, FeedResult::Ok { .. });
-        let _ = ctx.client.send(&IpcMessage::FeedResult { result });
-        ctx.fetch_result_sent.store(true, Ordering::SeqCst);
-        if ok {
-            send_cookie_sync(&window, &ctx.client, &ctx.feed_url, true);
+        let after_cookies = if ok {
+            read_feed_cookies(&window, &ctx.feed_url).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        match post_fetch_sync(ok, before_cookies.as_deref(), &after_cookies) {
+            PostFetchSync::Preserve => {
+                let _ = ctx.client.send(&IpcMessage::FeedResult { result });
+                ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+                send_cookies(&ctx.client, after_cookies, true);
+            }
+            PostFetchSync::Revalidate => {
+                send_cookies(&ctx.client, after_cookies, false);
+                let _ = ctx.client.send(&IpcMessage::FeedResult { result });
+                ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+            }
+            PostFetchSync::None => {
+                let _ = ctx.client.send(&IpcMessage::FeedResult { result });
+                ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+            }
         }
         if exit_after {
             let _ = ctx.client.send(&IpcMessage::Exiting {
@@ -819,5 +889,52 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(parse_viewer_args(&plain).unwrap().initial_url, None);
+    }
+
+    fn test_cookie(name: &str, value: &str) -> CookieEntry {
+        CookieEntry {
+            name: name.into(),
+            value: SecretString::new(value.into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }
+    }
+
+    #[test]
+    fn post_fetch_plan_revalidates_on_cookie_change_or_uncertainty() {
+        let before = vec![test_cookie("SID", "a")];
+        let switched = vec![test_cookie("SID", "b")];
+        assert_eq!(
+            post_fetch_sync(true, Some(&before), &before),
+            PostFetchSync::Preserve
+        );
+        assert_eq!(
+            post_fetch_sync(true, Some(&before), &switched),
+            PostFetchSync::Revalidate
+        );
+        assert_eq!(
+            post_fetch_sync(true, None, &before),
+            PostFetchSync::Revalidate
+        );
+        assert_eq!(
+            post_fetch_sync(true, Some(&before), &[]),
+            PostFetchSync::Revalidate
+        );
+        assert_eq!(post_fetch_sync(false, Some(&before), &before), PostFetchSync::None);
+    }
+
+    #[test]
+    fn cookie_snapshot_detects_session_switch() {
+        let before = vec![test_cookie("SID", "a"), test_cookie("HSID", "h")];
+        let reordered = vec![test_cookie("HSID", "h"), test_cookie("SID", "a")];
+        assert!(same_cookie_session(&before, &reordered));
+        let switched = vec![test_cookie("SID", "b"), test_cookie("HSID", "h")];
+        assert!(!same_cookie_session(&before, &switched));
+        assert!(!same_cookie_session(&before, &[]));
+        assert!(!same_cookie_session(&[], &before));
+        assert!(!same_cookie_session(&[], &[]));
     }
 }

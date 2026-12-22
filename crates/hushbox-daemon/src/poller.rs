@@ -196,7 +196,9 @@ impl SessionRuntime {
         cookies: Vec<hushbox_core::cookie::CookieEntry>,
         from_fetch: bool,
     ) -> bool {
-        let preserve = from_fetch && self.verified_fetch_epoch == Some(self.session_epoch);
+        let preserve = from_fetch
+            && !cookies.is_empty()
+            && self.verified_fetch_epoch == Some(self.session_epoch);
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.verified_fetch_epoch = None;
         self.jar.replace(cookies);
@@ -272,6 +274,7 @@ impl SessionRuntime {
         fetch_epoch: u64,
         result: FeedResult,
     ) -> Option<PollAction> {
+        self.verified_fetch_epoch = None;
         if fetch_epoch != self.session_epoch {
             return None;
         }
@@ -963,5 +966,108 @@ mod tests {
         ));
         assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
         assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+    }
+
+    fn test_cookie(value: &str) -> hushbox_core::cookie::CookieEntry {
+        use hushbox_core::cookie::{CookieEntry, SecretString};
+        CookieEntry {
+            name: "SID".into(),
+            value: SecretString::new(value.into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }
+    }
+
+    #[test]
+    fn session_switch_before_post_fetch_cookie_sync_never_opens_account() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        let fetch_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                fetch_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            )
+            .is_some());
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+
+        // The session moved to B and its normal sync arrived first.
+        assert!(!rt.replace_cookies_with_source(vec![test_cookie("session-b")], false));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+
+        // The delayed post-fetch sync from A may not preserve an old mapping.
+        assert!(!rt.replace_cookies_with_source(vec![test_cookie("session-a")], true));
+        assert_eq!(resolved_url(&rt, A), None);
+        assert_eq!(resolved_url(&rt, B), None);
+
+        // A delayed feed result from the old epoch is also discarded.
+        assert_eq!(
+            rt.apply_fetch_result(
+                fetch_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            ),
+            None
+        );
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+    }
+
+    #[test]
+    fn empty_post_fetch_cookie_sync_invalidates_mapping() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        let fetch_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                fetch_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            )
+            .is_some());
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+        assert!(!rt.replace_cookies_with_source(vec![], true));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(resolved_url(&rt, A), None);
+    }
+
+    #[test]
+    fn new_fetch_result_clears_previous_verified_epoch() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        let fetch_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                fetch_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            )
+            .is_some());
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+
+        let stale_epoch = fetch_epoch.wrapping_sub(1);
+        assert_eq!(
+            rt.apply_fetch_result(
+                stale_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            ),
+            None
+        );
+        assert!(!rt.replace_cookies_with_source(vec![test_cookie("session-a")], true));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
     }
 }

@@ -1051,11 +1051,11 @@ impl Daemon {
             ) {
                 self.session.state = PollState::NoCookies;
             }
-            if !preserved {
-                let soon = StdInstant::now() + Duration::from_secs(2);
-                if self.session.next_poll > soon {
-                    self.session.next_poll = soon;
-                }
+        }
+        if !preserved {
+            let soon = StdInstant::now() + Duration::from_secs(2);
+            if self.session.next_poll > soon {
+                self.session.next_poll = soon;
             }
         }
         println!(
@@ -1084,6 +1084,9 @@ impl Daemon {
             return;
         };
         println!("[daemon] session {log_line}");
+        if self.slot.discard_pending_open().is_some() {
+            println!("[daemon] session pending_open_discarded reason=fetch_result");
+        }
         self.session.schedule_next(StdInstant::now());
         match action {
             PollAction::Baseline { .. } | PollAction::NewMail { .. } | PollAction::None => {
