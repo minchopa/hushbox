@@ -477,6 +477,7 @@ impl Daemon {
         } else {
             match self.session.resolve_open_index(email) {
                 Ok(index) => {
+                    println!("[daemon] open_allowed index={index}");
                     if self._mock_server.is_some() {
                         None
                     } else {
@@ -983,8 +984,8 @@ impl Daemon {
                     IpcMessage::Ready => {
                         println!("[daemon] viewer_ready account={account_id}");
                     }
-                    IpcMessage::CookieSync { cookies } => {
-                        self.handle_cookie_sync(&account_id, cookies);
+                    IpcMessage::CookieSync { cookies, from_fetch } => {
+                        self.handle_cookie_sync(&account_id, cookies, from_fetch);
                     }
                     // The viewer also repeats its current window state now and
                     // then; dispatch_slot_event logs only real slot changes.
@@ -1032,13 +1033,13 @@ impl Daemon {
     /// Cookies from the shared profile. Every sync also starts a poll round
     /// soon, so an account added in Gmail's own menu (the viewer syncs on
     /// each page load) shows in the tray within seconds.
-    fn handle_cookie_sync(&mut self, account_id: &str, cookies: Vec<CookieEntry>) {
+    fn handle_cookie_sync(&mut self, account_id: &str, cookies: Vec<CookieEntry>, from_fetch: bool) {
         if account_id != SESSION_PROFILE_ID {
             return;
         }
         let non_empty = !cookies.is_empty();
-        self.session.replace_cookies(cookies);
-        if self.slot.discard_pending_open().is_some() {
+        let preserved = self.session.replace_cookies_with_source(cookies, from_fetch);
+        if !preserved && self.slot.discard_pending_open().is_some() {
             println!("[daemon] session pending_open_discarded");
         }
         // fallback_failures is not reset here: a signed-out profile still
@@ -1050,13 +1051,15 @@ impl Daemon {
             ) {
                 self.session.state = PollState::NoCookies;
             }
-            let soon = StdInstant::now() + Duration::from_secs(2);
-            if self.session.next_poll > soon {
-                self.session.next_poll = soon;
+            if !preserved {
+                let soon = StdInstant::now() + Duration::from_secs(2);
+                if self.session.next_poll > soon {
+                    self.session.next_poll = soon;
+                }
             }
         }
         println!(
-            "[daemon] session cookie_sync count={} empty={}",
+            "[daemon] session cookie_sync count={} empty={} from_fetch={from_fetch} preserved={preserved}",
             self.session.jar.len(),
             !non_empty
         );

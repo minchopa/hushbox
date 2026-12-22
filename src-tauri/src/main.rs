@@ -422,7 +422,7 @@ fn run_viewer(
                     }
                     if !ctx_timer.done.load(Ordering::SeqCst) {
                         if let Some(w) = ctx_timer.window() {
-                            send_cookie_sync(&w, &ctx_timer.client, &ctx_timer.feed_url);
+                            send_cookie_sync(&w, &ctx_timer.client, &ctx_timer.feed_url, false);
                         }
                     }
                 });
@@ -562,12 +562,12 @@ fn hide_window(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
 fn sync_cookies_in_background(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     let window = window.clone();
     let ctx = ctx.clone();
-    thread::spawn(move || send_cookie_sync(&window, &ctx.client, &ctx.feed_url));
+    thread::spawn(move || send_cookie_sync(&window, &ctx.client, &ctx.feed_url, false));
 }
 
 /// Blocking cookie read and send. Call only from a thread that is not the
 /// main thread (see `sync_cookies_in_background`).
-fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str) {
+fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, from_fetch: bool) {
     let Ok(url) = Url::parse(feed_url) else {
         return;
     };
@@ -586,7 +586,10 @@ fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str) 
             .collect(),
         Err(_) => return,
     };
-    let _ = client.send(&IpcMessage::CookieSync { cookies });
+    let _ = client.send(&IpcMessage::CookieSync {
+        cookies,
+        from_fetch,
+    });
 }
 
 fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
@@ -650,7 +653,7 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
         let _ = ctx.client.send(&IpcMessage::FeedResult { result });
         ctx.fetch_result_sent.store(true, Ordering::SeqCst);
         if ok {
-            send_cookie_sync(&window, &ctx.client, &ctx.feed_url);
+            send_cookie_sync(&window, &ctx.client, &ctx.feed_url, true);
         }
         if exit_after {
             let _ = ctx.client.send(&IpcMessage::Exiting {
@@ -716,7 +719,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx_sync = ctx.clone();
                 thread::spawn(move || {
-                    send_cookie_sync(&window, &ctx_sync.client, &ctx_sync.feed_url);
+                    send_cookie_sync(&window, &ctx_sync.client, &ctx_sync.feed_url, false);
                     let _ = tx.send(());
                 });
                 let _ = rx.recv_timeout(Duration::from_secs(2));
