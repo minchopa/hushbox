@@ -49,6 +49,11 @@ impl ViewerCtx {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The updater runs this before it installs the file: no GTK or WebView.
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("hushbox-viewer {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.is_empty() {
         direct_show();
         return;

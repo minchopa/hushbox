@@ -24,6 +24,8 @@ pub fn run_tray_thread(
         } else {
             match id.as_str() {
                 "check" => Some(TrayCommand::CheckNow),
+                "update-apply" => Some(TrayCommand::UpdateApply),
+                "update-page" => Some(TrayCommand::UpdateOpenPage),
                 "quit" => Some(TrayCommand::Quit),
                 _ => None,
             }
@@ -98,8 +100,8 @@ fn signature(ui: &UiState) -> String {
         out.push_str(&format!("{}|{};", a.email, a.unread));
     }
     out.push_str(&format!(
-        "status={}|unread={}|login={}|ok={}",
-        ui.status, ui.has_unread, ui.need_login, ui.session_ok
+        "status={}|unread={}|login={}|ok={}|update={:?}",
+        ui.status, ui.has_unread, ui.need_login, ui.session_ok, ui.update
     ));
     out
 }
@@ -124,6 +126,14 @@ fn build_menu(ui: &UiState) -> Result<Menu, String> {
     menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
     let check = MenuItem::with_id("check", "지금 확인", true, None::<tray_icon::menu::accelerator::Accelerator>);
     menu.append(&check).map_err(|e| format!("menu: {e}"))?;
+    if let Some((label, command)) = ui.update.item() {
+        let id = match command {
+            Some(TrayCommand::UpdateOpenPage) => "update-page",
+            _ => "update-apply",
+        };
+        let update = MenuItem::with_id(id, label, command.is_some(), None::<Accel>);
+        menu.append(&update).map_err(|e| format!("menu: {e}"))?;
+    }
     let sep = PredefinedMenuItem::separator();
     menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
     let status_text = if ui.status.is_empty() {

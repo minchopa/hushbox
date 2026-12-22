@@ -73,6 +73,7 @@ daemon → viewer
   Shutdown{deadline_ms}
 client(두 번째 실행) → daemon
   Show{account_id?}
+  UpdateRequest                      // hushbox-daemon --update. 인자 없음, 트레이 업데이트 항목과 같은 동작
 ```
 
 ### 쿠키 규칙
@@ -148,6 +149,8 @@ crates/hushbox-daemon/
   src/jar.rs                  메모리 쿠키 jar
   src/notify.rs
   src/tray/{mod,linux,windows}.rs
+  src/update.rs               업데이터 연결: 확인 시점, 트레이·알림, 새 데몬에 넘기는 순서
+crates/hushbox-update/          GUI 의존 0: 버전 비교, 릴리스 확인, 서명·체크섬 검증, 두 파일 교체·롤백·복구(11절)
 src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
   src/main.rs, lib.rs         모드 분기(view/fetch)
   src/ipc_client.rs, window.rs, navigation.rs, cookies.rs, fetch.rs
@@ -155,6 +158,8 @@ src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
 packaging/linux/hushbox.desktop     Exec=hushbox-daemon --show
 scripts/measure_idle.sh       프로세스 트리 PSS 측정(measure_s3.sh 확장)
 .github/workflows/build.yml   Linux 빌드·테스트·의존성 검사, Windows 빌드
+.github/workflows/release.yml 태그 푸시로 서명된 릴리스 게시(수동 실행은 게시 없는 시험)
+scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서명
 ```
 
 ## 7. 마일스톤 (앞 단계가 통과해야 다음으로)
@@ -178,10 +183,65 @@ scripts/measure_idle.sh       프로세스 트리 PSS 측정(measure_s3.sh 확�
 10. Windows: CI에서 두 바이너리 빌드 성공. 실기 동작은 v0.1에서 약속하지 않고 스모크 결과만 보고한다.
 
 ## 9. v0.1 제외
-`mailto` 처리기, 로그인 시 자동 시작, IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 자동 업데이트, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
+`mailto` 처리기, 로그인 시 자동 시작, IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
 
 ## 10. 검증되지 않은 것과 결정 필요 사항
 1. **실제 Gmail 계정 로그인 검증이 필요하다.** 2단계 인증 통과, 실제 쿠키로 Atom 피드 200 응답, 데몬 요청이 WebView 세션을 깨지 않는지는 실제 계정 로그인으로 확인해야 한다. 여기서 실패하면 폴백(`fetch` 모드)을 기본 경로로 바꾸고, 그 경우 폴링 때마다 viewer가 잠깐 뜨므로 주기를 5분 이상으로 늘려야 한다.
 2. (2026-12-17 결정) 알림 지연은 기본 60초 폴링으로 충분하다. IMAP 옵션은 앞당기지 않는다.
 3. (2026-12-17 결정) 기능 기준은 "표준 화면 기능 유지, Chrome 전용 기능(오프라인 메일, Gmail 내 Meet 통화) 제외"다.
 4. Windows 실기 동작(트레이 메시지 펌프, 토스트 클릭, named pipe DACL)은 추가 검증이 필요하다.
+
+## 11. 자동 업데이트
+
+### 범위
+- 데몬이 하루 한 번 GitHub의 최신 릴리스를 확인해 알리고, 사용자가 누르면 두 바이너리를 한 쌍으로 바꾸고 재시작한다. 내려받기·교체·재시작은 사용자가 누른 뒤에만 한다.
+- 하지 않는 것: 자동 설치, 권한 상승(sudo/UAC), 프리릴리스 채널, 델타 업데이트, 이전 버전으로 되돌리는 메뉴, x86_64 외 아키텍처, 코드 서명 인증서, 설치 프로그램.
+- 업데이터는 아카이브를 풀지 않는다. 릴리스에 따로 올린 바이너리 원본 2개만 받는다. 그래서 압축 해제 코드와 경로 탈출 문제가 없다.
+
+### 확인
+- `GET https://api.github.com/repos/minchopa/hushbox/releases/latest`. 토큰·쿠키·Referer를 보내지 않는다. 응답에서는 `tag_name`, `draft`, `prerelease`만 쓰고 내려받을 주소는 상수로 조립한다.
+- 시작 2분 뒤 첫 확인, 그 뒤 24시간마다. 시각·ETag·알린 버전은 `<데이터 폴더>/update.json`(0600)에 둔다. 재시작해도 24시간 안에는 다시 묻지 않고, 이미 찾은 새 버전은 파일에서 바로 보여 준다.
+- 실패하면 1시간부터 두 배씩 최대 24시간까지 미루고 로그만 남긴다. 403/429의 한도 헤더를 따른다. 릴리스가 하나도 없는 404는 새 버전 없음으로 본다.
+- `v숫자.숫자.숫자` 태그이고 draft·prerelease가 아니며 현재보다 클 때만 새 버전이다. 앞자리 0(`v01.2.3`)도 거부한다. 릴리스가 철회되면 제안도 거둔다.
+- `update_check = false`와 `--mock`에서는 요청을 하나도 보내지 않는다. `--update`로 요청해도 마찬가지다.
+
+### 내려받기와 검증
+- 순서: `SHA256SUMS`와 서명 받기 → 내장 공개키로 서명 확인 → 엄격 해석 → 두 파일을 받으며 SHA-256 계산 → fsync, 0755 → `--version` 실행(10초 제한)으로 버전 확인. 하나라도 틀리면 받은 파일을 지우고 끝낸다. 설치된 파일은 그대로다.
+- HTTPS만, 리다이렉트는 최대 3회이고 허용 호스트 네 곳(`api.github.com`, `github.com`, `release-assets.githubusercontent.com`, `objects.githubusercontent.com`)으로만 따라간다. 크기 상한은 API 1MiB, `SHA256SUMS` 64KiB, 서명 4KiB, 바이너리 100MiB다.
+- 서명은 minisign Ed25519(prehashed)다. minisign 2의 기본 키인 SLH-DSA는 서명이 약 10KiB라 상한을 넘으므로 받지 않는다.
+- 공개키는 `crates/hushbox-update/src/sig.rs`의 `PRODUCTION_PUBKEY` 한 곳이다. 비어 있거나 형식이 틀리면 수동 모드가 된다. 검증을 건너뛰는 경로는 없다(내려받기 함수가 해석된 키를 인자로 요구한다).
+- 시험용 주소와 키(`HUSHBOX_UPDATE_BASE_URL`, `HUSHBOX_UPDATE_PUBKEY`)는 debug 빌드에서만 읽고 주소는 loopback만 받는다. release 바이너리에는 이 변수 이름 자체가 없다.
+
+### 수동 모드
+스스로 교체할 수 없으면 알림과 트레이 항목이 릴리스 페이지 열기로 바뀐다. 조건: 공개키 없음, 설치 폴더에 쓸 수 없음, 폴더나 파일이 다른 사용자 소유, 폴더에 누구나 쓸 수 있음, 두 바이너리가 나란히 없거나 링크임, `.cargo-lock`이 있는 빌드 폴더, 지원하지 않는 플랫폼.
+
+### 교체와 인계
+작업 폴더는 `<설치 폴더>/.hushbox-update/`(0700)다. 같은 파일시스템이라 rename이 원자적이다. `new/`는 받은 파일, `old/`는 이전 파일, `journal.json`은 진행 단계, `lock`은 교체 중 잠금이다.
+
+1. 옛 데몬이 `lock`을 잡고 viewer를 끝낸다. 저널 `swapping`.
+2. viewer, 데몬 순서로 바꾼다. Unix는 `old/`에 하드링크를 남기고 새 파일을 rename으로 덮는다(파일이 없는 순간이 없다). Windows는 실행 중인 exe를 덮을 수 없으므로 옛 파일을 `old/`로 옮긴 뒤 새 파일을 옮긴다. rename은 200ms 간격으로 5회까지 시도한다. 저널 `swapped`.
+3. 트레이와 IPC 리스너를 닫고 새 데몬을 `--after-update <이전 버전>`으로 띄운다. 리스너가 살아 있으면 새 데몬이 두 번째 실행으로 판단하기 때문이다.
+4. 새 데몬은 바인드를 5초까지 다시 시도하고, `ready`까지 간 뒤에만 저널을 `committed`로 바꾼다.
+5. 옛 데몬은 20초까지 기다린다. `committed`면 종료하고, 새 데몬이 죽거나 시간이 지나면 새 프로세스를 끝내고 파일을 되돌린 뒤 리스너와 트레이를 다시 올리고 알린다.
+
+- 시간 초과와 늦은 `committed`가 겹치지 않도록 두 데몬은 표식 파일 `handover.pending`을 서로 다른 이름으로 rename한다. 먼저 바꾼 쪽만 이긴다.
+- 새 데몬은 옛 데몬이 `lock`을 놓은 뒤에야 `old/`를 지운다. 그래서 `committed` 직후 새 데몬이 죽어도 되돌릴 파일이 남아 있다.
+- 인계가 끝난 옛 데몬은 소켓 파일을 지우지 않는다. 그 경로는 이미 새 데몬의 것이다.
+- 교체 중 종료 요청은 끝날 때까지 미루고, 성공했으면 새 데몬도 끝낸다. 내려받는 중이면 취소하고 끝낸다.
+
+### 중단된 교체의 복구
+`--after-update` 없이 시작한 데몬은 바인드 전에 저널을 본다. `swapping`이나 `swapped`면 잠금이 풀리기를 최대 40초 기다린 뒤 `recovery_plan`대로 고친다.
+
+| 실행 중인 데몬 | 파일 상태 | 처리 |
+|---|---|---|
+| 이전 버전 | 무엇이든 | `old/`에 있는 파일을 되돌리고 `rolled_back` |
+| 새 버전 | viewer도 새 버전 | `committed` |
+| 새 버전 | viewer가 다르고 `old/`에 둘 다 있음 | 둘 다 되돌리고 이전 데몬을 띄운 뒤 종료 |
+| 그 밖 | | 파일을 건드리지 않고 `rolled_back`으로 닫음 |
+
+### 남는 한계
+- 정상 신호는 시작 직후까지만 본다. 며칠 뒤 드러나는 결함은 되돌리지 못한다.
+- Windows에서 데몬 파일의 두 rename 사이에 전원이 끊기면 설치 폴더에 데몬이 없다. `.hushbox-update\old\`에서 손으로 되돌려야 한다. Unix에는 이 구간이 없다.
+- 서명 비밀키가 새면 막지 못한다. 비밀키를 잃으면 새 공개키가 든 버전을 손으로 한 번 설치해야 한다.
+- 데몬을 systemd 사용자 유닛으로 돌리면 옛 프로세스가 끝날 때 유닛이 새 데몬도 끝낼 수 있다. 유닛은 제공하지 않는다.
+- Windows 실기 동작(실행 중 exe 교체, 토스트 클릭, 백신 간섭)은 추가 검증이 필요하다.

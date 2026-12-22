@@ -78,6 +78,9 @@ pub enum IpcMessage {
         deadline_ms: u64,
     },
     QuitRequest,
+    /// `hushbox-daemon --update`: start the update the tray item would start.
+    /// It carries no data on purpose.
+    UpdateRequest,
 }
 
 impl fmt::Debug for IpcMessage {
@@ -115,6 +118,7 @@ impl fmt::Debug for IpcMessage {
                 write!(f, "Shutdown {{ deadline_ms: {deadline_ms} }}")
             }
             IpcMessage::QuitRequest => write!(f, "QuitRequest"),
+            IpcMessage::UpdateRequest => write!(f, "UpdateRequest"),
         }
     }
 }

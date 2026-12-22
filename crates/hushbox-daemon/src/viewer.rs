@@ -92,15 +92,26 @@ impl Drop for ViewerProc {
     }
 }
 
-pub fn viewer_binary() -> Result<PathBuf, String> {
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("HUSHBOX_VIEWER_PATH") {
-        return Ok(PathBuf::from(path));
+/// Directory of the installed binaries, looked up once: on Linux
+/// `current_exe()` follows the renames an update makes.
+pub fn install_dir() -> Result<PathBuf, String> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get() {
+        return Ok(dir.clone());
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| "cannot determine binary directory".to_string())?;
+    Ok(DIR.get_or_init(|| dir.to_path_buf()).clone())
+}
+
+pub fn viewer_binary() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HUSHBOX_VIEWER_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    let dir = install_dir()?;
     let name = if cfg!(windows) {
         "hushbox-viewer.exe"
     } else {

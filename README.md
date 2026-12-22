@@ -10,6 +10,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 - System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages stay in the app; other links are validated and opened in the system browser.
+- Update notice with one-click install: signed releases from GitHub, both programs replaced together, automatic return to the previous version if the new one does not start.
 - Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
 
 ## Architecture
@@ -22,6 +23,9 @@ crates/hushbox-daemon   Resident pure-Rust daemon: system tray, notifications,
                         Atom polling, account/settings state, IPC server, viewer
                         lifecycle, and an in-memory cookie jar. It never links
                         GTK, WebKit, Tauri, or other GUI toolkits.
+crates/hushbox-update   Updater logic with no GUI dependencies: release check,
+                        signature and checksum verification, file swap,
+                        rollback and recovery.
 src-tauri               hushbox-viewer (Tauri v2): the WebView child process.
                         It handles login, cookies, navigation/download rules,
                         and hidden `fetch` mode fallback, and exits when the
@@ -45,6 +49,33 @@ The daemon spawns the viewer on demand and communicates over a Unix domain socke
 - Downloads are saved to the Downloads folder without a prompt. File names are cleaned (no path separators, colons, reserved device names, or control characters), and an existing file is never overwritten: `name (1).ext` is used instead.
 - Sign-in happens inside the app's WebView, and the daemon reuses that session's cookies to read the Gmail Atom feed. Google may treat sign-in from an embedded WebView differently from a regular browser, for example with extra security prompts.
 - Known limitation: the WebView (WebKitGTK on Linux, WebView2 on Windows) stores session cookies inside the profile directory. Protection is limited to that per-user directory, which is the same level as an ordinary OS browser. It does not protect against a malicious process running as the same user. Keyring-backed cookie storage is not currently included.
+
+## Installing a release
+
+Download the archive for your system from the [releases page](https://github.com/minchopa/hushbox/releases) and put `hushbox-daemon` and `hushbox-viewer` into one folder that belongs to you:
+
+- Linux: `~/.local/bin`
+- Windows: `%LOCALAPPDATA%\Programs\Hushbox`
+
+The two programs must stay in the same folder. In a folder you can write to, Hushbox can update itself; elsewhere (for example `/usr/bin`) it only shows the release page.
+
+## Updates
+
+The daemon asks GitHub once a day whether there is a newer release (one request to `api.github.com`, without any account data; GitHub sees your IP address and the Hushbox version). When there is one, you get a notification and a tray item. Nothing is downloaded or installed until you click it. Without a tray, run:
+
+```bash
+hushbox-daemon --update
+```
+
+This passes the request to the running daemon. If no update is known yet, it checks first; run it again to install what it found.
+
+To turn the check off, set this in `config.toml` and restart the daemon. Hushbox then never contacts GitHub:
+
+```toml
+update_check = false
+```
+
+A downloaded update is installed only if the signature of its checksum file matches the public key built into the program, both checksums match, and both files report the expected version. If the new version does not start within 20 seconds, the previous version is put back and keeps running. Builds from source that have no public key, and `target/` folders, never replace themselves.
 
 ## Building
 
@@ -102,11 +133,12 @@ Linux desktop launcher: install `packaging/linux/hushbox.desktop` into your appl
 
 - Config: `~/.config/hushbox/config.toml` (`%APPDATA%\hushbox\config.toml` on Windows)
 - Profile: `~/.local/share/hushbox/profiles/main/` (`%APPDATA%\hushbox\profiles\main\` on Windows). Upgrading from per-account profiles copies the first account's profile to `main` (that account stays signed in), moves every old profile to `profiles/old/`, and needs one sign-in through Gmail's "Add another account" for each other account.
+- Update state: `~/.local/share/hushbox/update.json` (`%APPDATA%\hushbox\update.json` on Windows), and `.hushbox-update/` next to the programs while an update is installed
 - Windows daemon log: release builds have no console, so the daemon writes `daemon.log` in its data directory (`%APPDATA%\hushbox`)
 - Linux socket: `$XDG_RUNTIME_DIR/hushbox/daemon.sock`
 - Windows pipe: `\\.\pipe\hushbox-<user SID>`
 
-Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints.
+Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints; `HUSHBOX_UPDATE_BASE_URL` (loopback only) and `HUSHBOX_UPDATE_PUBKEY` point the updater to a test server and a test key.
 
 ## Testing
 
@@ -122,6 +154,23 @@ ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'
 ```
 
 Both commands should produce no output.
+
+## Releasing
+
+A release is built by `.github/workflows/release.yml` when a tag `vX.Y.Z` is pushed. The tag, the workspace version in `Cargo.toml` and `src-tauri/tauri.conf.json` must agree. Running the workflow by hand is a trial: it builds, packages and signs with a throwaway key, and publishes nothing.
+
+Before the first release, create the signing key once, on a trusted computer:
+
+1. Create an Ed25519 key pair without a password. Minisign 2 needs `-E`, because its default key type is not supported here; minisign 0.12 and older have no `-E` and always create Ed25519 keys.
+
+   ```bash
+   minisign -G -E -W -p hushbox.pub -s hushbox.key
+   ```
+
+2. Store the whole content of `hushbox.key` as the repository secret `MINISIGN_SECRET_KEY` (`gh secret set MINISIGN_SECRET_KEY < hushbox.key`), keep an offline backup, and delete the file. Never commit it.
+3. Put the second line of `hushbox.pub` (it starts with `RW`) into `PRODUCTION_PUBKEY` in `crates/hushbox-update/src/sig.rs` and commit that. Check it with `cargo run -p hushbox-update --example verify_release -- --check-key`.
+
+Without the key or the secret the workflow stops before it builds anything. Installed versions accept only releases signed with the key they were built with, so a lost key means that users have to install the next version by hand.
 
 ## License
 
