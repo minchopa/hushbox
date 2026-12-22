@@ -1,0 +1,23 @@
+[package]
+name = "hushbox-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hushbox-core = { path = "../hushbox-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "io-util", "process", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+sha2 = "0.11"
+# 0.2.x verifies Ed25519 keys only. Minisign 2 (SLH-DSA) signatures are larger
+# than the 4 KiB signature limit, so they are not supported on purpose.
+minisign-verify = "0.2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Makes throwaway key pairs and signatures while the tests run.
+minisign = "0.9.1"

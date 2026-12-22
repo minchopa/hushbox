@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hushbox-core", "crates/hushbox-daemon", "src-tauri"]
+members = ["crates/hushbox-core", "crates/hushbox-daemon", "crates/hushbox-update", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
