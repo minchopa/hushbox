@@ -274,9 +274,8 @@ impl SystemLauncher {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyError {
     pub reason: String,
-    /// The old pair is in place again. `false` means the rollback itself
-    /// failed: `old/` is kept, and the next attempt or start repairs it from
-    /// the journal.
+    /// The old pair is in place again. `false` means the rollback failed or
+    /// could not begin: `old/` is kept for the next attempt or start.
     pub rolled_back: bool,
 }
 
@@ -487,15 +486,24 @@ impl InstallDir {
     /// The journal of an update that is neither finished nor undone. While
     /// there is one, `old/` must not be deleted. A journal that cannot be read
     /// is an error as long as there are backups it may speak of.
-    fn open_journal(&self) -> Result<Option<Journal>, String> {
+    ///
+    /// `committed` closes the update for the new version only. If the old
+    /// version `me` still runs and has its backups, the new daemon died after
+    /// it committed and the rollback could not begin.
+    fn open_journal(&self, me: Version) -> Result<Option<Journal>, String> {
+        let has_backups = || Binary::SWAP_ORDER.iter().any(|b| self.backup(*b).exists());
         let parsed = match fs::read(self.journal_path()) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => Err(e.to_string()),
             Ok(data) => serde_json::from_slice::<Journal>(&data).map_err(|e| e.to_string()),
         };
         match parsed {
-            Ok(journal) => Ok(Some(journal).filter(Journal::is_open)),
-            Err(_) if !Binary::SWAP_ORDER.iter().any(|b| self.backup(*b).exists()) => Ok(None),
+            Ok(journal) => {
+                let failed_commit =
+                    journal.phase == Phase::Committed && journal.from == me.to_string() && has_backups();
+                Ok(Some(journal).filter(|j| j.is_open() || failed_commit))
+            }
+            Err(_) if !has_backups() => Ok(None),
             Err(e) => Err(format!("journal: {e}")),
         }
     }
@@ -623,18 +631,20 @@ impl InstallDir {
     }
 
     /// Puts the old files back. The journal stays open until both are, even
-    /// if the new daemon had already committed.
+    /// if the new daemon had already committed. If that cannot be recorded
+    /// first, no file is touched: a restore cut off half-way under a
+    /// `committed` journal would never be repaired. The caller holds the lock.
     fn undo(&self, from: Version, to: Version, ops: &impl FileOps, mode: SwapMode) -> Result<(), String> {
-        // Restore even if this fails, as on a full disk: renames still work.
-        let _ = self.write_journal(from, to, Phase::RollingBack);
+        self.write_journal(from, to, Phase::RollingBack)
+            .map_err(|e| format!("rollback not started: {e}"))?;
         self.restore(ops, mode)?;
         self.write_journal(from, to, Phase::RolledBack)
     }
 
-    /// Completes a rollback that failed half-way in this session. Returns
+    /// Completes a rollback that failed half-way or could not begin. Returns
     /// whether there was one. The caller holds the lock.
     fn finish_rollback(&self, me: Version, ops: &impl FileOps, mode: SwapMode) -> Result<bool, String> {
-        let Some(journal) = self.open_journal()? else {
+        let Some(journal) = self.open_journal(me)? else {
             return Ok(false);
         };
         let versions = Version::parse(&journal.from).zip(Version::parse(&journal.to));
@@ -648,7 +658,7 @@ impl InstallDir {
     /// Before a retry: completes a rollback that failed half-way, so that both
     /// files are the ones of the running version `me` again.
     pub fn repair(&self, me: Version, ops: &impl FileOps, mode: SwapMode) -> Result<(), String> {
-        if check_private_dir(&self.staging()).is_err() || matches!(self.open_journal(), Ok(None)) {
+        if check_private_dir(&self.staging()).is_err() || matches!(self.open_journal(me), Ok(None)) {
             return Ok(());
         }
         let _lock = self.try_lock()?.ok_or("another update is running")?;
@@ -752,15 +762,16 @@ impl InstallDir {
 
     /// Deletes leftovers of a finished update. Returns `false` when it has to
     /// be tried again: the old daemon is still running, or Windows still
-    /// locks its file.
-    pub fn clean_up(&self) -> bool {
+    /// locks its file. Backups the running version `me` may still need for a
+    /// rollback are kept.
+    pub fn clean_up(&self, me: Version) -> bool {
         if check_private_dir(&self.staging()).is_err() {
             return true;
         }
         let Ok(Some(_lock)) = self.try_lock() else {
             return false;
         };
-        if !matches!(self.open_journal(), Ok(None)) {
+        if !matches!(self.open_journal(me), Ok(None)) {
             return true;
         }
         for marker in [self.pending_marker(), self.claimed_marker(), self.aborted_marker()] {
