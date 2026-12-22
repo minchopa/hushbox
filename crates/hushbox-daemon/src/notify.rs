@@ -102,6 +102,7 @@ pub fn notify_new_mail(
             std::thread::spawn(move || {
                 handle.wait_for_action(move |action| {
                     if action == "default" {
+                        println!("[daemon] notification_click kind=new_mail");
                         let _ = cmd_tx.send(TrayCommand::Open(account_id.clone()));
                     }
                 });
@@ -128,6 +129,7 @@ pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayComma
             std::thread::spawn(move || {
                 handle.wait_for_action(move |action| {
                     if action == "default" {
+                        println!("[daemon] notification_click kind=need_login");
                         let _ = cmd_tx.send(TrayCommand::Open(account_id.clone()));
                     }
                 });

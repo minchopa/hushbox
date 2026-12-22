@@ -55,6 +55,8 @@ pub enum IpcMessage {
     Ready,
     CookieSync {
         cookies: Vec<CookieEntry>,
+        #[serde(default)]
+        from_fetch: bool,
     },
     WindowHidden,
     WindowShown,
@@ -93,8 +95,12 @@ impl fmt::Debug for IpcMessage {
             ),
             IpcMessage::HelloAck => write!(f, "HelloAck"),
             IpcMessage::Ready => write!(f, "Ready"),
-            IpcMessage::CookieSync { cookies } => {
-                write!(f, "CookieSync {{ count: {} }}", cookies.len())
+            IpcMessage::CookieSync { cookies, from_fetch } => {
+                write!(
+                    f,
+                    "CookieSync {{ count: {}, from_fetch: {from_fetch} }}",
+                    cookies.len()
+                )
             }
             IpcMessage::WindowHidden => write!(f, "WindowHidden"),
             IpcMessage::WindowShown => write!(f, "WindowShown"),
@@ -254,15 +260,17 @@ mod tests {
                 http_only: true,
                 expires: None,
             }],
+            from_fetch: true,
         };
         let bytes = encode_frame(&msg).unwrap();
         let len = frame_length([bytes[0], bytes[1], bytes[2], bytes[3]]).unwrap();
         assert_eq!(len, bytes.len() - 4);
         let decoded = decode_frame_bytes(&bytes).unwrap();
         match decoded {
-            IpcMessage::CookieSync { cookies } => {
+            IpcMessage::CookieSync { cookies, from_fetch } => {
                 assert_eq!(cookies.len(), 1);
                 assert_eq!(cookies[0].value.expose(), "v");
+                assert!(from_fetch);
             }
             other => panic!("unexpected {other:?}"),
         }

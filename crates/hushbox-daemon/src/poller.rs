@@ -137,6 +137,9 @@ pub struct SessionRuntime {
     pub fallback_streak: u32,
     /// Increments whenever the shared session cookies are replaced.
     pub session_epoch: u64,
+    /// Epoch of the last parsed fallback feed whose cookies a fetch viewer
+    /// may sync back as the same session.
+    verified_fetch_epoch: Option<u64>,
     pub next_poll: Instant,
 }
 
@@ -153,6 +156,7 @@ impl SessionRuntime {
             last_fallback: None,
             fallback_streak: 0,
             session_epoch: 0,
+            verified_fetch_epoch: None,
             next_poll: Instant::now(),
         }
     }
@@ -180,11 +184,28 @@ impl SessionRuntime {
     /// account-index mapping. Named opens stay refused until a fresh poll
     /// verifies the mapping for the new session.
     pub fn replace_cookies(&mut self, cookies: Vec<hushbox_core::cookie::CookieEntry>) {
+        self.replace_cookies_with_source(cookies, false);
+    }
+
+    /// Replaces the cookie jar. A sync marked as coming from the viewer fetch
+    /// that just verified the feed keeps the mapping established by that
+    /// feed valid for the newly stored cookies; every other replacement
+    /// invalidates it until a poll re-verifies the account indexes.
+    pub fn replace_cookies_with_source(
+        &mut self,
+        cookies: Vec<hushbox_core::cookie::CookieEntry>,
+        from_fetch: bool,
+    ) -> bool {
+        let preserve = from_fetch && self.verified_fetch_epoch == Some(self.session_epoch);
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.verified_fetch_epoch = None;
         self.jar.replace(cookies);
-        for account in self.accounts.iter_mut() {
-            account.seen = false;
+        if !preserve {
+            for account in self.accounts.iter_mut() {
+                account.seen = false;
+            }
         }
+        preserve
     }
 
     /// Resolves the current /mail/u/<index>/ of a named account, but only
@@ -255,7 +276,13 @@ impl SessionRuntime {
             return None;
         }
         Some(match result {
-            FeedResult::Ok { xml } => self.on_fallback_success(&xml),
+            FeedResult::Ok { xml } => {
+                let action = self.on_fallback_success(&xml);
+                if matches!(self.state, PollState::Ok) {
+                    self.verified_fetch_epoch = Some(self.session_epoch);
+                }
+                action
+            }
             FeedResult::NeedLogin | FeedResult::Error { .. } => self.on_fallback_need_login(),
         })
     }
@@ -854,5 +881,87 @@ mod tests {
             .is_some());
         assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
         assert_eq!(rt.resolve_open_index(B), Ok(0));
+    }
+
+    #[test]
+    fn notification_click_mapping_survives_post_fetch_cookie_sync() {
+        use hushbox_core::cookie::{CookieEntry, SecretString};
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        let fetch_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                fetch_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            )
+            .is_some());
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+
+        let cookie = || CookieEntry {
+            name: "SID".into(),
+            value: SecretString::new("fetched-session".into()),
+            domain: Some(".google.com".into()),
+            path: Some("/".into()),
+            secure: true,
+            http_only: true,
+            expires: None,
+        };
+        let before_sync = rt.session_epoch;
+        assert!(rt.replace_cookies_with_source(vec![cookie()], true));
+        assert_ne!(rt.session_epoch, before_sync);
+        assert_eq!(rt.resolve_open_index(A), Ok(0));
+        assert_eq!(
+            resolved_url(&rt, A),
+            Some("https://mail.google.com/mail/u/0/".to_string())
+        );
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
+
+        assert_eq!(
+            rt.apply_fetch_result(
+                before_sync,
+                FeedResult::Ok {
+                    xml: feed(B, &[2])
+                }
+            ),
+            None
+        );
+
+        let next_epoch = rt.session_epoch;
+        assert!(rt
+            .apply_fetch_result(
+                next_epoch,
+                FeedResult::Ok {
+                    xml: feed(A, &[1])
+                }
+            )
+            .is_some());
+        assert!(!rt.replace_cookies_with_source(vec![cookie()], false));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+    }
+
+    #[test]
+    fn post_fetch_cookie_sync_without_verified_fetch_stays_closed() {
+        use hushbox_core::cookie::{CookieEntry, SecretString};
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[2])), None], now);
+        assert!(!rt.replace_cookies_with_source(
+            vec![CookieEntry {
+                name: "SID".into(),
+                value: SecretString::new("other-session".into()),
+                domain: Some(".google.com".into()),
+                path: Some("/".into()),
+                secure: true,
+                http_only: true,
+                expires: None,
+            }],
+            true
+        ));
+        assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
+        assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
     }
 }
