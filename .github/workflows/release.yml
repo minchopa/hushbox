@@ -1,0 +1,142 @@
+name: release
+
+# A pushed tag vX.Y.Z builds, signs and publishes a release. A manual run is a
+# trial: it goes through the same build and packaging with a throwaway key and
+# has neither the permission nor a step to publish anything.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check that tag and versions agree
+        id: version
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          version=$(./scripts/release_version.sh ${TAG:+"$TAG"})
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: github.event_name == 'push'
+      - name: Check that the release keys are set up
+        if: github.event_name == 'push'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "the secret MINISIGN_SECRET_KEY is missing" >&2
+            exit 1
+          fi
+          unset MINISIGN_SECRET_KEY
+          cargo run --locked -p hushbox-update --example verify_release -- --check-key
+
+  build:
+    needs: verify
+    uses: ./.github/workflows/build.yml
+
+  assemble:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hushbox-linux
+          path: build/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: hushbox-windows
+          path: build/windows
+      - name: Assemble release files
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./scripts/release_assemble.sh build/linux build/windows release "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-unsigned
+          path: release/
+          if-no-files-found: error
+
+  trial:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [verify, assemble]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-unsigned
+          path: release
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign with a throwaway key and verify
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          minisign -G -W -p "$RUNNER_TEMP/trial.pub" -s "$RUNNER_TEMP/trial.key" > /dev/null
+          MINISIGN_SECRET_KEY=$(cat "$RUNNER_TEMP/trial.key") ./scripts/release_sign.sh release "$VERSION"
+          cargo run --locked -p hushbox-update --example verify_release -- \
+            release "$VERSION" "$(sed -n 2p "$RUNNER_TEMP/trial.pub")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-trial-not-for-use
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [verify, assemble]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-unsigned
+          path: release
+      # Build the checker before the secret is in the environment of any step.
+      - name: Build the release checker
+        run: cargo build --locked -p hushbox-update --example verify_release
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./scripts/release_sign.sh release "$VERSION"
+      - name: Verify with the public key built into the updater
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./target/debug/examples/verify_release release "$VERSION"
+      # Clients only see releases/latest, which never returns a draft, so a
+      # half-uploaded release is never offered.
+      - name: Upload as a draft, check the upload, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag --generate-notes \
+            --title "Hushbox $VERSION" release/*
+          mkdir uploaded
+          gh release download "$TAG" --dir uploaded
+          ./target/debug/examples/verify_release uploaded "$VERSION"
+          gh release edit "$TAG" --draft=false --latest

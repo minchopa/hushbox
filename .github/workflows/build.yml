@@ -1,9 +1,12 @@
 name: build
 
 on:
+  # Tags are built through release.yml, which calls this workflow.
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 # Least privilege: the jobs only read the repository and upload artifacts.
 permissions:
@@ -25,6 +28,12 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release --workspace
+      # The updater refuses files that do not report the release version.
+      - name: Version output
+        run: |
+          version=$(./scripts/release_version.sh)
+          test "$(./target/release/hushbox-daemon --version)" = "hushbox-daemon $version"
+          test "$(./target/release/hushbox-viewer --version)" = "hushbox-viewer $version"
       - name: Daemon dependency gate (cargo tree)
         run: |
           if cargo tree -p hushbox-daemon | grep -Ei '(^|[ /])(gtk|gdk|glib|webkit2gtk|tauri|tao|wry)(-| |$)'; then
@@ -75,8 +84,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Build workspace
         run: cargo build --release --workspace
-      - name: Test core and daemon
-        run: cargo test -p hushbox-core -p hushbox-daemon
+      - name: Test core, daemon and updater
+        run: cargo test -p hushbox-core -p hushbox-daemon -p hushbox-update
+      - name: Version output
+        shell: bash
+        run: |
+          version=$(./scripts/release_version.sh)
+          test "$(./target/release/hushbox-daemon.exe --version | tr -d '\r')" = "hushbox-daemon $version"
+          test "$(./target/release/hushbox-viewer.exe --version | tr -d '\r')" = "hushbox-viewer $version"
       - name: Upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
