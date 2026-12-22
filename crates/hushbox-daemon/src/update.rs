@@ -158,7 +158,7 @@ impl Updater {
         if self.clean_up_tries > 0 && !self.machine.is_busy() && Instant::now() >= self.next_clean_up {
             self.clean_up_tries -= 1;
             self.next_clean_up = Instant::now() + CLEAN_UP_EVERY;
-            if self.install.clean_up() {
+            if self.install.clean_up(self.current) {
                 self.clean_up_tries = 0;
             }
         }

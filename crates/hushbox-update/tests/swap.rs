@@ -73,6 +73,9 @@ enum NewDaemon {
     Commits,
     CommitsThenDies,
     DiesAtOnce,
+    /// As above, and from then on the journal cannot be written.
+    CommitsThenDiesJournalBroken,
+    DiesAtOnceJournalBroken,
     Hangs,
     /// Claims the hand-over, writes the journal only later.
     ClaimsAtTheDeadline,
@@ -103,7 +106,7 @@ impl Launcher for FakeLauncher<'_> {
 
     fn has_exited(&self, process: &mut FakeProcess) -> bool {
         process.polls += 1;
-        let staging = self.install.binary(Binary::Daemon).with_file_name(".hushbox-update");
+        let staging = &self.install.binary(Binary::Daemon).with_file_name(".hushbox-update");
         match self.behaviour {
             NewDaemon::Commits if process.polls == 3 => {
                 self.install.commit(OLD, NEW).unwrap();
@@ -111,6 +114,15 @@ impl Launcher for FakeLauncher<'_> {
             }
             NewDaemon::CommitsThenDies => {
                 self.install.commit(OLD, NEW).unwrap();
+                true
+            }
+            NewDaemon::CommitsThenDiesJournalBroken => {
+                self.install.commit(OLD, NEW).unwrap();
+                break_journal(staging);
+                true
+            }
+            NewDaemon::DiesAtOnceJournalBroken => {
+                break_journal(staging);
                 true
             }
             NewDaemon::ClaimsAtTheDeadline if process.polls == 1 => {
@@ -172,9 +184,9 @@ fn phase(t: &TestInstall) -> Phase {
 
 /// A process forked by a parallel test shares our lock until it calls exec, so
 /// a lock that was just dropped may look taken for a moment.
-fn cleans_up(t: &TestInstall) -> bool {
+fn cleans_up(t: &TestInstall, me: Version) -> bool {
     (0..100).any(|_| {
-        t.install.clean_up() || {
+        t.install.clean_up(me) || {
             std::thread::sleep(Duration::from_millis(20));
             false
         }
@@ -191,6 +203,15 @@ fn lock(t: &TestInstall) -> UpdateLock {
             })
         })
         .expect("the lock is free")
+}
+
+/// Every journal write fails until `mend_journal`; reading still works.
+fn break_journal(staging: &Path) {
+    std::fs::create_dir(staging.join("journal.tmp")).unwrap();
+}
+
+fn mend_journal(t: &TestInstall) {
+    std::fs::remove_dir(t.staging().join("journal.tmp")).unwrap();
 }
 
 fn backup(t: &TestInstall, binary: Binary) -> std::path::PathBuf {
@@ -210,7 +231,9 @@ async fn partly_rolled_back(behaviour: NewDaemon, mode: SwapMode, broken: Binary
 /// `broken` is still the new version, the other file the old one, and the
 /// backup of `broken` is untouched even by a clean-up.
 fn assert_unfinished(t: &TestInstall, broken: Binary) {
-    assert!(cleans_up(t), "nothing to wait for");
+    for me in [OLD, NEW] {
+        assert!(cleans_up(t, me), "nothing to wait for");
+    }
     assert_eq!(std::fs::read(backup(t, broken)).unwrap(), program(broken, OLD));
     for binary in Binary::SWAP_ORDER {
         let version = if binary == broken { NEW } else { OLD };
@@ -277,7 +300,7 @@ async fn restart_after_a_partial_rollback_restores_the_pair() {
             assert_eq!(recovery.unwrap(), expected, "{mode:?} {broken:?}");
             assert!(t.is_pair(OLD));
             assert_eq!(phase(&t), Phase::RolledBack);
-            assert!(cleans_up(&t));
+            assert!(cleans_up(&t, OLD));
             assert!(t.is_pair(OLD));
         }
     }
@@ -310,6 +333,105 @@ async fn restart_after_a_rollback_that_restored_nothing() {
     }
 }
 
+/// The new daemon failed and `rolling_back` could not be recorded.
+async fn rollback_not_started(behaviour: NewDaemon, mode: SwapMode) -> TestInstall {
+    let t = TestInstall::new();
+    // Even a file system that fails at the second file must not matter:
+    // nothing may be moved at all.
+    let ops = FlakyFiles::cannot_restore(&t, Binary::Viewer);
+    let error = hand_over_with(&t, behaviour, mode, &ops).await.0.unwrap_err();
+    assert!(!error.rolled_back && error.reason.contains("rollback not started"), "{error:?}");
+    assert_not_started(&t, behaviour);
+    t
+}
+
+/// Both files are still the new ones, both backups exist and the old daemon,
+/// which still runs, does not clean them up.
+fn assert_not_started(t: &TestInstall, behaviour: NewDaemon) {
+    assert!(cleans_up(t, OLD), "nothing to wait for");
+    assert!(t.is_pair(NEW));
+    for binary in Binary::SWAP_ORDER {
+        assert_eq!(std::fs::read(backup(t, binary)).unwrap(), program(binary, OLD));
+    }
+    let expected = match behaviour {
+        NewDaemon::CommitsThenDiesJournalBroken => Phase::Committed,
+        _ => Phase::Swapped,
+    };
+    assert_eq!(phase(t), expected);
+}
+
+const NOT_STARTED: [NewDaemon; 2] =
+    [NewDaemon::CommitsThenDiesJournalBroken, NewDaemon::DiesAtOnceJournalBroken];
+
+#[tokio::test]
+async fn retry_after_a_rollback_that_could_not_be_recorded() {
+    for mode in MODES {
+        for behaviour in NOT_STARTED {
+            let t = rollback_not_started(behaviour, mode).await;
+            let good = FlakyFiles::good();
+            // Still broken: neither way to retry touches anything.
+            for _ in 0..2 {
+                t.stage_new();
+                let error = t.install.swap(&lock(&t), OLD, NEW, &good, mode).unwrap_err();
+                assert!(!error.rolled_back, "{error:?}");
+                assert_not_started(&t, behaviour);
+                t.install.repair(OLD, &good, mode).unwrap_err();
+                assert_not_started(&t, behaviour);
+            }
+            mend_journal(&t);
+
+            // Now the rollback begins but is cut off: that is on record.
+            let ops = FlakyFiles::cannot_restore(&t, Binary::Viewer);
+            t.stage_new();
+            let error = t.install.swap(&lock(&t), OLD, NEW, &ops, mode).unwrap_err();
+            assert!(!error.rolled_back, "{error:?}");
+            assert_unfinished(&t, Binary::Viewer);
+            assert_eq!(phase(&t), Phase::RollingBack);
+
+            t.stage_new();
+            let error = t.install.swap(&lock(&t), OLD, NEW, &good, mode).unwrap_err();
+            assert!(error.rolled_back, "{error:?}");
+            assert!(t.is_pair(OLD));
+            assert_eq!(phase(&t), Phase::RolledBack);
+            t.stage_new();
+            t.install.swap(&lock(&t), OLD, NEW, &good, mode).unwrap();
+            assert!(t.is_pair(NEW));
+        }
+    }
+}
+
+/// Both installed files are new, so it is the new daemon that starts.
+#[tokio::test]
+async fn restart_after_a_rollback_that_could_not_be_recorded() {
+    for mode in MODES {
+        for behaviour in NOT_STARTED {
+            let t = rollback_not_started(behaviour, mode).await;
+            let good = FlakyFiles::good();
+            let recover = || t.install.recover(NEW, &TextProbe, &good, mode, Duration::from_secs(2));
+            let committed = behaviour == NewDaemon::CommitsThenDiesJournalBroken;
+            if committed {
+                assert_eq!(recover().await.unwrap(), Recovery::Nothing);
+            } else {
+                recover().await.unwrap_err();
+            }
+            assert_not_started(&t, behaviour);
+
+            mend_journal(&t);
+            let expected = if committed { Recovery::Nothing } else { Recovery::Finished };
+            assert_eq!(recover().await.unwrap(), expected);
+            assert_eq!(phase(&t), Phase::Committed);
+            for binary in Binary::SWAP_ORDER {
+                assert_eq!(std::fs::read(backup(&t, binary)).unwrap(), program(binary, OLD));
+            }
+            // The new pair runs and stands; only now the backups may go.
+            assert!(t.is_pair(NEW));
+            assert!(cleans_up(&t, NEW));
+            assert!(!t.staging().join("old").exists());
+            assert!(t.is_pair(NEW));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unreadable_journal_keeps_the_backups() {
     let t = partly_rolled_back(NewDaemon::DiesAtOnce, SwapMode::NATIVE, Binary::Viewer).await;
@@ -317,7 +439,7 @@ async fn unreadable_journal_keeps_the_backups() {
     t.stage_new();
     let error = t.install.swap(&lock(&t), OLD, NEW, &SystemFiles, SwapMode::NATIVE).unwrap_err();
     assert!(!error.rolled_back, "{error:?}");
-    assert!(cleans_up(&t));
+    assert!(cleans_up(&t, OLD));
     let kept = std::fs::read(backup(&t, Binary::Viewer)).unwrap();
     assert_eq!(kept, program(Binary::Viewer, OLD));
 }
@@ -345,10 +467,10 @@ async fn download_to_committed() {
         assert_eq!(phase(&t), Phase::Committed);
         assert!(t.is_pair(NEW));
         // The new daemon cleans up only after the old one is gone.
-        assert!(!t.install.clean_up());
+        assert!(!t.install.clean_up(NEW));
         assert!(t.staging().join("old").exists());
         drop(lock);
-        assert!(cleans_up(&t));
+        assert!(cleans_up(&t, NEW));
         assert!(!t.staging().join("old").exists() && !t.staging().join("new").exists());
         assert!(t.is_pair(NEW));
     }
@@ -469,7 +591,7 @@ async fn interrupted_swap_converges_to_a_matching_pair() {
             }
             assert!(t.is_pair(me), "{mode:?} {budget} {recovery:?}");
             assert!(!t.install.read_journal().unwrap().is_open());
-            assert!(cleans_up(&t));
+            assert!(cleans_up(&t, me));
             assert!(t.is_pair(me));
         }
     }
@@ -512,7 +634,7 @@ async fn no_journal_means_no_recovery_and_no_staging_dir() {
     let t = TestInstall::new();
     let r = t.install.recover(OLD, &TextProbe, &SystemFiles, SwapMode::NATIVE, Duration::ZERO).await;
     assert_eq!(r.unwrap(), Recovery::Nothing);
-    assert!(t.install.clean_up());
+    assert!(t.install.clean_up(OLD));
     assert!(!t.staging().exists());
 }
 
@@ -643,10 +765,10 @@ fn swap_works_while_the_exe_runs() {
     // The old exe is still mapped, so it cannot be deleted yet.
     t.install.commit(OLD, NEW).unwrap();
     drop(lock);
-    assert!(!t.install.clean_up());
+    assert!(!t.install.clean_up(NEW));
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(cleans_up(&t));
+    assert!(cleans_up(&t, NEW));
     assert_eq!(std::fs::read(&daemon).unwrap(), program(Binary::Daemon, NEW));
     assert_ne!(before, program(Binary::Daemon, NEW));
 }
