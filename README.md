@@ -7,10 +7,11 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 ## Features
 
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
-- System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, and quits.
+- System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages stay in the app; other links are validated and opened in the system browser.
 - Update notice with one-click install: signed releases from GitHub, both programs replaced together, automatic return to the previous version if the new one does not start.
+- Settings window: the running version, a check for updates, the daily check, notifications, start at login (Windows) and the grace period. Changes are saved at once and need no restart.
 - Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
 
 ## Architecture
@@ -29,10 +30,13 @@ crates/hushbox-update   Updater logic with no GUI dependencies: release check,
 src-tauri               hushbox-viewer (Tauri v2): the WebView child process.
                         It handles login, cookies, navigation/download rules,
                         and hidden `fetch` mode fallback, and exits when the
-                        window is closed or the daemon goes away.
+                        window is closed or the daemon goes away. `settings`
+                        mode is a separate process with the settings window.
 ```
 
-The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one viewer exists at a time; switching accounts navigates that viewer to the other account's `/mail/u/N/`. The daemon finds the signed-in accounts by reading `/mail/u/0/feed/atom`, `/mail/u/1/feed/atom`, ... until Gmail repeats an account or asks for sign-in, and drops an account that no longer appears. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
+The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one Gmail viewer exists at a time; switching accounts navigates that viewer to the other account's `/mail/u/N/`. The daemon finds the signed-in accounts by reading `/mail/u/0/feed/atom`, `/mail/u/1/feed/atom`, ... until Gmail repeats an account or asks for sign-in, and drops an account that no longer appears. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
+
+The settings window is a second viewer process with its own WebView profile (`profiles/settings`) that shows only the page in `dist/`. It is independent of the Gmail viewer: opening it does not start Gmail, and it neither keeps a hidden Gmail viewer alive nor ends with it. Closing it ends its process at once; minimizing it ends it after the same grace period.
 
 ## Security model and known limitations
 
@@ -42,7 +46,7 @@ The daemon spawns the viewer on demand and communicates over a Unix domain socke
 - On Windows, the named pipe is named after the user SID, uses a current-user-only DACL, is created as the first instance, and rejects remote clients. Clients check that the process serving the pipe runs as the same user before sending anything.
 - The daemon authenticates the viewer with a random 32-byte token passed over stdin, not through argv or environment variables.
 - The daemon keeps cookies in memory only, wraps secret values to avoid accidental debug output, and does not log cookies, tokens, or feed contents.
-- Remote pages cannot invoke Tauri commands: the viewer capability has no permissions and no `remote.urls`.
+- Remote pages cannot invoke Tauri commands or change settings. The Gmail process registers no commands, its capability has no permissions, and no capability has `remote.urls`. The settings commands are granted only to the bundled page in the settings window, which cannot navigate anywhere else. The daemon accepts settings messages only from the process it started for that window, with that process's own token, and checks every value itself.
 - Release builds reject mock endpoint overrides; debug builds allow only loopback HTTP(S) mock endpoints. The daemon's `--mock` and `--mock-nocookies` flags are diagnostics used by CI: they start a loopback mock feed with fake accounts and never touch real cookies.
 - Only HTTPS pages on an explicit list of Google hosts stay in the app. External URLs are validated before being handed to the OS browser; unsupported schemes and control characters are rejected.
 - Pages cannot open extra app windows: a popup to an allowed Google page loads in the main window, and any other popup follows the same rules as a link click.
@@ -69,13 +73,29 @@ hushbox-daemon --update
 
 This passes the request to the running daemon. If no update is known yet, it checks first; run it again to install what it found.
 
-To turn the check off, set this in `config.toml` and restart the daemon. Hushbox then never contacts GitHub:
-
-```toml
-update_check = false
-```
+The settings window shows the same state and has a button to check now and to install. To turn the check off, use the switch there. Hushbox then never contacts GitHub, and the check button and `--update` are off as well.
 
 A downloaded update is installed only if the signature of its checksum file matches the public key built into the program, both checksums match, and both files report the expected version. If the new version does not start within 20 seconds, the previous version is put back and keeps running. Builds from source that have no public key, and `target/` folders, never replace themselves.
+
+## Settings
+
+Choose 「설정」 in the tray menu. Without a tray, run:
+
+```bash
+hushbox-daemon --settings
+```
+
+| Setting | Stored in | Default |
+|---|---|---|
+| Daily update check | `update_check` in `config.toml` | on |
+| Notifications for new mail, sign-in and updates | `notifications` in `config.toml` | on |
+| Grace period before a hidden window's memory is freed | `grace_secs` in `config.toml` | 180 seconds |
+| Start at login (Windows only) | the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | off |
+
+- Every change is saved and applied at once. A value edited in `config.toml` by hand still needs a restart of the daemon. Saving from the window rewrites the file without its comments.
+- The notifications switch does not cover the "download finished" notice and the notice that a window could not be opened.
+- `poll_secs` (how often mail is checked, 60 seconds by default) can only be set in the file.
+- Accounts are not managed here: add and remove them in Gmail's own account menu.
 
 ## Building
 
@@ -133,12 +153,13 @@ Linux desktop launcher: install `packaging/linux/hushbox.desktop` into your appl
 
 - Config: `~/.config/hushbox/config.toml` (`%APPDATA%\hushbox\config.toml` on Windows)
 - Profile: `~/.local/share/hushbox/profiles/main/` (`%APPDATA%\hushbox\profiles\main\` on Windows). Upgrading from per-account profiles copies the first account's profile to `main` (that account stays signed in), moves every old profile to `profiles/old/`, and needs one sign-in through Gmail's "Add another account" for each other account.
+- Settings window profile: `profiles/settings/` next to `profiles/main/`; it holds no account data
 - Update state: `~/.local/share/hushbox/update.json` (`%APPDATA%\hushbox\update.json` on Windows), and `.hushbox-update/` next to the programs while an update is installed
 - Windows daemon log: release builds have no console, so the daemon writes `daemon.log` in its data directory (`%APPDATA%\hushbox`)
 - Linux socket: `$XDG_RUNTIME_DIR/hushbox/daemon.sock`
 - Windows pipe: `\\.\pipe\hushbox-<user SID>`
 
-Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints; `HUSHBOX_UPDATE_BASE_URL` (loopback only) and `HUSHBOX_UPDATE_PUBKEY` point the updater to a test server and a test key.
+Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints; `HUSHBOX_UPDATE_BASE_URL` (loopback only) and `HUSHBOX_UPDATE_PUBKEY` point the updater to a test server and a test key; `HUSHBOX_TEST_DIR` (an absolute path) moves the config, data, socket or pipe, and the start-at-login entry of a run away from the installed Hushbox.
 
 ## Testing
 

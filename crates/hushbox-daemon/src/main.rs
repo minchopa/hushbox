@@ -2,11 +2,13 @@
 // and closing a terminal cannot kill the daemon. Logs go to daemon.log.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod autostart;
 mod ipc;
 mod jar;
 mod mock;
 mod notify;
 mod poller;
+mod settings;
 mod slot;
 mod tray;
 mod update;
@@ -43,6 +45,8 @@ struct Args {
     after_update: Option<Version>,
     /// Only pass an update request to the running daemon.
     update: bool,
+    /// Open the settings window, in the running daemon if there is one.
+    settings: bool,
 }
 
 fn parse_args() -> Args {
@@ -66,6 +70,7 @@ fn parse_args() -> Args {
                 args.grace_secs = raw.get(i).and_then(|s| s.parse().ok());
             }
             "--update" => args.update = true,
+            "--settings" => args.settings = true,
             "--after-update" => {
                 i += 1;
                 args.after_update = raw.get(i).and_then(|s| Version::parse(s));
@@ -75,7 +80,7 @@ fn parse_args() -> Args {
                 }
             }
             "--help" | "-h" => {
-                println!("usage: hushbox-daemon [--show] [--update] [--version] [--mock] [--grace-secs N]");
+                println!("usage: hushbox-daemon [--show] [--settings] [--update] [--version] [--mock] [--grace-secs N]");
                 std::process::exit(0);
             }
             _ => {}
@@ -313,6 +318,8 @@ fn slot_event_label(ev: &SlotEvent) -> &'static str {
 
 struct Daemon {
     paths: AppPaths,
+    /// The values in effect. Saved only through `Config::change_file`: this
+    /// copy also holds values of this run (`--grace-secs`, `--mock`).
     config: Config,
     session: SessionRuntime,
     ui_state: SharedUiState,
@@ -322,6 +329,7 @@ struct Daemon {
     client: reqwest::Client,
     viewer: Option<viewer::ViewerProc>,
     slot: SlotState,
+    settings: Option<settings::SettingsWindow>,
     grace_deadline: Option<Instant>,
     spawn_deadline: Option<Instant>,
     fetch_deadline: Option<Instant>,
@@ -348,10 +356,17 @@ struct Daemon {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    let paths = AppPaths::from_env()?;
+    let mut paths = AppPaths::from_env()?;
     if args.update {
-        ipc::send_update_request(&paths.socket_path).await?;
+        ipc::send_request(&paths.socket_path, IpcMessage::UpdateRequest).await?;
         println!("[daemon] update_request_sent");
+        return Ok(());
+    }
+    if args.settings
+        && args.after_update.is_none()
+        && ipc::send_request(&paths.socket_path, IpcMessage::SettingsRequest).await.is_ok()
+    {
+        println!("[daemon] settings_request_sent");
         return Ok(());
     }
     paths.ensure_base_dirs()?;
@@ -379,18 +394,23 @@ async fn run(args: Args) -> Result<(), String> {
             ipc::BindResult::Listener(l) => l,
         }
     };
+    // The registration is shared with the installed Hushbox: a test run would
+    // point its icon into the test folder.
     #[cfg(windows)]
-    notify::register_app_id(&paths.data_dir);
+    if hushbox_core::paths::test_dir().is_none() {
+        notify::register_app_id(&paths.data_dir);
+    }
 
     let (config, mock_server) = if args.mock {
         let server = mock::MockFeedServer::start(&["acct-mock1", "acct-mock2"])?;
-        let config = Config {
-            poll_secs: 2,
-            grace_secs: args.grace_secs.unwrap_or(180),
-            update_check: false,
-            accounts: Vec::new(),
-        };
-        (config, Some(server))
+        // The settings screen works in mock mode too, on a file of its own.
+        paths.config_file.set_file_name("config-mock.toml");
+        let mut cfg = Config::load(&paths.config_file)?;
+        cfg.poll_secs = 2;
+        if let Some(g) = args.grace_secs {
+            cfg.grace_secs = g;
+        }
+        (cfg, Some(server))
     } else {
         let mut cfg = Config::load(&paths.config_file)?;
         migrate_legacy_profiles(&paths, &mut cfg);
@@ -400,7 +420,10 @@ async fn run(args: Args) -> Result<(), String> {
         (cfg, None)
     };
 
+    notify::set_enabled(config.notifications);
+
     paths.ensure_profile_dir(SESSION_PROFILE_ID)?;
+    paths.ensure_profile_dir(hushbox_core::settings::SETTINGS_PROFILE_ID)?;
     let feed_base = match &mock_server {
         Some(server) => {
             let base = server.session_base();
@@ -446,7 +469,8 @@ async fn run(args: Args) -> Result<(), String> {
     let ipc_server = ipc::IpcServer::start(listener, ipc_tx.clone(), auth.clone());
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<update::UpdateMsg>();
     let updater = update::Updater::new(
-        config.update_check && !args.mock,
+        config.update_check,
+        args.mock,
         install.clone(),
         paths.data_dir.join("update.json"),
         update_tx,
@@ -463,6 +487,7 @@ async fn run(args: Args) -> Result<(), String> {
         client,
         viewer: None,
         slot: SlotState::Idle,
+        settings: None,
         grace_deadline: None,
         spawn_deadline: None,
         fetch_deadline: None,
@@ -502,6 +527,9 @@ async fn run(args: Args) -> Result<(), String> {
 
     if args.show {
         daemon.open_account("").await;
+    }
+    if args.settings {
+        daemon.open_settings().await;
     }
 
     // One listener for the whole run: a signal that arrives while an arm below
@@ -884,12 +912,13 @@ impl Daemon {
 
         // A starting viewer waits only a few seconds for its HelloAck; a poll on
         // a slow network would hold up this loop for longer.
-        if !matches!(self.slot, SlotState::Spawning { .. }) {
+        if !matches!(self.slot, SlotState::Spawning { .. }) && !self.settings_starting() {
             self.poll_session().await;
         }
         self.resume_queued_open().await;
         self.updater.tick();
         self.update_ui().await;
+        self.tick_settings().await;
     }
 
     /// One poll round of the shared session: u/0 decides the session state
@@ -1064,6 +1093,16 @@ impl Daemon {
                 self.open_account(&email).await;
             }
             ipc::IpcEvent::UpdateRequest => self.request_update().await,
+            ipc::IpcEvent::SettingsRequest => self.open_settings().await,
+            ipc::IpcEvent::ViewerHello { conn_id, mode: ViewerMode::Settings, out, .. } => {
+                self.settings_hello(conn_id, out).await;
+            }
+            ipc::IpcEvent::ViewerMessage { conn_id, msg } if self.is_settings_conn(conn_id) => {
+                self.handle_settings_message(msg).await;
+            }
+            ipc::IpcEvent::ViewerDisconnected { conn_id } if self.is_settings_conn(conn_id) => {
+                self.settings_disconnected();
+            }
             ipc::IpcEvent::ViewerHello {
                 conn_id,
                 account_id,
@@ -1241,6 +1280,7 @@ impl Daemon {
                 println!("[daemon] check_now");
             }
             TrayCommand::UpdateApply | TrayCommand::UpdateOpenPage => self.request_update().await,
+            TrayCommand::Settings => self.open_settings().await,
         }
         self.update_ui().await;
     }
@@ -1260,6 +1300,7 @@ impl Daemon {
 
     async fn shutdown_all(&mut self) {
         self.stop_viewer().await;
+        self.stop_settings().await;
         if let Some(server) = self.ipc_server.take() {
             server.stop(&self.paths.socket_path).await;
         }

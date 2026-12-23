@@ -13,8 +13,13 @@ pub enum TrayCommand {
     UpdateApply,
     /// Same item in manual mode. The daemon decides again at the click.
     UpdateOpenPage,
+    /// Opens the settings window.
+    Settings,
     Quit,
 }
+
+/// Label of the item that opens the settings window.
+pub const SETTINGS_LABEL: &str = "설정";
 
 /// The updater's menu item; `None` shows no item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

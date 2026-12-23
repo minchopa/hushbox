@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "The bundled settings page in the settings window. No remote.urls: a remote page in that window gets nothing, and the Gmail window (main) is not listed.",
+  "windows": ["settings"],
+  "permissions": [
+    "allow-settings-state",
+    "allow-settings-load",
+    "allow-settings-change",
+    "allow-settings-check-update",
+    "allow-settings-install-update"
+  ]
+}

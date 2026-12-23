@@ -5,6 +5,7 @@
 use crate::tray::{TrayHandle, UpdateUi};
 use crate::{ipc, notify, Daemon};
 use hushbox_core::ipc::ViewerMode;
+use hushbox_core::settings::{UpdateStatus, UpdateView};
 use hushbox_update::check::{check, CheckRecord, Outcome};
 use hushbox_update::fetch::{release_page_url, Endpoints};
 use hushbox_update::install::{
@@ -12,7 +13,7 @@ use hushbox_update::install::{
     SystemLauncher, SystemProbe, UpdateLock,
 };
 use hushbox_update::sig::{TrustedKey, PRODUCTION_PUBKEY};
-use hushbox_update::state::{UpdateAction, UpdateEvent, UpdateMachine};
+use hushbox_update::state::{UpdateAction, UpdateEvent, UpdateMachine, UpdateState};
 use hushbox_update::version::Version;
 use std::path::PathBuf;
 use std::process::Child;
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(120);
-/// `--update` with no known update asks GitHub, but not more often than this.
+/// An explicit check asks GitHub, but not more often than this.
 const MIN_REQUEST_GAP_SECS: u64 = 60;
 /// How long a bind may be blocked by the other daemon of an update.
 pub const REBIND_WAIT: Duration = Duration::from_secs(5);
@@ -63,8 +64,10 @@ pub enum UpdateMsg {
 }
 
 pub struct Updater {
-    /// Off with `--mock` and `update_check = false`: no request is ever made.
+    /// `update_check` in the settings. Off: no request is ever made.
     enabled: bool,
+    /// `--mock` or an unusable test server: off whatever the setting says.
+    blocked: bool,
     install: InstallDir,
     current: Version,
     endpoints: Endpoints,
@@ -83,20 +86,22 @@ pub struct Updater {
 impl Updater {
     pub fn new(
         enabled: bool,
+        mock: bool,
         install: InstallDir,
         record_path: PathBuf,
         tx: mpsc::UnboundedSender<UpdateMsg>,
     ) -> Self {
         let (base, key) = overrides();
-        let (endpoints, enabled) = match Endpoints::resolve(cfg!(debug_assertions), base.as_deref()) {
-            Ok(endpoints) => (endpoints, enabled),
+        let (endpoints, blocked) = match Endpoints::resolve(cfg!(debug_assertions), base.as_deref()) {
+            Ok(endpoints) => (endpoints, mock),
             Err(e) => {
                 println!("[daemon] update_disabled reason={e}");
-                (Endpoints::production(), false)
+                (Endpoints::production(), true)
             }
         };
         let key = TrustedKey::parse(key.as_deref().unwrap_or(PRODUCTION_PUBKEY));
-        Self::with(enabled, install, endpoints, key, record_path, tx)
+        let enabled = enabled && !blocked;
+        Self { blocked, ..Self::with(enabled, install, endpoints, key, record_path, tx) }
     }
 
     fn with(
@@ -109,6 +114,7 @@ impl Updater {
     ) -> Self {
         let mut this = Self {
             enabled,
+            blocked: false,
             install,
             current: current_version(),
             endpoints,
@@ -132,6 +138,69 @@ impl Updater {
 
     pub fn ui(&self) -> UpdateUi {
         UpdateUi::from(self.machine.state())
+    }
+
+    /// What the settings screen shows.
+    pub fn view(&self) -> UpdateView {
+        let record = &self.record;
+        let status = match self.machine.state() {
+            _ if self.blocked => UpdateStatus::Unavailable,
+            UpdateState::Downloading { version, percent } => {
+                UpdateStatus::Downloading { version: version.tag(), percent: *percent }
+            }
+            UpdateState::Verifying { version } | UpdateState::Applying { version } => {
+                UpdateStatus::Installing { version: version.tag() }
+            }
+            _ if !self.enabled => UpdateStatus::Off,
+            UpdateState::Available { version, manual } => {
+                UpdateStatus::Available { version: version.tag(), manual: *manual }
+            }
+            UpdateState::Failed { version, reason, rolled_back } => UpdateStatus::Failed {
+                version: version.tag(),
+                reason: reason.clone(),
+                rolled_back: *rolled_back,
+            },
+            UpdateState::Idle if self.checking => UpdateStatus::Checking,
+            UpdateState::Idle => UpdateStatus::Idle,
+        };
+        let check_after = match record.may_check_now(unix_now()) {
+            true if record.last_check == 0 => 0,
+            true => record.last_check + MIN_REQUEST_GAP_SECS,
+            false => record.next_check,
+        };
+        UpdateView {
+            status,
+            last_check: record.last_check,
+            last_failed: record.failures > 0 || record.rate_limited,
+            check_after,
+        }
+    }
+
+    /// An update is offered, or failed and can be tried again.
+    pub fn has_offer(&self) -> bool {
+        matches!(self.machine.state(), UpdateState::Available { .. } | UpdateState::Failed { .. })
+    }
+
+    /// The check button of the settings screen. It never installs anything.
+    pub fn check_now(&mut self) {
+        if self.machine.state() == &UpdateState::Idle {
+            self.on_request();
+        }
+    }
+
+    /// The daily check was switched on or off. Off also withdraws an offer;
+    /// an update that is already being installed is not interrupted.
+    fn set_enabled(&mut self, on: bool) -> UpdateAction {
+        self.enabled = on && !self.blocked;
+        if self.enabled {
+            self.evaluate_record()
+        } else {
+            self.machine.handle(UpdateEvent::UpToDate)
+        }
+    }
+
+    pub fn daemon_binary(&self) -> PathBuf {
+        self.install.binary(hushbox_update::install::Binary::Daemon)
     }
 
     /// `Err(reason)`: only the release page can be offered.
@@ -203,6 +272,10 @@ impl Updater {
             "[daemon] update_check result={label} next_check_secs={}",
             self.record.next_check.saturating_sub(unix_now())
         );
+        if !self.enabled {
+            // Switched off while the request was on its way.
+            return UpdateAction::None;
+        }
         match outcome {
             Outcome::NotModified | Outcome::Latest { .. } => self.evaluate_record(),
             _ => self.machine.handle(UpdateEvent::CheckFailed),
@@ -215,7 +288,7 @@ impl Updater {
             println!("[daemon] update_request ignored=disabled");
             return UpdateAction::None;
         }
-        if self.machine.state() == &hushbox_update::state::UpdateState::Idle {
+        if self.machine.state() == &UpdateState::Idle {
             let now = unix_now();
             let recent = now.saturating_sub(self.record.last_check) < MIN_REQUEST_GAP_SECS;
             if self.checking || recent || !self.record.may_check_now(now) {
@@ -236,7 +309,7 @@ impl Updater {
         let manual = self.can_install();
         if let Err(reason) = repaired {
             println!("[daemon] update_repair_failed error={reason}");
-            use hushbox_update::state::UpdateState as S;
+            use UpdateState as S;
             if let (Ok(()), S::Available { version, .. } | S::Failed { version, .. }) =
                 (&manual, self.machine.state())
             {
@@ -340,6 +413,11 @@ pub struct Successor {
 }
 
 impl Daemon {
+    pub async fn set_update_check(&mut self, on: bool) {
+        let action = self.updater.set_enabled(on);
+        self.run_update_action(action).await;
+    }
+
     pub async fn request_update(&mut self) {
         let action = self.updater.on_request();
         self.run_update_action(action).await;
@@ -386,8 +464,9 @@ impl Daemon {
             UpdateAction::NotifyAvailable { version, manual } => {
                 let tag = version.tag();
                 println!("[daemon] update_available version={version} manual={manual}");
-                if self.updater.record.notified.as_ref() != Some(&tag) {
-                    notify::notify_update_available(&version.to_string(), manual, self.cmd_tx.clone());
+                if self.updater.record.notified.as_ref() != Some(&tag)
+                    && notify::notify_update_available(&version.to_string(), manual, self.cmd_tx.clone())
+                {
                     self.updater.record.notified = Some(tag);
                     self.updater.save_record();
                 }
@@ -426,8 +505,9 @@ impl Daemon {
         );
         self.stop_viewer().await;
         self.reset_slot();
+        let settings = self.stop_settings().await;
         if let Err(e) = install.swap(&lock, from, version, &SystemFiles, SwapMode::NATIVE) {
-            self.reopen(show).await;
+            self.reopen(show, settings).await;
             return Err(e);
         }
         println!("[daemon] update_swapped from={from} to={version}");
@@ -440,6 +520,10 @@ impl Daemon {
         let mut args = vec!["--after-update".to_string(), from.to_string()];
         if show {
             args.push("--show".into());
+        }
+        if settings {
+            // The update was started there: come back with the new version.
+            args.push("--settings".into());
         }
         if let Some(secs) = self.grace_arg {
             args.extend(["--grace-secs".to_string(), secs.to_string()]);
@@ -466,7 +550,7 @@ impl Daemon {
             Err(e) => {
                 println!("[daemon] update_rollback restored={} after_ms={elapsed}", e.rolled_back);
                 self.resume_service().await;
-                self.reopen(show).await;
+                self.reopen(show, settings).await;
                 Err(e)
             }
         }
@@ -490,9 +574,12 @@ impl Daemon {
         println!("[daemon] update_service_resumed tray={}", self.tray.is_some());
     }
 
-    async fn reopen(&mut self, show: bool) {
+    async fn reopen(&mut self, show: bool, settings: bool) {
         if show && !self.quitting {
             self.open_account("").await;
+        }
+        if settings && !self.quitting {
+            self.open_settings().await;
         }
     }
 
@@ -546,7 +633,6 @@ fn open_page(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hushbox_update::state::UpdateState;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -651,6 +737,57 @@ mod tests {
         again.tick();
         assert!(!again.checking);
         assert!(matches!(again.machine.state(), UpdateState::Available { .. }));
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    /// The settings screen: a check never installs, and switching the daily
+    /// check off stops every request and withdraws the offer at once.
+    #[tokio::test]
+    async fn settings_check_and_switch() {
+        let mut s = setup("view", true, "");
+        let view = s.updater.view();
+        assert_eq!((view.status, view.last_check, view.check_after), (UpdateStatus::Idle, 0, 0));
+        s.updater.check_now();
+        assert_eq!(s.updater.view().status, UpdateStatus::Checking);
+        check_result(&mut s).await;
+        let view = s.updater.view();
+        assert_eq!(view.status, UpdateStatus::Available { version: "v99.0.0".into(), manual: true });
+        assert!(!view.last_failed);
+        assert_eq!(view.check_after, view.last_check + MIN_REQUEST_GAP_SECS);
+
+        // With an update on offer another check click does nothing.
+        assert!(s.updater.has_offer());
+        s.updater.check_now();
+        assert!(!s.updater.checking && s.updater.download.is_none());
+        assert!(s.updater.has_offer());
+
+        assert_eq!(s.updater.set_enabled(false), UpdateAction::None);
+        assert_eq!(s.updater.view().status, UpdateStatus::Off);
+        assert!(!s.updater.has_offer());
+        s.updater.first_check = Instant::now();
+        s.updater.record.last_check = 0;
+        s.updater.record.next_check = 0;
+        s.updater.tick();
+        s.updater.check_now();
+        assert!(!s.updater.checking);
+
+        // Back on: the known release is offered again, without a request.
+        assert!(matches!(s.updater.set_enabled(true), UpdateAction::NotifyAvailable { .. }));
+        assert!(s.updater.has_offer());
+        assert_eq!(s.requests.load(Ordering::SeqCst), 1);
+
+        // Switched off while a request is on its way: its answer is not offered.
+        s.updater.set_enabled(false);
+        assert_eq!(s.updater.on_checked(Outcome::NotModified), UpdateAction::None);
+        assert!(!s.updater.has_offer());
+
+        // `--mock` stays off whatever the setting says.
+        s.updater.blocked = true;
+        s.updater.set_enabled(true);
+        assert_eq!(s.updater.view().status, UpdateStatus::Unavailable);
+        s.updater.tick();
+        s.updater.check_now();
+        assert!(!s.updater.checking);
         std::fs::remove_dir_all(&s.dir).unwrap();
     }
 

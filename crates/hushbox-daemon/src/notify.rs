@@ -1,4 +1,17 @@
 use crate::tray::{TrayCommand, TrayCommandSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The `notifications` setting. It covers new mail, sign-in and updates; the
+/// answer to a click that failed (`notify_viewer_error`) is always shown.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 
 /// Toast sender ID. Without a registered ID, notify-rust falls back to
 /// PowerShell's ID, so the toast is labelled "Windows PowerShell" and shows
@@ -82,6 +95,9 @@ pub fn notify_new_mail(
     count: usize,
     cmd_tx: TrayCommandSender,
 ) -> bool {
+    if !enabled() {
+        return false;
+    }
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return true;
     }
@@ -114,6 +130,9 @@ pub fn notify_new_mail(
 }
 
 pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayCommandSender) -> bool {
+    if !enabled() {
+        return false;
+    }
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return true;
     }
@@ -141,9 +160,13 @@ pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayComma
 }
 
 /// A click does what the tray item does: install, or open the release page.
-pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandSender) {
+/// Returns `false` if notifications are off, so the release stays unannounced.
+pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandSender) -> bool {
+    if !enabled() {
+        return false;
+    }
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
-        return;
+        return true;
     }
     let (body, action, command) = if manual {
         ("누르면 릴리스 페이지를 엽니다", "열기", TrayCommand::UpdateOpenPage)
@@ -165,10 +188,11 @@ pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandS
             });
         });
     }
+    true
 }
 
 pub fn notify_update_failed(version: &str, reason: &str, rolled_back: bool) {
-    if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
+    if !enabled() || std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return;
     }
     let body = if rolled_back {
@@ -193,4 +217,23 @@ pub fn notify_viewer_error(cmd_tx: TrayCommandSender) {
         .summary("Hushbox")
         .body("보기 창을 열지 못했습니다");
     let _ = notification.show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With the switch off every function returns before it reaches the
+    /// desktop, so this test shows nothing.
+    #[test]
+    fn switch_silences_notifications() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_enabled(false);
+        assert!(!notify_new_mail("a", "a", 1, tx.clone()));
+        assert!(!notify_need_login("", "Gmail", tx.clone()));
+        assert!(!notify_update_available("9.9.9", false, tx));
+        notify_update_failed("9.9.9", "x", false);
+        set_enabled(true);
+        assert!(enabled());
+    }
 }

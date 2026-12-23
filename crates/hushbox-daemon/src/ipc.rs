@@ -14,7 +14,9 @@ pub type EventSender = mpsc::UnboundedSender<IpcEvent>;
 
 #[derive(Clone, Default)]
 pub struct AuthState {
-    inner: Arc<Mutex<ExpectedAuth>>,
+    viewer: Arc<Mutex<ExpectedAuth>>,
+    /// The settings window runs beside the Gmail viewer, with its own token.
+    settings: Arc<Mutex<ExpectedAuth>>,
 }
 
 #[derive(Default)]
@@ -25,16 +27,28 @@ struct ExpectedAuth {
 }
 
 impl AuthState {
+    fn expected(&self, mode: ViewerMode) -> &Mutex<ExpectedAuth> {
+        match mode {
+            ViewerMode::View | ViewerMode::Fetch => &self.viewer,
+            ViewerMode::Settings => &self.settings,
+        }
+    }
+
     pub fn set(&self, token: SecretBytes, account_id: String, mode: ViewerMode) {
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.expected(mode).lock() {
             inner.token = Some(token);
             inner.account_id = Some(account_id);
             inner.mode = Some(mode);
         }
     }
 
+    /// Forgets the token of the Gmail viewer.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+        self.clear_for(ViewerMode::View);
+    }
+
+    pub fn clear_for(&self, mode: ViewerMode) {
+        if let Ok(mut inner) = self.expected(mode).lock() {
             inner.token = None;
             inner.account_id = None;
             inner.mode = None;
@@ -51,7 +65,7 @@ impl AuthState {
         if proto != PROTO_VERSION || token.len() != TOKEN_LEN {
             return false;
         }
-        let Ok(inner) = self.inner.lock() else {
+        let Ok(inner) = self.expected(mode).lock() else {
             return false;
         };
         let Some(expected) = inner.token.as_ref() else {
@@ -86,6 +100,7 @@ pub enum IpcEvent {
         account_id: Option<String>,
     },
     UpdateRequest,
+    SettingsRequest,
 }
 
 pub async fn read_frame_async<R: AsyncRead + Unpin>(
@@ -282,9 +297,10 @@ pub async fn bind_listener_waiting(path: &Path, wait: Duration) -> Result<Platfo
     }
 }
 
-/// `hushbox-daemon --update`: hands the request to the running daemon. It only
-/// connects, so it never becomes the daemon or touches the socket file.
-pub async fn send_update_request(path: &Path) -> Result<(), String> {
+/// `hushbox-daemon --update` and `--settings`: hands the request to the running
+/// daemon. It only connects, so it never becomes the daemon or touches the
+/// socket file.
+pub async fn send_request(path: &Path, request: IpcMessage) -> Result<(), String> {
     #[cfg(unix)]
     let mut stream = probe_existing(path).await.map_err(|e| format!("connect: {e}"))?;
     #[cfg(not(unix))]
@@ -292,7 +308,7 @@ pub async fn send_update_request(path: &Path) -> Result<(), String> {
         let _ = path;
         win::connect().await?
     };
-    write_frame_async(&mut stream, &IpcMessage::UpdateRequest)
+    write_frame_async(&mut stream, &request)
         .await
         .map_err(|e| format!("send: {e}"))
 }
@@ -513,6 +529,34 @@ pub async fn run_server(
     }
 }
 
+/// What an authenticated viewer process may send. Only the settings window can
+/// change settings; the process that shows Gmail pages cannot, whatever
+/// happens inside it.
+fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
+    use IpcMessage as M;
+    match mode {
+        ViewerMode::View | ViewerMode::Fetch => matches!(
+            msg,
+            M::Ready
+                | M::CookieSync { .. }
+                | M::WindowHidden
+                | M::WindowShown
+                | M::FeedResult { .. }
+                | M::Exiting { .. }
+                | M::QuitRequest
+        ),
+        ViewerMode::Settings => matches!(
+            msg,
+            M::WindowHidden
+                | M::WindowShown
+                | M::SettingsLoad
+                | M::SettingsChange { .. }
+                | M::SettingsCheckUpdate
+                | M::SettingsInstallUpdate
+        ),
+    }
+}
+
 async fn handle_conn<S>(
     conn_id: u64,
     stream: S,
@@ -535,6 +579,9 @@ async fn handle_conn<S>(
         }
         IpcMessage::UpdateRequest => {
             let _ = events.send(IpcEvent::UpdateRequest);
+        }
+        IpcMessage::SettingsRequest => {
+            let _ = events.send(IpcEvent::SettingsRequest);
         }
         IpcMessage::Hello {
             proto,
@@ -568,17 +615,7 @@ async fn handle_conn<S>(
             loop {
                 match read_frame_async(&mut reader).await {
                     Ok(msg) => {
-                        let allowed = matches!(
-                            msg,
-                            IpcMessage::Ready
-                                | IpcMessage::CookieSync { .. }
-                                | IpcMessage::WindowHidden
-                                | IpcMessage::WindowShown
-                                | IpcMessage::FeedResult { .. }
-                                | IpcMessage::Exiting { .. }
-                                | IpcMessage::QuitRequest
-                        );
-                        if !allowed {
+                        if !viewer_may_send(mode, &msg) {
                             break;
                         }
                         if events
@@ -618,6 +655,82 @@ mod tests {
         assert!(!auth.verify(2, &[9u8; TOKEN_LEN], "acct-1", ViewerMode::View));
         auth.clear();
         assert!(!auth.verify(PROTO_VERSION, &[9u8; TOKEN_LEN], "acct-1", ViewerMode::View));
+    }
+
+    #[test]
+    fn settings_window_has_its_own_token() {
+        let auth = AuthState::default();
+        auth.set(SecretBytes::new(vec![1; TOKEN_LEN]), "main".into(), ViewerMode::View);
+        auth.set(SecretBytes::new(vec![2; TOKEN_LEN]), "settings".into(), ViewerMode::Settings);
+        let ok = |token: u8, id: &str, mode| auth.verify(PROTO_VERSION, &[token; TOKEN_LEN], id, mode);
+        assert!(ok(1, "main", ViewerMode::View));
+        assert!(ok(2, "settings", ViewerMode::Settings));
+        // The token of the Gmail viewer does not open a settings connection.
+        assert!(!ok(1, "main", ViewerMode::Settings));
+        assert!(!ok(1, "settings", ViewerMode::Settings));
+        assert!(!ok(2, "settings", ViewerMode::View));
+        auth.clear();
+        assert!(!ok(1, "main", ViewerMode::View));
+        assert!(ok(2, "settings", ViewerMode::Settings));
+        auth.clear_for(ViewerMode::Settings);
+        assert!(!ok(2, "settings", ViewerMode::Settings));
+    }
+
+    /// Sends `msgs` over one connection and returns the events it caused.
+    async fn events_of(hello: Option<ViewerMode>, msgs: Vec<IpcMessage>) -> Vec<IpcEvent> {
+        let auth = AuthState::default();
+        if let Some(mode) = hello {
+            auth.set(SecretBytes::new(vec![7; TOKEN_LEN]), "id".into(), mode);
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let conn = tokio::spawn(handle_conn(1, server, tx, auth));
+        if let Some(mode) = hello {
+            let token = SecretBytes::new(vec![7; TOKEN_LEN]);
+            let msg = IpcMessage::Hello { proto: PROTO_VERSION, token, account_id: "id".into(), mode };
+            write_frame_async(&mut client, &msg).await.unwrap();
+        }
+        for msg in msgs {
+            let _ = write_frame_async(&mut client, &msg).await;
+        }
+        drop(client);
+        conn.await.unwrap();
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn settings_messages() -> Vec<IpcMessage> {
+        use hushbox_core::settings::SettingChange;
+        vec![
+            IpcMessage::SettingsLoad,
+            IpcMessage::SettingsChange { change: SettingChange::Autostart(true) },
+            IpcMessage::SettingsCheckUpdate,
+            IpcMessage::SettingsInstallUpdate,
+        ]
+    }
+
+    #[tokio::test]
+    async fn only_the_settings_window_may_change_settings() {
+        let forwarded = |events: &[IpcEvent]| {
+            events.iter().filter(|e| matches!(e, IpcEvent::ViewerMessage { .. })).count()
+        };
+        let all = settings_messages();
+        assert_eq!(forwarded(&events_of(Some(ViewerMode::Settings), all.clone()).await), all.len());
+        for msg in all {
+            // The Gmail viewer: refused, and the connection ends.
+            for mode in [ViewerMode::View, ViewerMode::Fetch] {
+                let events = events_of(Some(mode), vec![msg.clone(), IpcMessage::Ready]).await;
+                assert_eq!(forwarded(&events), 0, "{mode:?} {msg:?}");
+                assert!(matches!(events.last(), Some(IpcEvent::ViewerDisconnected { .. })));
+            }
+            // No Hello at all.
+            assert!(events_of(None, vec![msg]).await.is_empty());
+        }
+        // The settings window in turn cannot deliver cookies or feeds.
+        let cookies = IpcMessage::CookieSync { cookies: Vec::new(), from_fetch: false };
+        assert_eq!(forwarded(&events_of(Some(ViewerMode::Settings), vec![cookies]).await), 0);
+        // A second start may only ask for the window.
+        let events = events_of(None, vec![IpcMessage::SettingsRequest]).await;
+        assert!(matches!(events[..], [IpcEvent::SettingsRequest]));
     }
 
     #[tokio::test]
@@ -748,13 +861,13 @@ mod tests {
             let dir = test_dir("upd");
             let path = dir.join("d.sock");
             // No daemon: an error, and nothing is created.
-            assert!(send_update_request(&path).await.is_err());
+            assert!(send_request(&path, IpcMessage::UpdateRequest).await.is_err());
             assert!(!path.exists());
 
             let listener = bind_listener_waiting(&path, Duration::ZERO).await.unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let server = IpcServer::start(listener, tx, AuthState::default());
-            send_update_request(&path).await.unwrap();
+            send_request(&path, IpcMessage::UpdateRequest).await.unwrap();
             assert!(matches!(rx.recv().await, Some(IpcEvent::UpdateRequest)));
             server.stop(&path).await;
             let _ = std::fs::remove_dir_all(&dir);
