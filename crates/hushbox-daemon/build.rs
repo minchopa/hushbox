@@ -11,7 +11,11 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         println!("cargo:rerun-if-changed=icon.rc");
         println!("cargo:rerun-if-changed=../../src-tauri/icons/icon.ico");
-        embed_resource::compile("icon.rc", embed_resource::NONE)
+        let version = ["MAJOR", "MINOR", "PATCH"].map(|part| {
+            let value = std::env::var(format!("CARGO_PKG_VERSION_{part}")).expect("set by Cargo");
+            format!("HUSHBOX_VERSION_{part}={value}")
+        });
+        embed_resource::compile("icon.rc", embed_resource::ParamsMacros(&version))
             .manifest_required()
             .expect("unable to embed app icon");
     }
