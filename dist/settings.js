@@ -1,0 +1,164 @@
+"use strict";
+
+// The daemon owns every value. This page sends one change at a time and then
+// shows what the daemon reports back; it never assumes that a change worked.
+
+const GRACE_CHOICES = [30, 60, 180, 300, 600, 1800];
+const $ = (id) => document.getElementById(id);
+const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+
+let state = null;
+let pending = null; // The change that waits for the daemon's answer.
+let recheck = 0;
+
+function duration(secs) {
+  if (secs % 3600 === 0) return `${secs / 3600}시간`;
+  if (secs % 60 === 0) return `${secs / 60}분`;
+  return `${secs}초`;
+}
+
+function time(unix) {
+  const date = new Date(unix * 1000);
+  const today = date.toDateString() === new Date().toDateString();
+  const clock = { hour: "numeric", minute: "2-digit" };
+  return today
+    ? `오늘 ${date.toLocaleTimeString("ko-KR", clock)}`
+    : date.toLocaleString("ko-KR", { month: "long", day: "numeric", ...clock });
+}
+
+// Text, button and progress for each update status.
+function describeUpdate({ status, last_check, last_failed, check_after }) {
+  const wait = check_after * 1000 - Date.now();
+  const check = { label: "업데이트 확인", command: "settings_check_update" };
+  const install = { command: "settings_install_update", primary: true };
+  switch (status.kind) {
+    case "unavailable":
+      return { text: "시험 실행에서는 업데이트를 확인하지 않습니다.", ...check, disabled: true };
+    case "off":
+      return { text: "아래에서 매일 확인을 켜면 업데이트를 확인할 수 있습니다.", ...check, disabled: true };
+    case "checking":
+      return { text: "새 버전을 확인하는 중입니다.", ...check, disabled: true };
+    case "available":
+      return {
+        text: status.manual
+          ? `새 버전 ${status.version}이 있습니다. 이 폴더에서는 직접 내려받아 설치해야 합니다.`
+          : `새 버전 ${status.version}이 있습니다.`,
+        ...install,
+        label: status.manual ? "릴리스 페이지 열기" : "설치하고 다시 시작",
+      };
+    case "downloading":
+      return {
+        text: `${status.version} 내려받는 중입니다. ${status.percent}%`,
+        ...install, label: "설치 중", disabled: true, percent: status.percent,
+      };
+    case "installing":
+      return { text: `${status.version} 설치하는 중입니다. 곧 다시 시작합니다.`, ...install, label: "설치 중", disabled: true };
+    case "failed":
+      return { text: `${status.version} 설치하지 못했습니다. (${status.reason})`, ...install, label: "다시 시도" };
+  }
+  let text = "아직 확인하지 않았습니다.";
+  if (last_failed) {
+    text = wait > 60000
+      ? `확인하지 못했습니다. ${time(check_after)} 이후에 다시 확인할 수 있습니다.`
+      : "확인하지 못했습니다. 인터넷 연결을 살펴보고 잠시 뒤 다시 확인하세요.";
+  } else if (last_check > 0) {
+    text = `최신 버전입니다. 마지막 확인: ${time(last_check)}`;
+  }
+  return { text, ...check, disabled: wait > 0, wait };
+}
+
+function setText(id, text) {
+  // Unchanged text stays untouched, so a screen reader does not repeat it.
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+
+function renderUpdate() {
+  const view = describeUpdate(state.update);
+  setText("update-status", view.text);
+  const button = $("update-action");
+  setText("update-action", view.label);
+  button.disabled = Boolean(view.disabled);
+  button.classList.toggle("primary", Boolean(view.primary));
+  button.dataset.command = view.command;
+  $("update-progress").hidden = view.percent === undefined;
+  $("update-progress").value = view.percent ?? 0;
+  clearTimeout(recheck);
+  if (view.wait > 0) recheck = setTimeout(renderUpdate, Math.min(view.wait + 200, 60000));
+}
+
+function renderGrace() {
+  const select = $("grace_secs");
+  const choices = [...new Set([...GRACE_CHOICES, state.grace_secs])].sort((a, b) => a - b);
+  const key = choices.join();
+  if (select.dataset.choices !== key) {
+    select.replaceChildren(...choices.map((secs) => new Option(`${duration(secs)} 뒤`, secs)));
+    select.dataset.choices = key;
+  }
+  select.value = state.grace_secs;
+}
+
+const AUTOSTART_HELP = {
+  on: "컴퓨터에 로그인하면 창 없이 트레이에서 시작합니다.",
+  off: "컴퓨터에 로그인하면 창 없이 트레이에서 시작합니다.",
+  other_path: "다른 폴더의 Hushbox가 시작하도록 등록되어 있습니다. 켜면 지금 실행 중인 Hushbox로 바꿉니다.",
+};
+
+function render() {
+  setText("version", state.version);
+  $("update_check").checked = state.update_check;
+  $("notifications").checked = state.notifications;
+  $("autostart").checked = state.autostart === "on";
+  $("autostart-row").hidden = state.autostart === "unsupported";
+  setText("autostart-help", AUTOSTART_HELP[state.autostart] ?? "");
+  renderGrace();
+  renderUpdate();
+  $("settings").inert = false;
+}
+
+function current(key) {
+  return key === "autostart" ? state.autostart === "on" : state[key];
+}
+
+function showError(message) {
+  $("saved").hidden = Boolean(message);
+  $("error").hidden = !message;
+  setText("error", message ?? "");
+}
+
+async function refresh() {
+  const latest = await invoke("settings_state");
+  if (!latest) return;
+  state = latest;
+  render();
+  if (state.error) {
+    showError(`저장하지 못했습니다. (${state.error})`);
+    pending = null;
+  } else if (pending && current(pending.key) === pending.value) {
+    showError(null);
+    setText("saved", "저장했습니다. 바로 적용됩니다.");
+    pending = null;
+  }
+}
+
+function send(command, args) {
+  invoke(command, args).catch((e) => showError(`Hushbox에 요청하지 못했습니다. (${e})`));
+}
+
+function change(key, value) {
+  pending = { key, value };
+  setText("saved", "저장하는 중입니다.");
+  showError(null);
+  send("settings_change", { change: { key, value } });
+}
+
+for (const key of ["update_check", "notifications", "autostart"]) {
+  $(key).addEventListener("change", (e) => change(key, e.target.checked));
+}
+$("grace_secs").addEventListener("change", (e) => change("grace_secs", Number(e.target.value)));
+$("update-action").addEventListener("click", (e) => send(e.target.dataset.command));
+
+window.addEventListener("hushbox-state", () => refresh().catch((e) => showError(String(e))));
+// Start at login can also be changed in Task Manager: read it again when the
+// user comes back, unless a change is still on its way.
+window.addEventListener("focus", () => { if (!pending) send("settings_load"); });
+send("settings_load");

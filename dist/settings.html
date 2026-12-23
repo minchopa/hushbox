@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Hushbox 설정</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <main id="settings" inert>
+    <header>
+      <img src="icon.png" alt="" width="48" height="48">
+      <div>
+        <h1>Hushbox</h1>
+        <p>버전 <span id="version">확인 중</span></p>
+      </div>
+    </header>
+
+    <section aria-labelledby="updates">
+      <h2 id="updates">업데이트</h2>
+      <div class="panel">
+        <div class="row">
+          <div>
+            <p id="update-status" role="status">상태를 불러오는 중입니다.</p>
+            <progress id="update-progress" max="100" aria-label="내려받기 진행률" hidden></progress>
+          </div>
+          <button id="update-action" type="button" disabled>업데이트 확인</button>
+        </div>
+        <div class="row">
+          <div>
+            <label for="update_check">매일 새 버전 확인</label>
+            <p id="update_check-help" class="help">하루에 한 번 GitHub에 새 버전이 있는지 묻습니다. 끄면 GitHub에 접속하지 않습니다.</p>
+          </div>
+          <input id="update_check" type="checkbox" role="switch" aria-describedby="update_check-help">
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="general">
+      <h2 id="general">일반</h2>
+      <div class="panel">
+        <div class="row" id="autostart-row" hidden>
+          <div>
+            <label for="autostart">로그인할 때 시작</label>
+            <p id="autostart-help" class="help"></p>
+          </div>
+          <input id="autostart" type="checkbox" role="switch" aria-describedby="autostart-help">
+        </div>
+        <div class="row">
+          <div>
+            <label for="notifications">알림</label>
+            <p id="notifications-help" class="help">새 메일, 재로그인, 업데이트를 알립니다. 다운로드 완료와 창 열기 오류는 꺼도 알립니다.</p>
+          </div>
+          <input id="notifications" type="checkbox" role="switch" aria-describedby="notifications-help">
+        </div>
+        <div class="row">
+          <div>
+            <label for="grace_secs">닫은 창의 메모리 비우기</label>
+            <p id="grace_secs-help" class="help">창을 닫거나 최소화하고 이 시간이 지나면 메모리를 비웁니다. 화면에 보이는 창은 닫지 않습니다.</p>
+          </div>
+          <select id="grace_secs" aria-describedby="grace_secs-help"></select>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p id="saved" role="status">변경한 내용은 바로 저장하고 적용합니다. 다시 시작하지 않아도 됩니다.</p>
+    <p id="error" role="alert" hidden></p>
+  </footer>
+</body>
+</html>

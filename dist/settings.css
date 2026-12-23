@@ -1,0 +1,171 @@
+/* Colours come from the app icon. System fonts only: the page must stay small. */
+:root {
+  color-scheme: light dark;
+  --ground: #f3f5fa;
+  --panel: #ffffff;
+  --line: #dde2ec;
+  --control: #7b869b;
+  --ink: #1a2030;
+  --muted: #55607a;
+  --accent: #405be6;
+  --accent-strong: #2f47c4;
+  --on-accent: #ffffff;
+  --error: #b3261e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #161922;
+    --panel: #1f2430;
+    --line: #333a4a;
+    --control: #8791a6;
+    --ink: #e9ecf4;
+    --muted: #a8b1c4;
+    --accent: #8ba1ff;
+    --accent-strong: #a9b9ff;
+    --on-accent: #10142a;
+    --error: #ffb4ab;
+  }
+}
+
+* { box-sizing: border-box; }
+
+::selection { background: var(--accent); color: var(--on-accent); }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ground);
+  color: var(--ink);
+  font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  user-select: none;
+}
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 24px 24px 8px;
+}
+
+h1, h2, p { margin: 0; }
+
+header { display: flex; align-items: center; gap: 14px; }
+h1 { font-size: 20px; line-height: 1.3; font-weight: 600; }
+header p { color: var(--muted); user-select: text; font-variant-numeric: tabular-nums; }
+
+h2 { margin: 24px 0 8px; font-size: 14px; font-weight: 600; }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 12px 16px;
+}
+.row[hidden] { display: none; }
+.row:not([hidden]) ~ .row { border-top: 1px solid var(--line); }
+.row > div { min-width: 0; flex: 1; }
+
+label { font-weight: 600; }
+.help { margin-top: 2px; font-size: 13px; color: var(--muted); }
+#update-status { user-select: text; font-variant-numeric: tabular-nums; }
+
+progress {
+  display: block;
+  width: 100%;
+  height: 4px;
+  margin-top: 8px;
+  accent-color: var(--accent);
+}
+progress[hidden] { display: none; }
+
+button, select {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+select { padding: 0 6px; }
+button:hover:enabled, select:hover:enabled { border-color: var(--ink); }
+button:active:enabled { background: var(--ground); }
+button:disabled { border-color: var(--line); color: var(--muted); }
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+button.primary:hover:enabled, button.primary:active:enabled {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+input[role="switch"] {
+  appearance: none;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--control);
+  border-radius: 11px;
+  background: transparent;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+}
+input[role="switch"]::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--control);
+  transition: translate 150ms ease-out, background-color 150ms ease-out;
+}
+input[role="switch"]:hover { border-color: var(--ink); }
+input[role="switch"]:checked { border-color: var(--accent); background: var(--accent); }
+input[role="switch"]:checked::before { translate: 18px; background: var(--on-accent); }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+footer {
+  position: sticky;
+  bottom: 0;
+  padding: 12px 24px 16px;
+  background: var(--ground);
+  font-size: 13px;
+  color: var(--muted);
+}
+footer p { max-width: 592px; margin: 0 auto; }
+#error { color: var(--error); user-select: text; }
+
+@media (max-width: 440px) {
+  main { padding: 16px 16px 8px; }
+  footer { padding: 12px 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+
+@media (forced-colors: active) {
+  input[role="switch"]::before { forced-color-adjust: none; background: ButtonText; }
+  input[role="switch"]:checked { forced-color-adjust: none; background: Highlight; }
+  input[role="switch"]:checked::before { background: HighlightText; }
+}

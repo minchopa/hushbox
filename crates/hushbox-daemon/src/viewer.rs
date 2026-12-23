@@ -128,6 +128,7 @@ fn viewer_args(mode: ViewerMode, account_id: &str, initial_url: Option<&str>) ->
     let mode_arg = match mode {
         ViewerMode::View => "view",
         ViewerMode::Fetch => "fetch",
+        ViewerMode::Settings => "settings",
     };
     let mut args = vec![
         mode_arg.to_string(),
@@ -197,7 +198,7 @@ pub async fn spawn_viewer(
         Err(e) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            auth.clear();
+            auth.clear_for(mode);
             token.fill(0);
             return Err(format!("viewer job object: {e}"));
         }
@@ -226,7 +227,7 @@ pub async fn spawn_viewer(
         }
         let _ = child.start_kill();
         let _ = child.wait().await;
-        auth.clear();
+        auth.clear_for(mode);
         return Err(e);
     }
     Ok(ViewerProc {
@@ -290,6 +291,10 @@ mod tests {
         assert_eq!(
             arg_strings(&viewer_args(ViewerMode::Fetch, "main", None)),
             vec!["fetch", "--account", "main"]
+        );
+        assert_eq!(
+            arg_strings(&viewer_args(ViewerMode::Settings, "settings", None)),
+            vec!["settings", "--account", "settings"]
         );
     }
 }

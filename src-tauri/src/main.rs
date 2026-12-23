@@ -3,6 +3,7 @@
 
 mod ipc_client;
 mod open_ext;
+mod settings;
 mod webview_js;
 
 use hushbox_core::cookie::{CookieEntry, SecretString};
@@ -42,6 +43,23 @@ struct ViewerCtx {
 }
 
 impl ViewerCtx {
+    fn new(client: Arc<IpcClient>, mode: ViewerMode) -> Self {
+        Self {
+            client,
+            entry_url: String::new(),
+            initial_url: String::new(),
+            feed_url: String::new(),
+            mode,
+            window: Mutex::new(None),
+            ready_sent: AtomicBool::new(false),
+            fetch_once: AtomicBool::new(false),
+            fetch_result_sent: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            reported_hidden: AtomicBool::new(false),
+        }
+    }
+
     fn window(&self) -> Option<WebviewWindow> {
         self.window.lock().ok().and_then(|w| w.clone())
     }
@@ -65,7 +83,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run_viewer(parsed.mode, parsed.account_id, parsed.initial_url) {
+    let result = match parsed.mode {
+        ViewerMode::Settings => settings::run(),
+        ViewerMode::View | ViewerMode::Fetch => {
+            run_viewer(parsed.mode, parsed.account_id, parsed.initial_url)
+        }
+    };
+    if let Err(e) = result {
         eprintln!("hushbox-viewer: {e}");
         std::process::exit(1);
     }
@@ -82,6 +106,7 @@ fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
     let mode = match args.first().map(|s| s.as_str()) {
         Some("view") => ViewerMode::View,
         Some("fetch") => ViewerMode::Fetch,
+        Some("settings") => ViewerMode::Settings,
         other => return Err(format!("unknown mode: {other:?}")),
     };
     let mut account: Option<String> = None;
@@ -231,6 +256,32 @@ fn read_token_from_stdin() -> Result<Vec<u8>, String> {
     Ok(token)
 }
 
+/// The one place that expands `generate_context!`, which embeds `dist/` and
+/// the capabilities.
+fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
+/// Connects to the daemon that started this process and proves it with the
+/// token from stdin. Returns once the daemon has accepted it, so no WebView
+/// starts before that.
+fn connect_daemon(
+    paths: &AppPaths,
+    account_id: &str,
+    mode: ViewerMode,
+) -> Result<Arc<IpcClient>, String> {
+    let token = read_token_from_stdin()?;
+    let client = IpcClient::connect(&paths.socket_path)?.with_context(account_id.to_string(), mode);
+    client.send(&IpcMessage::Hello {
+        proto: PROTO_VERSION,
+        token: hushbox_core::cookie::SecretBytes::new(token),
+        account_id: account_id.to_string(),
+        mode,
+    })?;
+    client.wait_for_hello_ack(ipc_client::HELLO_ACK_TIMEOUT)?;
+    Ok(Arc::new(client))
+}
+
 fn run_viewer(
     mode: ViewerMode,
     account_id: String,
@@ -246,33 +297,15 @@ fn run_viewer(
     let initial_url = initial_navigation_url(&entry_url, initial_url.as_deref())?.to_string();
     let paths = AppPaths::from_env()?;
     let profile = paths.ensure_profile_dir(&account_id)?;
-    let token = read_token_from_stdin()?;
-    let client = Arc::new(
-        IpcClient::connect(&paths.socket_path)?.with_context(account_id.clone(), mode),
-    );
-    client.send(&IpcMessage::Hello {
-        proto: PROTO_VERSION,
-        token: hushbox_core::cookie::SecretBytes::new(token),
-        account_id: account_id.clone(),
-        mode,
-    })?;
     // Do not initialize Tauri/WebView2 until the daemon has verified the
     // stdin token and acknowledged the Hello on this same connection.
-    client.wait_for_hello_ack(ipc_client::HELLO_ACK_TIMEOUT)?;
+    let client = connect_daemon(&paths, &account_id, mode)?;
 
     let ctx = Arc::new(ViewerCtx {
-        client: client.clone(),
-        entry_url: entry_url.clone(),
+        entry_url,
         initial_url,
-        feed_url: feed_url.clone(),
-        mode,
-        window: Mutex::new(None),
-        ready_sent: AtomicBool::new(false),
-        fetch_once: AtomicBool::new(false),
-        fetch_result_sent: AtomicBool::new(false),
-        shutting_down: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        reported_hidden: AtomicBool::new(false),
+        feed_url,
+        ..ViewerCtx::new(client, mode)
     });
 
     let ctx_setup = ctx.clone();
@@ -436,7 +469,7 @@ fn run_viewer(
             let _ = window.navigate(Url::parse(&ctx.initial_url).unwrap());
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .map_err(|e| e.to_string())?;
 
     app.run(move |_app_handle, event| {
@@ -656,6 +689,7 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
     }
     let expected_host = host_of(&ctx.entry_url);
     match ctx.mode {
+        ViewerMode::Settings => {}
         ViewerMode::View => {
             if url.host_str() == Some(expected_host.as_str()) {
                 if !ctx.ready_sent.swap(true, Ordering::SeqCst) {
@@ -894,6 +928,8 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(parse_viewer_args(&plain).unwrap().initial_url, None);
+        let settings = ["settings", "--account", "settings"].map(String::from);
+        assert_eq!(parse_viewer_args(&settings).unwrap().mode, ViewerMode::Settings);
     }
 
     fn test_cookie(name: &str, value: &str) -> CookieEntry {

@@ -11,8 +11,42 @@ pub struct AppPaths {
     pub socket_path: PathBuf,
 }
 
+/// Debug builds only: `HUSHBOX_TEST_DIR` (an absolute path) moves the config,
+/// the data and the IPC endpoint of this run there, so a test never meets the
+/// installed Hushbox. A release build does not contain the variable name.
+#[cfg(debug_assertions)]
+pub fn test_dir() -> Option<PathBuf> {
+    std::env::var_os("HUSHBOX_TEST_DIR").map(PathBuf::from)
+}
+
+#[cfg(not(debug_assertions))]
+pub fn test_dir() -> Option<PathBuf> {
+    None
+}
+
 impl AppPaths {
+    fn in_test_dir(root: &Path) -> Self {
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let runtime_dir = root.join("run");
+        Self {
+            config_file: config_dir.join("config.toml"),
+            config_dir,
+            profiles_dir: data_dir.join("profiles"),
+            data_dir,
+            socket_path: runtime_dir.join("daemon.sock"),
+            runtime_dir,
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
+        if let Some(root) = test_dir() {
+            // Never fall back to the real folders because of a typo.
+            return match root.is_absolute() {
+                true => Ok(Self::in_test_dir(&root)),
+                false => Err("HUSHBOX_TEST_DIR must be an absolute path".into()),
+            };
+        }
         let base = directories::BaseDirs::new()
             .ok_or_else(|| "cannot determine user directories".to_string())?;
         let config_dir = base.config_dir().join("hushbox");
@@ -95,6 +129,15 @@ pub fn restrict_file_0600(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dir_holds_every_path() {
+        let root = std::env::temp_dir().join("hbx-root");
+        let p = AppPaths::in_test_dir(&root);
+        for path in [&p.config_dir, &p.config_file, &p.data_dir, &p.profiles_dir, &p.runtime_dir, &p.socket_path] {
+            assert!(path.starts_with(&root), "{path:?}");
+        }
+    }
 
     #[test]
     fn profile_dir_rejects_traversal() {

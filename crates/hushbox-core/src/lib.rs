@@ -7,5 +7,6 @@ pub mod navigation;
 pub mod newmail;
 pub mod paths;
 pub mod service;
+pub mod settings;
 #[cfg(windows)]
 pub mod winsec;

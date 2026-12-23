@@ -10,8 +10,19 @@ use windows_sys::Win32::System::Threading::{
 
 /// Named pipe name of the daemon for the current user: `hushbox-<user SID>`.
 /// The SID is unique per account, unlike USERNAME, and is plain ASCII.
+/// A debug run with `HUSHBOX_TEST_DIR` gets a pipe of its own.
 pub fn pipe_name() -> Result<String, String> {
-    Ok(format!("hushbox-{}", current_user_sid()?))
+    let name = format!("hushbox-{}", current_user_sid()?);
+    Ok(match crate::paths::test_dir() {
+        Some(dir) => {
+            use std::hash::{Hash, Hasher};
+            // Fixed keys: the daemon and the viewer get the same name.
+            let mut hasher = std::hash::DefaultHasher::new();
+            dir.hash(&mut hasher);
+            format!("{name}-test-{:016x}", hasher.finish())
+        }
+        None => name,
+    })
 }
 
 /// String SID (S-1-5-21-...) of the user running this process.

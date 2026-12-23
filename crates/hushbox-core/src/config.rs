@@ -1,3 +1,4 @@
+use crate::settings::SettingChange;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -13,7 +14,7 @@ fn default_grace_secs() -> u64 {
     DEFAULT_GRACE_SECS
 }
 
-fn default_update_check() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -32,8 +33,11 @@ pub struct Config {
     #[serde(default = "default_grace_secs")]
     pub grace_secs: u64,
     /// Ask GitHub once a day for a newer release. `false`: no request at all.
-    #[serde(default = "default_update_check")]
+    #[serde(default = "default_true")]
     pub update_check: bool,
+    /// Desktop notifications for new mail, sign-in and updates.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
     /// Per-account profiles of versions before the shared session. Read
     /// once for the migration, then dropped from the file.
     #[serde(default, skip_serializing)]
@@ -46,6 +50,7 @@ impl Default for Config {
             poll_secs: DEFAULT_POLL_SECS,
             grace_secs: DEFAULT_GRACE_SECS,
             update_check: true,
+            notifications: true,
             accounts: Vec::new(),
         }
     }
@@ -75,6 +80,32 @@ impl Config {
         crate::paths::restrict_file_0600(&tmp).map_err(|e| format!("config perms: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("config rename: {e}"))?;
         Ok(())
+    }
+
+    /// Applies one change from the settings screen. `Autostart` is not part
+    /// of this file: the operating system keeps it.
+    pub fn apply(&mut self, change: SettingChange) {
+        match change {
+            SettingChange::UpdateCheck(on) => self.update_check = on,
+            SettingChange::Notifications(on) => self.notifications = on,
+            SettingChange::GraceSecs(secs) => self.grace_secs = secs,
+            SettingChange::Autostart(_) => {}
+        }
+    }
+
+    /// Saves one change to the file at `path`. The file is read again first,
+    /// so values of this run only (`--grace-secs`, `--mock`) are never written
+    /// and an edit made by hand since the start is kept. A file that cannot be
+    /// read is left alone.
+    pub fn change_file(path: &Path, change: SettingChange) -> Result<(), String> {
+        change.validate()?;
+        let mut cfg = Self::load(path)?;
+        if !cfg.accounts.is_empty() {
+            // save() drops these; an unfinished migration still needs them.
+            return Err("config still lists accounts to migrate; restart Hushbox first".into());
+        }
+        cfg.apply(change);
+        cfg.save(path)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -138,6 +169,7 @@ mod tests {
             poll_secs: 30,
             grace_secs: 120,
             update_check: false,
+            notifications: false,
             accounts: vec![AccountConfig {
                 id: "acct-1".into(),
                 name: "Personal".into(),
@@ -155,9 +187,40 @@ mod tests {
     }
 
     #[test]
-    fn update_check_is_on_unless_turned_off() {
+    fn switches_are_on_unless_turned_off() {
+        assert!(toml::from_str::<Config>("").unwrap().notifications);
         assert!(toml::from_str::<Config>("").unwrap().update_check);
         assert!(!toml::from_str::<Config>("update_check = false").unwrap().update_check);
+    }
+
+    #[test]
+    fn change_file_changes_one_value_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("hbx-cfg-change-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        // No file yet: the defaults plus the change.
+        Config::change_file(&path, SettingChange::UpdateCheck(false)).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap(),
+            Config { update_check: false, ..Config::default() }
+        );
+        // Edited by hand while the daemon runs.
+        fs::write(&path, "poll_secs = 90\ngrace_secs = 45\n").unwrap();
+        Config::change_file(&path, SettingChange::Notifications(false)).unwrap();
+        Config::change_file(&path, SettingChange::GraceSecs(600)).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap(),
+            Config { poll_secs: 90, grace_secs: 600, notifications: false, ..Config::default() }
+        );
+        // Refused, and the file stays as it is.
+        assert!(Config::change_file(&path, SettingChange::GraceSecs(0)).is_err());
+        assert_eq!(Config::load(&path).unwrap().grace_secs, 600);
+        for text in ["poll_secs = ", "[[accounts]]\nid = \"a\"\nname = \"A\"\n"] {
+            fs::write(&path, text).unwrap();
+            assert!(Config::change_file(&path, SettingChange::UpdateCheck(true)).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

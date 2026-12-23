@@ -1,4 +1,4 @@
-use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState};
+use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, SETTINGS_LABEL};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -18,19 +18,7 @@ pub fn run_tray_thread(
 ) {
     let handler_tx = cmd_tx.clone();
     let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        let id = event.id.0.clone();
-        let cmd = if let Some(email) = id.strip_prefix("open:") {
-            Some(TrayCommand::Open(email.to_string()))
-        } else {
-            match id.as_str() {
-                "check" => Some(TrayCommand::CheckNow),
-                "update-apply" => Some(TrayCommand::UpdateApply),
-                "update-page" => Some(TrayCommand::UpdateOpenPage),
-                "quit" => Some(TrayCommand::Quit),
-                _ => None,
-            }
-        };
-        if let Some(cmd) = cmd {
+        if let Some(cmd) = command_for(&event.id.0) {
             let _ = handler_tx.send(cmd);
         }
     })));
@@ -94,6 +82,21 @@ pub fn run_tray_thread(
     drop(tray);
 }
 
+/// Command of the menu item with this id.
+fn command_for(id: &str) -> Option<TrayCommand> {
+    if let Some(email) = id.strip_prefix("open:") {
+        return Some(TrayCommand::Open(email.to_string()));
+    }
+    match id {
+        "check" => Some(TrayCommand::CheckNow),
+        "update-apply" => Some(TrayCommand::UpdateApply),
+        "update-page" => Some(TrayCommand::UpdateOpenPage),
+        "settings" => Some(TrayCommand::Settings),
+        "quit" => Some(TrayCommand::Quit),
+        _ => None,
+    }
+}
+
 fn signature(ui: &UiState) -> String {
     let mut out = String::new();
     for a in &ui.accounts {
@@ -134,6 +137,8 @@ fn build_menu(ui: &UiState) -> Result<Menu, String> {
         let update = MenuItem::with_id(id, label, command.is_some(), None::<Accel>);
         menu.append(&update).map_err(|e| format!("menu: {e}"))?;
     }
+    let settings = MenuItem::with_id("settings", SETTINGS_LABEL, true, None::<Accel>);
+    menu.append(&settings).map_err(|e| format!("menu: {e}"))?;
     let sep = PredefinedMenuItem::separator();
     menu.append(&sep).map_err(|e| format!("menu: {e}"))?;
     let status_text = if ui.status.is_empty() {
@@ -161,4 +166,22 @@ fn make_icon(badge: Badge) -> Icon {
         _ => 32,
     };
     Icon::from_rgba(badge.rgba(size).to_vec(), size as u32, size as u32).expect("tray RGBA")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_has_a_working_settings_item() {
+        let menu = build_menu(&UiState::default()).unwrap();
+        let items = menu.items();
+        let settings = items
+            .iter()
+            .filter_map(|item| item.as_menuitem())
+            .find(|item| item.text() == SETTINGS_LABEL)
+            .expect("settings item");
+        assert!(settings.is_enabled());
+        assert!(matches!(command_for(&settings.id().0), Some(TrayCommand::Settings)));
+    }
 }

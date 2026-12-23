@@ -1,6 +1,6 @@
 # DESIGN.md — Hushbox v2 (순수 Rust 데몬 + WebView 자식 분리)
 
-- **개정일**: 2026-12-17 (v1 2026-12-16 대체)
+- **개정일**: 2026-12-23 (설정 창 추가, 12절), 2026-12-17 (v1 2026-12-16 대체)
 - **상태**: v0.1 구현 기준 문서. 2-프로세스 구조를 채택한다.
 - **근거**: 단일 Tauri 프로세스는 창 destroy 후에도 174~214MB가 남았다(GTK/Mesa 상주, WebKitNetworkProcess 잔류). 프로세스를 끝내는 것 말고는 이 메모리를 돌려받을 방법이 없다.
 - **표기**: "검증 필요"는 아직 실측하지 않은 가정이다. 데몬 메모리 수치는 전부 목표이며 M0에서 처음 측정한다.
@@ -30,6 +30,7 @@
 ### viewer 실행 모드
 - `view --account main`: 창을 보여 준다. 로그인과 계정 추가(Gmail 계정 메뉴의 「다른 계정 추가」)도 이 모드다(별도 로그인 창 없음).
 - `fetch --account main`: 창을 보이지 않고 Gmail 엔트리 페이지를 연 뒤 same-origin `fetch(feed, {credentials:'include'})`의 raw text와 쿠키를 데몬에 보내고 종료한다(same-origin fetch 방식. 피드 URL로 직접 이동하지 않는다). 제한 시간 45초.
+- `settings --account settings`: 설정 창. Gmail viewer와 별개인 프로세스다(12절).
 
 ## 2. 트레이·알림·HTTP 크레이트
 
@@ -42,7 +43,7 @@
 | 런타임 | `tokio` `current_thread` | 동일 + 메인 스레드는 Win32 메시지 펌프 | |
 | 기타 | `roxmltree`, `serde`, `toml`, `directories`, `zeroize`, `rustix` | `windows-sys` | |
 
-- 트레이 메뉴(왼쪽 클릭 이벤트가 없어도 모두 조작 가능): 로그인된 계정마다 `이메일 (안 읽은 수)` 항목(클릭 시 그 계정의 `/mail/u/<N>/`로 열거나 전환), 계정이 없거나 세션을 확인하지 못한 상태(재로그인 필요, 오프라인 등)면 `Gmail 열기`, `지금 확인`, 상태 줄(`절전 중`/`열람 중`/`재로그인 필요`), `종료`. `계정 추가`·`삭제`는 없다. 계정 추가와 제거는 Gmail 자체 계정 메뉴(「다른 계정 추가」, 「로그아웃」)에서 한다. 트레이의 `삭제`는 뺐다. Google 다중 로그인에서는 한 계정만 로그아웃하는 공식 경로가 없고(「로그아웃」은 모든 계정을 로그아웃한다), 트레이에서만 지우면 다음 폴링에서 그 계정이 다시 나타나기 때문이다.
+- 트레이 메뉴(왼쪽 클릭 이벤트가 없어도 모두 조작 가능): 로그인된 계정마다 `이메일 (안 읽은 수)` 항목(클릭 시 그 계정의 `/mail/u/<N>/`로 열거나 전환), 계정이 없거나 세션을 확인하지 못한 상태(재로그인 필요, 오프라인 등)면 `Gmail 열기`, `지금 확인`, `설정`(12절), 상태 줄(`절전 중`/`열람 중`/`재로그인 필요`), `종료`. `계정 추가`·`삭제`는 없다. 계정 추가와 제거는 Gmail 자체 계정 메뉴(「다른 계정 추가」, 「로그아웃」)에서 한다. 트레이의 `삭제`는 뺐다. Google 다중 로그인에서는 한 계정만 로그아웃하는 공식 경로가 없고(「로그아웃」은 모든 계정을 로그아웃한다), 트레이에서만 지우면 다음 폴링에서 그 계정이 다시 나타나기 때문이다.
 - 아이콘은 바이너리에 내장한 픽스맵 2종(평상시/안 읽음)이다. 테마 아이콘에 기대지 않는다.
 - GNOME에 StatusNotifierWatcher가 없으면(확장 꺼짐) 데몬은 트레이 없이 계속 돈다. 이때는 런처 재실행이 창을 연다.
 - 알림 클릭은 viewer를 열고 해당 계정의 `/mail/u/<N>/`로 이동한다. Windows 토스트 클릭 수신은 AUMID 등록에 달려 있어 v0.1에서는 "되면 좋음"이다(검증 필요).
@@ -66,6 +67,12 @@ viewer → daemon
   WindowHidden | WindowShown
   FeedResult{Ok{xml} | NeedLogin | Error{kind}}
   Exiting{reason}
+설정 창 → daemon                   // settings 모드로 인증된 연결만
+  WindowHidden | WindowShown
+  SettingsLoad | SettingsChange{change} | SettingsCheckUpdate | SettingsInstallUpdate
+daemon → 설정 창
+  SettingsState{state}               // 모든 요청의 답이자 값이 바뀔 때의 알림
+  Show | Shutdown
 daemon → viewer
   Show{url?}                         // url은 viewer가 허용 목록으로 다시 검증
   SyncCookies
@@ -74,6 +81,7 @@ daemon → viewer
 client(두 번째 실행) → daemon
   Show{account_id?}
   UpdateRequest                      // hushbox-daemon --update. 인자 없음, 트레이 업데이트 항목과 같은 동작
+  SettingsRequest                    // hushbox-daemon --settings. 인자 없음, 트레이 설정 항목과 같은 동작
 ```
 
 ### 쿠키 규칙
@@ -125,11 +133,11 @@ client(두 번째 실행) → daemon
 - 제거: Gmail에서 로그아웃하면 다음 폴링에서 트레이에서 빠진다. 트레이에는 추가·삭제 메뉴가 없다.
 - 데몬은 계정 목록을 저장하지 않는다. 매번 세션에서 찾는다. 로그에는 이메일 대신 `u/<N>`만 적는다.
 - 이전(마이그레이션): 계정별 프로필을 쓰던 설치는 처음 시작할 때 설정의 첫 계정 프로필을 `profiles/main`으로 복사한다. 그 계정은 다시 로그인하지 않아도 된다. 다른 계정은 한 번 「다른 계정 추가」로 다시 로그인해야 한다. 서로 다른 프로필의 Google 로그인 쿠키는 하나의 다중 로그인 세션으로 합칠 수 없기 때문이다. 예전 프로필 폴더는 지우지 않고 `profiles/old/<id>`로 옮긴다. 설정 파일에서 `[[accounts]]`를 지운다.
-- 경로: 설정 `~/.config/hushbox/config.toml`(주기와 유예 시간만, 비밀 없음), 프로필 `~/.local/share/hushbox/profiles/main/`. Windows는 `%APPDATA%`·`%LOCALAPPDATA%` 대응 경로. 개발용 `profiles/`는 계속 `.gitignore` 대상이다.
+- 경로: 설정 `~/.config/hushbox/config.toml`(주기, 유예 시간, 업데이트 확인, 알림. 비밀 없음), 프로필 `~/.local/share/hushbox/profiles/main/`. Windows는 `%APPDATA%`·`%LOCALAPPDATA%` 대응 경로. 개발용 `profiles/`는 계속 `.gitignore` 대상이다.
 
 ## 5. viewer 내부 규칙 (v1 유지)
 - **UA**: Linux는 GNOME Web 형태의 Safari 계열 UA. Chrome 위장 금지. Windows WebView2는 기본 UA.
-- **IPC 격리**: `capabilities`에 권한·`remote.urls` 없음. 원격 페이지는 Tauri 명령을 하나도 부르지 못한다(S3에서 ACL 거부 확인). 데몬과의 통신은 Rust 쪽에서만 한다.
+- **IPC 격리**: Gmail 창의 `capabilities`에 권한·`remote.urls` 없음. Gmail 프로세스는 명령을 등록하지도 않는다. 설정 명령은 설정 창의 내장 페이지에만 준다(12절). 원격 페이지는 Tauri 명령을 하나도 부르지 못한다(S3에서 ACL 거부 확인). 데몬과의 통신은 Rust 쪽에서만 한다.
 - **주입 스크립트**: 웹 `Notification` 차단 한 가지(중복 알림 방지).
 - **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 기본 브라우저로 연다. `google.com/url?q=`는 `q`를 꺼내 외부로.
 - **새 창**: 별도 창은 열지 않는다. 기본 팝업 창에는 내비게이션·다운로드 처리기가 붙지 않기 때문이다. 앱 안 대상은 메인 창에서 열고, 그 외는 링크 클릭과 같은 규칙(외부 브라우저 또는 거부)을 따른다.
@@ -149,6 +157,8 @@ crates/hushbox-daemon/
   src/jar.rs                  메모리 쿠키 jar
   src/notify.rs
   src/tray/{mod,linux,windows}.rs
+  src/settings.rs             설정 창 프로세스의 실행·종료, 설정 변경 적용
+  src/autostart.rs            로그인할 때 시작(Windows Run 값)
   src/update.rs               업데이터 연결: 확인 시점, 트레이·알림, 새 데몬에 넘기는 순서
 crates/hushbox-update/          GUI 의존 0: 버전 비교, 릴리스 확인, 서명·체크섬 검증, 두 파일 교체·롤백·복구(11절)
 src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
@@ -183,7 +193,7 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 10. Windows: CI에서 두 바이너리 빌드 성공. 실기 동작은 v0.1에서 약속하지 않고 스모크 결과만 보고한다.
 
 ## 9. v0.1 제외
-`mailto` 처리기, 로그인 시 자동 시작, IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
+`mailto` 처리기, 로그인 시 자동 시작(v0.2 이후 Windows만 설정 창에서 지원), IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
 
 ## 10. 검증되지 않은 것과 결정 필요 사항
 1. **실제 Gmail 계정 로그인 검증이 필요하다.** 2단계 인증 통과, 실제 쿠키로 Atom 피드 200 응답, 데몬 요청이 WebView 세션을 깨지 않는지는 실제 계정 로그인으로 확인해야 한다. 여기서 실패하면 폴백(`fetch` 모드)을 기본 경로로 바꾸고, 그 경우 폴링 때마다 viewer가 잠깐 뜨므로 주기를 5분 이상으로 늘려야 한다.
@@ -203,7 +213,7 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 - 시작 2분 뒤 첫 확인, 그 뒤 24시간마다. 시각·ETag·알린 버전은 `<데이터 폴더>/update.json`(0600)에 둔다. 재시작해도 24시간 안에는 다시 묻지 않고, 이미 찾은 새 버전은 파일에서 바로 보여 준다.
 - 실패하면 1시간부터 두 배씩 최대 24시간까지 미루고 로그만 남긴다. 403/429의 한도 헤더를 따른다. 릴리스가 하나도 없는 404는 새 버전 없음으로 본다.
 - `v숫자.숫자.숫자` 태그이고 draft·prerelease가 아니며 현재보다 클 때만 새 버전이다. 앞자리 0(`v01.2.3`)도 거부한다. 릴리스가 철회되면 제안도 거둔다.
-- `update_check = false`와 `--mock`에서는 요청을 하나도 보내지 않는다. `--update`로 요청해도 마찬가지다.
+- `update_check = false`와 `--mock`에서는 요청을 하나도 보내지 않는다. `--update`나 설정 창으로 요청해도 마찬가지다.
 
 ### 내려받기와 검증
 - 순서: `SHA256SUMS`와 서명 받기 → 내장 공개키로 서명 확인 → 엄격 해석 → 두 파일을 받으며 SHA-256 계산 → fsync, 0755 → `--version` 실행(10초 제한)으로 버전 확인. 하나라도 틀리면 받은 파일을 지우고 끝낸다. 설치된 파일은 그대로다.
@@ -252,3 +262,23 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 - 서명 비밀키가 새면 막지 못한다. 비밀키를 잃으면 새 공개키가 든 버전을 손으로 한 번 설치해야 한다.
 - 데몬을 systemd 사용자 유닛으로 돌리면 옛 프로세스가 끝날 때 유닛이 새 데몬도 끝낼 수 있다. 유닛은 제공하지 않는다.
 - Windows 실기 동작(실행 중 exe 교체, 토스트 클릭, 백신 간섭)은 추가 검증이 필요하다.
+
+## 12. 설정 창
+
+### 프로세스와 생명주기
+- 설정 창은 `hushbox-viewer settings`라는 별도 프로세스다. viewer 슬롯(4절)을 쓰지 않는다. Gmail viewer 안에 두 번째 창으로 두면 유예가 끝날 때 설정 창이 함께 닫히거나, 설정 창 때문에 Gmail의 메모리를 비우지 못한다.
+- WebView 프로필은 `profiles/settings`다. Gmail 쿠키가 들어 있는 `profiles/main`을 열지 않는다.
+- 창을 닫으면 프로세스가 바로 끝난다. 최소화하면 `grace_secs` 뒤에 끝난다. 보이는 창은 어떤 타이머로도 끝내지 않는다.
+- 데몬 종료와 업데이트 교체 전에 설정 창을 먼저 끝낸다. 업데이트 때 창이 보였으면 새 데몬이 `--settings`로 다시 연다.
+
+### 권한
+- 설정 명령 5개는 `src-tauri/build.rs`의 앱 권한 목록에 올리고 `capabilities/settings.json`에서 `settings` 창의 내장 페이지에만 준다. 목록에 올리지 않으면 내장 페이지를 연 모든 창이 부를 수 있다.
+- 설정 창은 `settings.html` 밖으로 이동하지 못하고 새 창과 내려받기도 막는다.
+- 데몬은 설정 창의 토큰을 Gmail viewer의 토큰과 따로 둔다. 설정 메시지는 `settings`로 인증된 연결에서만 받는다. Gmail viewer가 보내면 연결을 끊는다.
+
+### 저장과 적용
+- `config.toml`은 데몬만 쓴다. 바꿀 때마다 파일을 다시 읽어 한 값만 바꾸고 저장한 뒤 적용한다. 그래서 `--grace-secs` 같은 실행 인자 값이 파일에 섞이지 않는다. 해석할 수 없는 파일은 덮어쓰지 않고 오류를 보여 준다.
+- 모든 항목이 재시작 없이 적용된다. 유예 시간을 바꾸면 이미 숨은 Gmail 창은 새 시간으로 처음부터 다시 기다린다.
+- 로그인할 때 시작은 파일에 두지 않고 Run 값을 직접 읽고 쓴다. 작업 관리자에서 끈 상태(`StartupApproved`)도 꺼짐으로 본다.
+- `--mock`은 `config-mock.toml`을 쓴다. 실제 설정을 바꾸지 않는다.
+- 업데이트 확인과 설치는 다른 메시지다. 확인을 두 번 눌러도 설치되지 않는다.

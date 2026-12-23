@@ -1,4 +1,4 @@
-use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState};
+use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, SETTINGS_LABEL};
 use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, Tray};
 
@@ -120,6 +120,17 @@ impl Tray for LinuxTray {
                 .into(),
             );
         }
+        let tx = self.cmd_tx.clone();
+        items.push(
+            StandardItem {
+                label: SETTINGS_LABEL.into(),
+                activate: Box::new(move |_this: &mut Self| {
+                    let _ = tx.send(TrayCommand::Settings);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {

@@ -1,4 +1,5 @@
 use crate::cookie::{CookieEntry, SecretBytes};
+use crate::settings::{SettingChange, SettingsState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{Read, Write};
@@ -22,6 +23,9 @@ pub const TOKEN_LEN: usize = 32;
 pub enum ViewerMode {
     View,
     Fetch,
+    /// The settings window: a process of its own that shows only the bundled
+    /// settings page.
+    Settings,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +85,22 @@ pub enum IpcMessage {
     /// `hushbox-daemon --update`: start the update the tray item would start.
     /// It carries no data on purpose.
     UpdateRequest,
+    /// `hushbox-daemon --settings`: open the settings window, as the tray item
+    /// does. It carries no data either.
+    SettingsRequest,
+    /// Settings window to daemon. Accepted only on a connection that was
+    /// authenticated for `ViewerMode::Settings`; each one is answered with
+    /// `SettingsState`.
+    SettingsLoad,
+    SettingsChange {
+        change: SettingChange,
+    },
+    SettingsCheckUpdate,
+    SettingsInstallUpdate,
+    /// Daemon to settings window: the values as they are now.
+    SettingsState {
+        state: SettingsState,
+    },
 }
 
 impl fmt::Debug for IpcMessage {
@@ -119,6 +139,12 @@ impl fmt::Debug for IpcMessage {
             }
             IpcMessage::QuitRequest => write!(f, "QuitRequest"),
             IpcMessage::UpdateRequest => write!(f, "UpdateRequest"),
+            IpcMessage::SettingsRequest => write!(f, "SettingsRequest"),
+            IpcMessage::SettingsLoad => write!(f, "SettingsLoad"),
+            IpcMessage::SettingsChange { change } => write!(f, "SettingsChange {{ {change:?} }}"),
+            IpcMessage::SettingsCheckUpdate => write!(f, "SettingsCheckUpdate"),
+            IpcMessage::SettingsInstallUpdate => write!(f, "SettingsInstallUpdate"),
+            IpcMessage::SettingsState { .. } => write!(f, "SettingsState"),
         }
     }
 }

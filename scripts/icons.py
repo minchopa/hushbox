@@ -36,6 +36,7 @@ for size in sizes:
     frames += data
     if size == 256:
         (icons / "icon.png").write_bytes(data)
+        (icons.parents[1] / "dist" / "icon.png").write_bytes(data)
     if size <= 32:
         for index, state in enumerate(states):
             image = render(size, state)
