@@ -84,14 +84,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Build workspace
         run: cargo build --release --workspace
-      - name: Test core, daemon and updater
-        run: cargo test -p hushbox-core -p hushbox-daemon -p hushbox-update
+      - name: Run tests
+        run: cargo test --workspace
       - name: Version output
         shell: bash
         run: |
           version=$(./scripts/release_version.sh)
           test "$(./target/release/hushbox-daemon.exe --version | tr -d '\r')" = "hushbox-daemon $version"
           test "$(./target/release/hushbox-viewer.exe --version | tr -d '\r')" = "hushbox-viewer $version"
+      - name: File properties show the same version
+        shell: pwsh
+        run: |
+          $version = (& ./target/release/hushbox-daemon.exe --version | Out-String).Trim().Split(' ')[1]
+          foreach ($name in 'hushbox-daemon', 'hushbox-viewer') {
+            $info = (Get-Item "target/release/$name.exe").VersionInfo
+            $numbers = @($info.FileVersionRaw, $info.ProductVersionRaw | ForEach-Object { $_.ToString(3) })
+            $found = @($info.FileVersion, $info.ProductVersion) + $numbers
+            if (($found | Sort-Object -Unique) -ne $version) { throw "$name.exe shows $found, not $version" }
+          }
       - name: Upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
