@@ -84,6 +84,17 @@ check "the daemon still runs" alive
 kill -9 "$pid"; wait "$pid" 2>/dev/null
 check "a killed daemon leaves no viewer behind" gone
 else
+echo "== huge grace period in the config file"
+mkdir -p "$HUSHBOX_TEST_DIR/config"
+echo 'grace_secs = 9223372036854775807' > "$HUSHBOX_TEST_DIR/config/config-mock.toml"
+start --show
+check "Gmail window opens" seen 'spawning->visible'
+[ "$fails" -eq 0 ] || exit 1
+sleep 1; close Hushbox
+check "closing starts the grace period" seen 'visible->grace'
+sleep 1; check "the daemon still runs" alive
+stop; check "nothing is left" gone; rm "$HUSHBOX_TEST_DIR/config/config-mock.toml"
+
 echo "== settings window"
 start --settings
 check "opens" seen 'settings_open pid='

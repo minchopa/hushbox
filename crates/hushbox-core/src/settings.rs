@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 /// so no cookies) with the Gmail window.
 pub const SETTINGS_PROFILE_ID: &str = "settings";
 
-/// Limits for a grace period chosen on the settings screen. The file itself
-/// accepts any value above zero.
+/// Limits for a grace period chosen on the settings screen. `--grace-secs`
+/// shares the upper one; the file itself accepts any value above zero.
 pub const MIN_GRACE_SECS: u64 = 10;
 pub const MAX_GRACE_SECS: u64 = 24 * 60 * 60;
 

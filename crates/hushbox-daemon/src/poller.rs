@@ -1,3 +1,4 @@
+use hushbox_core::config::wait_secs;
 use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
@@ -233,10 +234,10 @@ impl SessionRuntime {
             PollState::Offline { failures } => {
                 let exp = failures.saturating_sub(1).min(6);
                 let backoff = (self.poll_secs.saturating_mul(1 << exp)).min(MAX_BACKOFF_SECS);
-                Duration::from_secs(backoff.max(self.poll_secs))
+                wait_secs(backoff.max(self.poll_secs))
             }
             PollState::NeedLogin => Duration::from_secs(3600),
-            _ => Duration::from_secs(self.poll_secs.max(1)),
+            _ => wait_secs(self.poll_secs.max(1)),
         };
         self.next_poll = now + delay;
     }
@@ -676,6 +677,19 @@ mod tests {
         assert_eq!(rt.state, PollState::Offline { failures: 3 });
         rt.schedule_next(now);
         assert!(rt.next_poll >= now + Duration::from_secs(240));
+    }
+
+    #[test]
+    fn huge_poll_interval_never_panics() {
+        let now = Instant::now();
+        for secs in [i64::MAX as u64, u64::MAX] {
+            let mut rt = SessionRuntime::new(secs, None);
+            for state in [PollState::Ok, PollState::Stale, PollState::Offline { failures: 9 }] {
+                rt.state = state;
+                rt.schedule_next(now);
+                assert!(!rt.is_due(now + Duration::from_secs(24 * 3600)));
+            }
+        }
     }
 
     #[tokio::test]

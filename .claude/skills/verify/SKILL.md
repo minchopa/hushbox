@@ -9,7 +9,7 @@ description: Hushbox가 실제로 동작하는지 확인한다. 빌드하고, �
 
 ## 안전
 - 앱은 아래 스크립트로 실행한다. 임시 폴더, 가짜 메일, 별도 화면을 쓰므로 설치된 Hushbox와 실제 메일에 닿지 않는다.
-- `hushbox-viewer`나 `hushbox-daemon`을 그냥 실행하지 않는다. 실제 설정과 로그인 세션을 쓰고, 모르는 옵션도 무시한 채 데몬이 뜬다.
+- `hushbox-viewer`나 `hushbox-daemon`을 그냥 실행하지 않는다. 실제 설정과 로그인 세션을 쓴다.
 - 프로세스는 기록해 둔 PID로만 끝낸다. `pkill -f hushbox`는 이 폴더에서 도는 다른 작업까지 끝낸다.
 
 ## 1. 빌드와 테스트
@@ -36,7 +36,7 @@ ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'
 .claude/skills/verify/windows.sh        # debug 창: 열기, 닫기, 메모리 회수, 강제 종료, 설정 창
 ```
 
-- `KNOWN`은 이미 알고 있는 문제라 실패로 세지 않는다. `FAIL`이 하나라도 있으면 원인을 찾아 보고한다.
+- `FAIL`이 하나라도 있으면 원인을 찾아 보고한다.
 - `windows.sh`가 마지막에 알려 주는 임시 폴더의 그림을 직접 열어 본다. 창이 비어 있거나 글자가 깨져도 스크립트는 통과한다. 본 뒤 지운다.
 - `Xvnc`나 `python3-gi`가 없으면 `windows.sh`는 돌지 않는다. 실제 화면으로 대신하지 말고 "확인하지 못함"에 적는다.
 

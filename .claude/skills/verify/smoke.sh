@@ -66,7 +66,8 @@ refuse_case() {
   done
   kill -9 "$p" 2>/dev/null && { echo "FAIL  $name (it hangs)"; return; }
   wait "$p"; rc=$?
-  if [ "$rc" -eq 0 ] || grep -q panicked "$dir/log"; then echo "FAIL  $name (exit $rc)"
+  if [ ! -s "$dir/log" ]; then echo "FAIL  $name (no reason given)"
+  elif [ "$rc" -eq 0 ] || grep -q panicked "$dir/log"; then echo "FAIL  $name (exit $rc)"
   elif [ "$before" != "$(cat "$conf" "$sock" 2>/dev/null)" ]; then echo "FAIL  $name (file changed)"
   else echo "PASS  $name"; fi
 }
@@ -110,13 +111,14 @@ done
 refuses "--after-update junk" : --after-update junk
 refuses "symlinked socket folder" 'rmdir "$dir/r/hushbox"; ln -s "$dir/other" "$dir/r/hushbox"'
 refuses "normal file at the socket path" 'echo x > "$sock"'
-# Accepted today although they are mistakes; shown, not counted.
-refuses "known: --grace-secs 0" : --grace-secs 0
-refuses "known: --grace-secs abc" : --grace-secs abc
-refuses "known: --no-such-option" : --no-such-option
+for args in '--grace-secs 0' '--grace-secs abc' '--grace-secs 86401' \
+  '--grace-secs 99999999999999999999' '--grace-secs' '--no-such-option'; do
+  # shellcheck disable=SC2086
+  refuses "$args" : $args
+done
 wait
-sed 's/^FAIL  known:/KNOWN /' "$T"/*.result
-fails=$((fails + $(cat "$T"/*.result | grep '^FAIL' | grep -vc '^FAIL  known:')))
+cat "$T"/*.result
+fails=$((fails + $(cat "$T"/*.result | grep -c '^FAIL')))
 
 echo "== $fails failed"
 [ "$fails" -eq 0 ]

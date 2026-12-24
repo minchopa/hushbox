@@ -13,7 +13,7 @@ use hushbox_core::ipc::{
 };
 use hushbox_core::navigation::{decide_navigation, decide_new_window, NavDecision};
 use hushbox_core::paths::AppPaths;
-use hushbox_core::service::resolve_viewer_endpoints;
+use hushbox_core::service::{is_loopback_http_url, resolve_viewer_endpoints};
 use ipc_client::IpcClient;
 use std::io::Read;
 use std::path::PathBuf;
@@ -163,6 +163,13 @@ fn initial_navigation_url(entry_url: &str, requested: Option<&str>) -> Result<Ur
         return Err("initial url is not an allowed in-app URL".into());
     }
     Ok(url)
+}
+
+/// A page of the loopback mock server that a debug build was started with. It
+/// stays in the app although it is plain HTTP; the real entry page has no such
+/// exception and follows `decide_navigation` like every other URL.
+fn is_mock_page(entry_url: &str, url: &Url) -> bool {
+    is_loopback_http_url(entry_url) && is_entry_origin(entry_url, url)
 }
 
 /// Tauri (tao) sets only the window's small icon (ICON_SMALL). Without an
@@ -342,11 +349,10 @@ fn run_viewer(
             }
             let ctx_page = ctx.clone();
             let ctx_new = ctx.clone();
-            let entry_url_nav = ctx.entry_url.clone();
-            let entry_url_new = ctx.entry_url.clone();
+            let ctx_nav = ctx.clone();
             builder = builder
                 .on_navigation(move |url| {
-                    if is_entry_origin(&entry_url_nav, url) {
+                    if is_mock_page(&ctx_nav.entry_url, url) {
                         return true;
                     }
                     match decide_navigation(url.as_str()) {
@@ -373,7 +379,7 @@ fn run_viewer(
                             let _ = w.navigate(url);
                         }
                     };
-                    if is_entry_origin(&entry_url_new, &url) {
+                    if is_mock_page(&ctx_new.entry_url, &url) {
                         load_in_main(url);
                         return NewWindowResponse::Deny;
                     }
@@ -905,6 +911,26 @@ mod tests {
                 "should reject {bad:?} instead of opening another URL"
             );
         }
+    }
+
+    #[test]
+    fn only_the_mock_server_may_use_plain_http() {
+        let is_mock = |entry: &str, url: &str| is_mock_page(entry, &Url::parse(url).unwrap());
+        let mock = "http://127.0.0.1:4321/mock/session/entry";
+        assert!(is_mock(mock, mock));
+        assert!(is_mock(mock, "http://127.0.0.1:4321/other"));
+        assert!(!is_mock(mock, "http://127.0.0.1:9/other"));
+        assert!(!is_mock(mock, "http://mail.google.com/mail/u/0/"));
+        // The real entry page: no exception for its host, whatever the scheme.
+        let (entry, _) = resolve_viewer_endpoints(false, None, None).unwrap();
+        for url in ["http://mail.google.com/mail/u/0/", "http://mail.google.com:8080/", entry.as_str()] {
+            assert!(!is_mock(&entry, url), "{url}");
+        }
+        assert!(matches!(
+            decide_navigation("http://mail.google.com/mail/u/0/"),
+            NavDecision::External(_)
+        ));
+        assert_eq!(decide_navigation(&entry), NavDecision::InApp);
     }
 
     #[test]
