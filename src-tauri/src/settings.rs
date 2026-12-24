@@ -189,7 +189,11 @@ mod tests {
         });
         let app = with_commands(mock_builder(), send).build(app_context()).unwrap();
         let window = |label: &str| {
-            WebviewWindowBuilder::new(&app, label, WebviewUrl::App(PAGE.into())).build().unwrap()
+            // Tauri creates the data folder even here: not in the user's real one.
+            WebviewWindowBuilder::new(&app, label, WebviewUrl::App(PAGE.into()))
+                .data_directory(std::env::temp_dir())
+                .build()
+                .unwrap()
         };
         let (settings, main) = (window(LABEL), window("main"));
 

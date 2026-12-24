@@ -4,6 +4,8 @@
 # Usage: windows.sh [folder for the screenshots]
 set -u
 cd "$(dirname "$0")/../../.." || exit 1
+# Inherited settings could name another viewer, server or folder.
+for v in $(compgen -e HUSHBOX_); do unset "$v"; done
 here=$PWD/.claude/skills/verify bin=$PWD/target/debug/hushbox-daemon
 for f in "$bin" "${bin%daemon}viewer"; do [ -x "$f" ] || { echo "build first: $f" >&2; exit 1; }; done
 for c in Xvnc dbus-run-session; do command -v $c > /dev/null || { echo "missing: $c" >&2; exit 1; }; done
@@ -32,6 +34,8 @@ fi
 T=$HBX_T
 
 export HUSHBOX_TEST_DIR=$T/t HUSHBOX_NO_NOTIFY=1 GDK_BACKEND=x11
+# HUSHBOX_TEST_DIR moves only Hushbox's own files; Tauri, GTK and WebKit follow these.
+export XDG_CONFIG_HOME=$T/c XDG_DATA_HOME=$T/d XDG_CACHE_HOME=$T/cache XDG_STATE_HOME=$T/state
 unset WAYLAND_DISPLAY
 pid= xpid= fails=0
 stop() { [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=; }

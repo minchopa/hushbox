@@ -60,13 +60,14 @@ enum Command {
 }
 
 /// Reads the command line. A mistake is an error: starting anyway would run
-/// the daemon in another way than the user asked for.
+/// the daemon in another way than the user asked for. An error never repeats
+/// what was typed: that can be an address, and on Windows errors go to a log.
 fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args = Args::default();
     let mut grace: Option<String> = None;
-    let mut raw = raw.into_iter();
-    while let Some(arg) = raw.next() {
-        let mut value = || raw.next().ok_or_else(|| format!("{arg} needs a value"));
+    let mut raw = raw.into_iter().enumerate();
+    while let Some((index, arg)) = raw.next() {
+        let mut value = || raw.next().map(|(_, text)| text).ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--mock" => args.mock = true,
             "--mock-nocookies" => {
@@ -74,7 +75,13 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 args.mock_nocookies = true;
             }
             "--show" => args.show = true,
-            "--account" => args.show_account = Some(value()?),
+            "--account" => {
+                let email = value()?;
+                if email.trim().is_empty() || email.starts_with('-') {
+                    return Err("--account needs an email address, not an empty value or an option".into());
+                }
+                args.show_account = Some(email);
+            }
             "--grace-secs" => grace = Some(value()?),
             "--update" => args.update = true,
             "--settings" => args.settings = true,
@@ -84,7 +91,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--help" | "-h" => return Ok(Command::Print(USAGE.into())),
             "--version" => return Ok(Command::Print(version_line())),
-            _ => return Err(format!("unknown option {arg:?}")),
+            _ => return Err(format!("unknown option (argument {})", index + 1)),
         }
     }
     if let Some(text) = grace {
@@ -96,7 +103,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
             args.after_update.is_some() || (1..=MAX_GRACE_SECS).contains(secs)
         };
         args.grace_secs = Some(secs.filter(allowed).ok_or_else(|| {
-            format!("--grace-secs needs a number from 1 to {MAX_GRACE_SECS}, not {text:?}")
+            format!("--grace-secs needs a number from 1 to {MAX_GRACE_SECS}")
         })?);
     }
     Ok(Command::Run(args))
@@ -1398,7 +1405,11 @@ mod tests {
         assert!(run("--settings").settings);
         assert!(run("--mock").mock);
         assert!(run("--mock-nocookies").mock_nocookies);
-        assert_eq!(run("--show --account a@example.invalid").show_account.unwrap(), "a@example.invalid");
+        for email in ["a@example.invalid", "first.last+tag-1@example.invalid"] {
+            let args = run(&format!("--account {email} --show"));
+            assert!(args.show);
+            assert_eq!(args.show_account.as_deref(), Some(email));
+        }
         for secs in [1, 180, MAX_GRACE_SECS] {
             assert_eq!(run(&format!("--grace-secs {secs}")).grace_secs, Some(secs));
         }
@@ -1434,10 +1445,34 @@ mod tests {
             ("--after-update", "needs a value"),
             ("--after-update junk", "needs a version"),
             ("--no-such-option", "unknown option"),
-            ("--mock extra", "unknown option"),
+            ("--mock extra", "unknown option (argument 2)"),
+            ("--account --mock", "--account needs"),
+            ("--account --mock --show", "--account needs"),
+            ("--account -h", "--account needs"),
         ] {
             let error = parse(line).expect_err(line);
             assert!(error.contains(reason), "{line}: {error}");
+        }
+        for email in ["", " "] {
+            let error = parse_args(["--account", email, "--mock"].map(String::from)).unwrap_err();
+            assert!(error.contains("--account needs"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mistakes_do_not_repeat_what_was_typed() {
+        for line in [
+            "secret@example.invalid",
+            "--secret@example.invalid",
+            "--account=secret@example.invalid",
+            "--mock --account a@example.invalid secret@example.invalid",
+            "--account -secret@example.invalid",
+            "--grace-secs secret@example.invalid",
+            "--grace-secs=secret",
+            "--after-update secret",
+        ] {
+            let error = parse(line).expect_err(line);
+            assert!(!error.contains("secret"), "{error}");
         }
     }
 }

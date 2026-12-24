@@ -6,11 +6,13 @@ cd "$(dirname "$0")/../../.." || exit 1
 bin=$(realpath "${1:-target/release/hushbox-daemon}")
 [ -x "$bin" ] || { echo "build first: $bin" >&2; exit 1; }
 
+# Inherited settings could name another viewer, server or folder.
+for v in $(compgen -e HUSHBOX_); do unset "$v"; done
 # A short path: a Unix socket path must stay below 108 bytes.
 T=$(mktemp -d /tmp/hbx.XXXXXX)
-export XDG_CONFIG_HOME=$T/c XDG_DATA_HOME=$T/d XDG_RUNTIME_DIR=$T/r HUSHBOX_NO_NOTIFY=1
+export XDG_CONFIG_HOME=$T/c XDG_DATA_HOME=$T/d XDG_CACHE_HOME=$T/cache XDG_RUNTIME_DIR=$T/r HUSHBOX_NO_NOTIFY=1
 # No session bus and no display: nothing reaches the real tray or screen.
-unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY HUSHBOX_TEST_DIR
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY
 mkdir -m 700 "$T/r"
 conf=$T/c/hushbox/config-mock.toml sock=$T/r/hushbox/daemon.sock
 pid= fails=0
@@ -113,7 +115,8 @@ refuses "--after-update junk" : --after-update junk
 refuses "symlinked socket folder" 'rmdir "$dir/r/hushbox"; ln -s "$dir/other" "$dir/r/hushbox"'
 refuses "normal file at the socket path" 'echo x > "$sock"'
 for args in '--grace-secs 0' '--grace-secs abc' '--grace-secs 86401' \
-  '--grace-secs 99999999999999999999' '--grace-secs' '--no-such-option'; do
+  '--grace-secs 99999999999999999999' '--grace-secs' '--no-such-option' \
+  '--account' '--account --show'; do
   # shellcheck disable=SC2086
   refuses "$args" : $args
 done
