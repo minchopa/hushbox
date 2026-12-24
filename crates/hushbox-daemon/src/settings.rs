@@ -5,7 +5,7 @@
 
 use crate::autostart::Autostart;
 use crate::{notify, slot, viewer, Daemon};
-use hushbox_core::config::Config;
+use hushbox_core::config::{wait_secs, Config};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::settings::{
     AutostartState, SettingChange, SettingsState, SETTINGS_PROFILE_ID,
@@ -245,7 +245,7 @@ impl Daemon {
     }
 
     pub async fn tick_settings(&mut self) {
-        let grace = Duration::from_secs(self.config.grace_secs);
+        let grace = wait_secs(self.config.grace_secs);
         let Some(window) = self.settings.as_mut() else {
             return;
         };
@@ -332,6 +332,13 @@ mod tests {
         assert_eq!(phase.due(start + Duration::from_secs(10), Duration::from_secs(10)), Due::Retire);
         phase.window_state(false, start + Duration::from_secs(50));
         assert_eq!(phase.due(start + 2 * GRACE, GRACE), Due::Nothing);
+    }
+
+    #[test]
+    fn huge_grace_period_never_ends_and_never_panics() {
+        let mut phase = Phase::Open;
+        phase.window_state(true, Instant::now());
+        assert_eq!(phase.due(after(10 * 24 * 3600), wait_secs(u64::MAX)), Due::Nothing);
     }
 
     #[test]

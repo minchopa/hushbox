@@ -14,10 +14,11 @@ mod tray;
 mod update;
 mod viewer;
 
-use hushbox_core::config::Config;
+use hushbox_core::config::{wait_secs, Config};
 use hushbox_core::cookie::{CookieEntry, SecretString};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::paths::AppPaths;
+use hushbox_core::settings::MAX_GRACE_SECS;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
 use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
 use hushbox_update::install::InstallDir;
@@ -49,45 +50,60 @@ struct Args {
     settings: bool,
 }
 
-fn parse_args() -> Args {
+const USAGE: &str = "usage: hushbox-daemon [--show] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N]";
+
+#[derive(Debug)]
+enum Command {
+    Run(Args),
+    /// `--help` or `--version`: print this and exit.
+    Print(String),
+}
+
+/// Reads the command line. A mistake is an error: starting anyway would run
+/// the daemon in another way than the user asked for.
+fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args = Args::default();
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i].as_str() {
+    let mut grace: Option<String> = None;
+    let mut raw = raw.into_iter();
+    while let Some(arg) = raw.next() {
+        let mut value = || raw.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
             "--mock" => args.mock = true,
             "--mock-nocookies" => {
                 args.mock = true;
                 args.mock_nocookies = true;
             }
             "--show" => args.show = true,
-            "--account" => {
-                i += 1;
-                args.show_account = raw.get(i).cloned();
-            }
-            "--grace-secs" => {
-                i += 1;
-                args.grace_secs = raw.get(i).and_then(|s| s.parse().ok());
-            }
+            "--account" => args.show_account = Some(value()?),
+            "--grace-secs" => grace = Some(value()?),
             "--update" => args.update = true,
             "--settings" => args.settings = true,
             "--after-update" => {
-                i += 1;
-                args.after_update = raw.get(i).and_then(|s| Version::parse(s));
-                if args.after_update.is_none() {
-                    eprintln!("[daemon] --after-update needs a version");
-                    std::process::exit(2);
-                }
+                let version = Version::parse(&value()?);
+                args.after_update = Some(version.ok_or("--after-update needs a version")?);
             }
-            "--help" | "-h" => {
-                println!("usage: hushbox-daemon [--show] [--settings] [--update] [--version] [--mock] [--grace-secs N]");
-                std::process::exit(0);
-            }
-            _ => {}
+            "--help" | "-h" => return Ok(Command::Print(USAGE.into())),
+            "--version" => return Ok(Command::Print(version_line())),
+            _ => return Err(format!("unknown option {arg:?}")),
         }
-        i += 1;
     }
-    args
+    if let Some(text) = grace {
+        let secs: Option<u64> = text.parse().ok();
+        // The daemon of the previous version passes on its own value during an
+        // update. Versions up to 0.3.0 took any number there, and refusing it
+        // would undo the update.
+        let allowed = |secs: &u64| {
+            args.after_update.is_some() || (1..=MAX_GRACE_SECS).contains(secs)
+        };
+        args.grace_secs = Some(secs.filter(allowed).ok_or_else(|| {
+            format!("--grace-secs needs a number from 1 to {MAX_GRACE_SECS}, not {text:?}")
+        })?);
+    }
+    Ok(Command::Run(args))
+}
+
+fn version_line() -> String {
+    format!("hushbox-daemon {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(unix)]
@@ -205,8 +221,8 @@ fn redirect_missing_stdio_to_log() {
 fn main() {
     // First of all: the updater runs this on a file it has not installed yet
     // and reads our stdout.
-    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
-        println!("hushbox-daemon {}", env!("CARGO_PKG_VERSION"));
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
+        println!("{}", version_line());
         return;
     }
     #[cfg(windows)]
@@ -215,7 +231,19 @@ fn main() {
         eprintln!("[daemon] process hardening failed: {e}");
         std::process::exit(1);
     }
-    let args = parse_args();
+    // Not `args()`: that panics on an argument that is not valid Unicode.
+    let raw = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
+    let args = match parse_args(raw) {
+        Ok(Command::Run(args)) => args,
+        Ok(Command::Print(text)) => {
+            println!("{text}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("[daemon] {e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -706,7 +734,7 @@ impl Daemon {
             SlotState::Grace { .. } => {
                 if self.grace_deadline.is_none() {
                     self.grace_deadline =
-                        Some(now + Duration::from_secs(self.config.grace_secs));
+                        Some(now + wait_secs(self.config.grace_secs));
                 }
                 self.spawn_deadline = None;
                 self.fetch_deadline = None;
@@ -934,7 +962,7 @@ impl Daemon {
             if self.session.fallback_allowed(now_std) {
                 self.session.begin_fallback(now_std);
                 let poll_secs = self.session.poll_secs;
-                self.session.next_poll = now_std + Duration::from_secs(poll_secs.max(1));
+                self.session.next_poll = now_std + wait_secs(poll_secs.max(1));
                 println!(
                     "[daemon] session no_cookies_fallback=true next_fallback_secs={}",
                     self.session.fallback_interval().as_secs()
@@ -1342,6 +1370,75 @@ impl Daemon {
             if self.viewer.is_some() {
                 self.retire_viewer(true).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Command, String> {
+        parse_args(line.split_whitespace().map(String::from))
+    }
+
+    fn run(line: &str) -> Args {
+        match parse(line) {
+            Ok(Command::Run(args)) => args,
+            other => panic!("{line:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_every_command_line_in_use() {
+        // Start at login on Windows, the desktop entry, the viewer, a user.
+        let plain = run("");
+        assert!(!plain.show && !plain.settings && !plain.update && !plain.mock);
+        assert!(run("--show").show);
+        assert!(run("--update").update);
+        assert!(run("--settings").settings);
+        assert!(run("--mock").mock);
+        assert!(run("--mock-nocookies").mock_nocookies);
+        assert_eq!(run("--show --account a@example.invalid").show_account.unwrap(), "a@example.invalid");
+        for secs in [1, 180, MAX_GRACE_SECS] {
+            assert_eq!(run(&format!("--grace-secs {secs}")).grace_secs, Some(secs));
+        }
+        for line in ["--version", "--mock --version", "--help", "-h"] {
+            assert!(matches!(parse(line), Ok(Command::Print(_))), "{line}");
+        }
+    }
+
+    #[test]
+    fn update_hand_over_takes_the_arguments_of_older_versions() {
+        let args = run("--after-update 0.3.0 --show --settings --grace-secs 60");
+        assert_eq!(args.after_update, Some(Version::new(0, 3, 0)));
+        assert_eq!(update::current_version().to_string(), env!("CARGO_PKG_VERSION"));
+        assert!(args.show && args.settings);
+        assert_eq!(args.grace_secs, Some(60));
+        // Older daemons took any number and pass it on in a hand-over.
+        for secs in [0, MAX_GRACE_SECS + 1, u64::MAX] {
+            let args = run(&format!("--after-update 0.3.0 --grace-secs {secs}"));
+            assert_eq!(args.grace_secs, Some(secs));
+        }
+    }
+
+    #[test]
+    fn mistakes_are_refused_with_a_reason() {
+        for (line, reason) in [
+            ("--grace-secs 0", "--grace-secs"),
+            ("--grace-secs abc", "--grace-secs"),
+            ("--grace-secs -1", "--grace-secs"),
+            ("--grace-secs 86401", "--grace-secs"),
+            ("--grace-secs 99999999999999999999", "--grace-secs"),
+            ("--grace-secs", "needs a value"),
+            ("--account", "needs a value"),
+            ("--after-update", "needs a value"),
+            ("--after-update junk", "needs a version"),
+            ("--no-such-option", "unknown option"),
+            ("--mock extra", "unknown option"),
+        ] {
+            let error = parse(line).expect_err(line);
+            assert!(error.contains(reason), "{line}: {error}");
         }
     }
 }

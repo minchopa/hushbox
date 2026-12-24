@@ -165,7 +165,7 @@ impl Updater {
         };
         let check_after = match record.may_check_now(unix_now()) {
             true if record.last_check == 0 => 0,
-            true => record.last_check + MIN_REQUEST_GAP_SECS,
+            true => record.last_check.saturating_add(MIN_REQUEST_GAP_SECS),
             false => record.next_check,
         };
         UpdateView {
@@ -754,6 +754,10 @@ mod tests {
         assert_eq!(view.status, UpdateStatus::Available { version: "v99.0.0".into(), manual: true });
         assert!(!view.last_failed);
         assert_eq!(view.check_after, view.last_check + MIN_REQUEST_GAP_SECS);
+        // A damaged update.json must not end the daemon.
+        let good = std::mem::replace(&mut s.updater.record.last_check, u64::MAX);
+        let _ = s.updater.view();
+        s.updater.record.last_check = good;
 
         // With an update on offer another check click does nothing.
         assert!(s.updater.has_offer());

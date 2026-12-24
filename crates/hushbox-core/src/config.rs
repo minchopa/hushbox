@@ -2,9 +2,20 @@ use crate::settings::SettingChange;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 pub const DEFAULT_POLL_SECS: u64 = 60;
 pub const DEFAULT_GRACE_SECS: u64 = 180;
+
+/// Longest wait made from a configured number of seconds (100 years). The file
+/// accepts any number above zero, but a clock cannot count that far ahead.
+const MAX_WAIT_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// A wait of `secs` that can be added to the current time without overflow.
+/// Every wait made from a value of the config file goes through this.
+pub fn wait_secs(secs: u64) -> Duration {
+    Duration::from_secs(secs.min(MAX_WAIT_SECS))
+}
 
 fn default_poll_secs() -> u64 {
     DEFAULT_POLL_SECS
@@ -221,6 +232,18 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_waits_are_read_and_never_overflow_the_clock() {
+        let cfg: Config =
+            toml::from_str("poll_secs = 9223372036854775807\ngrace_secs = 9223372036854775807").unwrap();
+        cfg.validate().unwrap();
+        let now = std::time::Instant::now();
+        for secs in [cfg.poll_secs, cfg.grace_secs, u64::MAX] {
+            assert!(now + wait_secs(secs) > now);
+        }
+        assert_eq!(wait_secs(DEFAULT_GRACE_SECS), Duration::from_secs(DEFAULT_GRACE_SECS));
     }
 
     #[test]
