@@ -76,15 +76,6 @@ fn decide_http(url: &Url) -> NavDecision {
     }
 }
 
-/// New window requests from Gmail itself stay in a related app window; all
-/// other targets go to the system browser.
-pub fn decide_new_window(raw_url: &str) -> NavDecision {
-    match decide_navigation(raw_url) {
-        NavDecision::InApp | NavDecision::OpenExtracted(_) => decide_navigation(raw_url),
-        other => other,
-    }
-}
-
 /// Whether a completed navigation should be opened inside the app WebView.
 pub fn is_in_app(raw_url: &str) -> bool {
     matches!(decide_navigation(raw_url), NavDecision::InApp)
@@ -171,18 +162,6 @@ mod tests {
         assert_eq!(decide_navigation("https://example.com/%00evil"), NavDecision::External("https://example.com/%00evil".into()));
         assert_eq!(decide_navigation("not a url"), NavDecision::Deny);
         assert_eq!(decide_navigation("https://example.com/\u{0000}"), NavDecision::Deny);
-    }
-
-    #[test]
-    fn new_window_rules_follow_allowlist() {
-        assert_eq!(
-            decide_new_window("https://mail.google.com/mail/u/0/?ui=2&view=btop"),
-            NavDecision::InApp
-        );
-        assert_eq!(
-            decide_new_window("https://example.com/doc"),
-            NavDecision::External("https://example.com/doc".into())
-        );
     }
 
     #[test]

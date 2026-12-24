@@ -229,6 +229,11 @@ impl SessionRuntime {
         }
     }
 
+    /// The next poll after one plain interval, whatever the state is.
+    pub fn schedule_interval(&mut self, now: Instant) {
+        self.next_poll = now + wait_secs(self.poll_secs.max(1));
+    }
+
     pub fn schedule_next(&mut self, now: Instant) {
         let delay = match &self.state {
             PollState::Offline { failures } => {
@@ -237,7 +242,7 @@ impl SessionRuntime {
                 wait_secs(backoff.max(self.poll_secs))
             }
             PollState::NeedLogin => Duration::from_secs(3600),
-            _ => wait_secs(self.poll_secs.max(1)),
+            _ => return self.schedule_interval(now),
         };
         self.next_poll = now + delay;
     }
@@ -689,6 +694,8 @@ mod tests {
                 rt.schedule_next(now);
                 assert!(!rt.is_due(now + Duration::from_secs(24 * 3600)));
             }
+            rt.schedule_interval(now);
+            assert!(!rt.is_due(now + Duration::from_secs(24 * 3600)));
         }
     }
 

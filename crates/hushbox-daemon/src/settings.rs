@@ -37,12 +37,12 @@ enum Phase {
 }
 
 impl Phase {
-    fn due(&self, now: Instant, grace: Duration) -> Due {
+    fn due(&self, now: Instant, grace_secs: u64) -> Due {
         match self {
             Self::Starting { since } if now >= *since + Duration::from_millis(slot::SPAWN_TIMEOUT_MS) => {
                 Due::StartFailed
             }
-            Self::Minimized { since } if now >= *since + grace => Due::Retire,
+            Self::Minimized { since } if now >= *since + wait_secs(grace_secs) => Due::Retire,
             Self::Stopping { since, .. } if now >= *since + STOP_WAIT => Due::Kill,
             _ => Due::Nothing,
         }
@@ -245,7 +245,7 @@ impl Daemon {
     }
 
     pub async fn tick_settings(&mut self) {
-        let grace = wait_secs(self.config.grace_secs);
+        let grace_secs = self.config.grace_secs;
         let Some(window) = self.settings.as_mut() else {
             return;
         };
@@ -263,7 +263,7 @@ impl Daemon {
             }
             return;
         }
-        match window.phase.due(Instant::now(), grace) {
+        match window.phase.due(Instant::now(), grace_secs) {
             Due::Nothing => {}
             Due::Retire => {
                 println!("[daemon] settings_retired reason=minimized");
@@ -306,7 +306,7 @@ impl Daemon {
 mod tests {
     use super::*;
 
-    const GRACE: Duration = Duration::from_secs(60);
+    const GRACE: u64 = 60;
 
     fn after(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
@@ -327,18 +327,18 @@ mod tests {
         // The repeated report must not start the wait again.
         phase.window_state(true, start + Duration::from_secs(45));
         assert_eq!(phase.due(start + Duration::from_secs(59), GRACE), Due::Nothing);
-        assert_eq!(phase.due(start + GRACE, GRACE), Due::Retire);
+        assert_eq!(phase.due(start + Duration::from_secs(GRACE), GRACE), Due::Retire);
         // A shorter period takes effect while the window is minimized.
-        assert_eq!(phase.due(start + Duration::from_secs(10), Duration::from_secs(10)), Due::Retire);
+        assert_eq!(phase.due(start + Duration::from_secs(10), 10), Due::Retire);
         phase.window_state(false, start + Duration::from_secs(50));
-        assert_eq!(phase.due(start + 2 * GRACE, GRACE), Due::Nothing);
+        assert_eq!(phase.due(start + Duration::from_secs(2 * GRACE), GRACE), Due::Nothing);
     }
 
     #[test]
     fn huge_grace_period_never_ends_and_never_panics() {
         let mut phase = Phase::Open;
         phase.window_state(true, Instant::now());
-        assert_eq!(phase.due(after(10 * 24 * 3600), wait_secs(u64::MAX)), Due::Nothing);
+        assert_eq!(phase.due(after(10 * 24 * 3600), u64::MAX), Due::Nothing);
     }
 
     #[test]
