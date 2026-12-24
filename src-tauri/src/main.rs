@@ -241,11 +241,20 @@ fn direct_show() {
     let _ = cmd.spawn();
 }
 
-fn host_of(url: &str) -> String {
-    Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
-        .unwrap_or_default()
+/// Whether `url` belongs to the viewer entry origin. The entry is Gmail, or
+/// the loopback mock server of a debug build. Other origins, including a URL
+/// that only shares the host name, go through the navigation rules.
+fn is_entry_origin(entry_url: &str, url: &Url) -> bool {
+    let Ok(entry) = Url::parse(entry_url) else {
+        return false;
+    };
+    let host_matches = match (url.host_str(), entry.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    host_matches
+        && url.scheme() == entry.scheme()
+        && url.port_or_known_default() == entry.port_or_known_default()
 }
 
 fn read_token_from_stdin() -> Result<Vec<u8>, String> {
@@ -333,15 +342,12 @@ fn run_viewer(
             }
             let ctx_page = ctx.clone();
             let ctx_new = ctx.clone();
-            let extra_host: Option<String> = Some(host_of(&ctx.entry_url));
-            let extra_host_nav = extra_host.clone();
-            let extra_host_new = extra_host.clone();
+            let entry_url_nav = ctx.entry_url.clone();
+            let entry_url_new = ctx.entry_url.clone();
             builder = builder
                 .on_navigation(move |url| {
-                    if let Some(extra) = &extra_host_nav {
-                        if url.host_str() == Some(extra.as_str()) {
-                            return true;
-                        }
+                    if is_entry_origin(&entry_url_nav, url) {
+                        return true;
                     }
                     match decide_navigation(url.as_str()) {
                         NavDecision::InApp => true,
@@ -367,11 +373,9 @@ fn run_viewer(
                             let _ = w.navigate(url);
                         }
                     };
-                    if let Some(extra) = &extra_host_new {
-                        if url.host_str() == Some(extra.as_str()) {
-                            load_in_main(url);
-                            return NewWindowResponse::Deny;
-                        }
+                    if is_entry_origin(&entry_url_new, &url) {
+                        load_in_main(url);
+                        return NewWindowResponse::Deny;
                     }
                     match decide_new_window(url.as_str()) {
                         NavDecision::InApp if matches!(url.scheme(), "https" | "http") => {
@@ -687,11 +691,11 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
     if url.scheme() == "about" {
         return;
     }
-    let expected_host = host_of(&ctx.entry_url);
+    let on_entry = is_entry_origin(&ctx.entry_url, &url);
     match ctx.mode {
         ViewerMode::Settings => {}
         ViewerMode::View => {
-            if url.host_str() == Some(expected_host.as_str()) {
+            if on_entry {
                 if !ctx.ready_sent.swap(true, Ordering::SeqCst) {
                     let _ = ctx.client.send(&IpcMessage::Ready);
                 }
@@ -702,8 +706,7 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
             if ctx.fetch_once.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let host = url.host_str().unwrap_or("").to_string();
-            if host != expected_host {
+            if !on_entry {
                 // Off the main thread: this runs inside the page-load handler.
                 let app = window.app_handle().clone();
                 thread::spawn(move || {
@@ -965,6 +968,51 @@ mod tests {
             PostFetchSync::Revalidate
         );
         assert_eq!(post_fetch_sync(false, Some(&before), &before), PostFetchSync::None);
+    }
+
+    #[test]
+    fn entry_origin_is_scheme_host_and_port_exact() {
+        let entry = "https://mail.google.com/mail/u/0/";
+        assert!(is_entry_origin(entry, &Url::parse("https://mail.google.com/mail/u/2/").unwrap()));
+        assert!(is_entry_origin(entry, &Url::parse("https://mail.google.com:443/url?q=x").unwrap()));
+        for bad in [
+            // Plain HTTP to the entry host is not the entry origin: it must
+            // go through the navigation rules (external browser).
+            "http://mail.google.com/mail/u/0/",
+            "http://mail.google.com/",
+            "http://mail.google.com:443/",
+            // Other schemes cannot borrow the host name.
+            "javascript://mail.google.com/%0aalert(1)",
+            "file://mail.google.com/etc/passwd",
+            "ftp://mail.google.com/",
+            // Other hosts and ports are not the entry origin either.
+            "https://mail.google.com:8443/",
+            "https://mail.google.com.evil.example/",
+            "https://mail.google.com./",
+            "https://evil.example/https://mail.google.com/",
+        ] {
+            assert!(
+                !is_entry_origin(entry, &Url::parse(bad).unwrap()),
+                "should not accept {bad:?} as the entry origin"
+            );
+        }
+        // The debug mock server has an http loopback entry; only its exact
+        // scheme, host and port may stay in the viewer.
+        let mock = "http://127.0.0.1:41234/mock/session/entry";
+        assert!(is_entry_origin(
+            mock,
+            &Url::parse("http://127.0.0.1:41234/mock/session/u/0/feed/atom").unwrap()
+        ));
+        for bad in [
+            "http://127.0.0.1:41235/mock/session/u/0/feed/atom",
+            "http://localhost:41234/mock/session/entry",
+            "https://127.0.0.1:41234/mock/session/entry",
+        ] {
+            assert!(
+                !is_entry_origin(mock, &Url::parse(bad).unwrap()),
+                "should not accept {bad:?} for the mock entry"
+            );
+        }
     }
 
     #[test]
