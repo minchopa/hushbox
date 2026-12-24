@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Acts on the windows of the X display in $DISPLAY.
 x11.py close TITLE   ask that window to close, as its X button does
-x11.py shot FILE.png take a picture of the whole display"""
+x11.py shot FILE.png take a picture of the whole display once something is drawn"""
 import ctypes as c
 import sys
+import time
 
 action, arg = sys.argv[1:]
 if action == "shot":
@@ -11,8 +12,17 @@ if action == "shot":
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk
     root = Gdk.get_default_root_window()
-    picture = Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
-    sys.exit(0 if picture and picture.savev(arg, "png", [], []) else 1)
+    # A busy computer draws late. An empty screen or window has at most two
+    # colours: the black background and the blank page.
+    for _ in range(20):
+        picture = Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
+        data, step = picture.get_pixels(), picture.get_n_channels()
+        drawn = len({data[i:i + 3] for i in range(0, len(data) - 2, step)}) > 2
+        if drawn:
+            break
+        time.sleep(0.5)
+    saved = picture.savev(arg, "png", [], [])
+    sys.exit(0 if saved and drawn else "nothing is drawn")
 
 x = c.CDLL("libX11.so.6")
 W, P = c.c_ulong, c.c_void_p

@@ -11,7 +11,7 @@ use hushbox_core::feed::{classify_fetched_body, FeedClassification};
 use hushbox_core::ipc::{
     FeedResult, IpcMessage, ViewerMode, PROTO_VERSION, TOKEN_LEN,
 };
-use hushbox_core::navigation::{decide_navigation, decide_new_window, NavDecision};
+use hushbox_core::navigation::{decide_navigation, NavDecision};
 use hushbox_core::paths::AppPaths;
 use hushbox_core::service::{is_loopback_http_url, resolve_viewer_endpoints};
 use ipc_client::IpcClient;
@@ -165,11 +165,14 @@ fn initial_navigation_url(entry_url: &str, requested: Option<&str>) -> Result<Ur
     Ok(url)
 }
 
-/// A page of the loopback mock server that a debug build was started with. It
-/// stays in the app although it is plain HTTP; the real entry page has no such
-/// exception and follows `decide_navigation` like every other URL.
-fn is_mock_page(entry_url: &str, url: &Url) -> bool {
-    is_loopback_http_url(entry_url) && is_entry_origin(entry_url, url)
+/// Where a page or a popup of the viewer goes. The loopback mock server that a
+/// debug build was started with stays in the app although it is plain HTTP;
+/// the real entry page has no such exception.
+fn decide_page(entry_url: &str, url: &Url) -> NavDecision {
+    if is_loopback_http_url(entry_url) && is_entry_origin(entry_url, url) {
+        return NavDecision::InApp;
+    }
+    decide_navigation(url.as_str())
 }
 
 /// Tauri (tao) sets only the window's small icon (ICON_SMALL). Without an
@@ -352,10 +355,7 @@ fn run_viewer(
             let ctx_nav = ctx.clone();
             builder = builder
                 .on_navigation(move |url| {
-                    if is_mock_page(&ctx_nav.entry_url, url) {
-                        return true;
-                    }
-                    match decide_navigation(url.as_str()) {
+                    match decide_page(&ctx_nav.entry_url, url) {
                         NavDecision::InApp => true,
                         NavDecision::OpenExtracted(target) => {
                             open_ext::open_external(&target);
@@ -379,11 +379,7 @@ fn run_viewer(
                             let _ = w.navigate(url);
                         }
                     };
-                    if is_mock_page(&ctx_new.entry_url, &url) {
-                        load_in_main(url);
-                        return NewWindowResponse::Deny;
-                    }
-                    match decide_new_window(url.as_str()) {
+                    match decide_page(&ctx_new.entry_url, &url) {
                         NavDecision::InApp if matches!(url.scheme(), "https" | "http") => {
                             load_in_main(url);
                         }
@@ -915,22 +911,29 @@ mod tests {
 
     #[test]
     fn only_the_mock_server_may_use_plain_http() {
-        let is_mock = |entry: &str, url: &str| is_mock_page(entry, &Url::parse(url).unwrap());
+        let decide = |entry: &str, url: &str| decide_page(entry, &Url::parse(url).unwrap());
         let mock = "http://127.0.0.1:4321/mock/session/entry";
-        assert!(is_mock(mock, mock));
-        assert!(is_mock(mock, "http://127.0.0.1:4321/other"));
-        assert!(!is_mock(mock, "http://127.0.0.1:9/other"));
-        assert!(!is_mock(mock, "http://mail.google.com/mail/u/0/"));
-        // The real entry page: no exception for its host, whatever the scheme.
+        assert_eq!(decide(mock, mock), NavDecision::InApp);
+        assert_eq!(decide(mock, "http://127.0.0.1:4321/other"), NavDecision::InApp);
         let (entry, _) = resolve_viewer_endpoints(false, None, None).unwrap();
-        for url in ["http://mail.google.com/mail/u/0/", "http://mail.google.com:8080/", entry.as_str()] {
-            assert!(!is_mock(&entry, url), "{url}");
+        for (entry, url) in [
+            (mock, "http://127.0.0.1:9/other"),
+            (mock, "http://mail.google.com/mail/u/0/"),
+            // The real entry page: no exception for its own host.
+            (&entry, "http://mail.google.com/mail/u/0/"),
+            (&entry, "http://mail.google.com:8080/"),
+            (&entry, mock),
+        ] {
+            assert_eq!(decide(entry, url), NavDecision::External(url.into()), "{url}");
         }
-        assert!(matches!(
-            decide_navigation("http://mail.google.com/mail/u/0/"),
-            NavDecision::External(_)
-        ));
-        assert_eq!(decide_navigation(&entry), NavDecision::InApp);
+        assert_eq!(decide(&entry, &entry), NavDecision::InApp);
+        // A popup of Gmail and one to another site.
+        assert_eq!(
+            decide(&entry, "https://mail.google.com/mail/u/0/?ui=2&view=btop"),
+            NavDecision::InApp
+        );
+        let other = "https://example.com/doc";
+        assert_eq!(decide(&entry, other), NavDecision::External(other.into()));
     }
 
     #[test]

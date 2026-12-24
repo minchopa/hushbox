@@ -105,7 +105,8 @@ check "socket is removed" test ! -e "$sock"
 
 echo "== boundaries (must refuse to start and leave the file alone)"
 n=0
-for text in 'grace_secs = 0' 'poll_secs = 0' 'grace_secs = -1' 'grace_secs = '; do
+for text in 'grace_secs = 0' 'poll_secs = 0' 'grace_secs = -1' 'grace_secs = ' \
+  'grace_secs = 99999999999999999999'; do
   refuses "config: $text" "echo '$text' > \"\$conf\""
 done
 refuses "--after-update junk" : --after-update junk

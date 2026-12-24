@@ -961,8 +961,7 @@ impl Daemon {
         if self.session.jar.is_empty() {
             if self.session.fallback_allowed(now_std) {
                 self.session.begin_fallback(now_std);
-                let poll_secs = self.session.poll_secs;
-                self.session.next_poll = now_std + wait_secs(poll_secs.max(1));
+                self.session.schedule_interval(now_std);
                 println!(
                     "[daemon] session no_cookies_fallback=true next_fallback_secs={}",
                     self.session.fallback_interval().as_secs()
