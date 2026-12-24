@@ -152,11 +152,7 @@ fn initial_navigation_url(entry_url: &str, requested: Option<&str>) -> Result<Ur
         return Ok(entry);
     };
     let url = Url::parse(raw).map_err(|e| format!("initial url: {e}"))?;
-    let same_host = match (url.host_str(), entry.host_str()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
-    };
-    if !same_host || url.port_or_known_default() != entry.port_or_known_default() {
+    if !is_entry_origin(entry_url, &url) {
         return Err("initial url host does not match the viewer entry host".into());
     }
     if !matches!(decide_navigation(raw), NavDecision::InApp) {
@@ -251,9 +247,10 @@ fn direct_show() {
     let _ = cmd.spawn();
 }
 
-/// Whether `url` belongs to the viewer entry origin. The entry is Gmail, or
-/// the loopback mock server of a debug build. Other origins, including a URL
-/// that only shares the host name, go through the navigation rules.
+/// Whether `url` belongs to the viewer entry origin: Gmail, or the loopback
+/// mock server of a debug build. A URL that only shares the host name does not.
+/// Every comparison with the entry page uses this; where a page may open is
+/// up to `decide_page`.
 fn is_entry_origin(entry_url: &str, url: &Url) -> bool {
     let Ok(entry) = Url::parse(entry_url) else {
         return false;
@@ -1001,47 +998,50 @@ mod tests {
 
     #[test]
     fn entry_origin_is_scheme_host_and_port_exact() {
+        let parse = |url: &str| Url::parse(url).unwrap();
+        let external = |url: &str| NavDecision::External(parse(url).into());
         let entry = "https://mail.google.com/mail/u/0/";
-        assert!(is_entry_origin(entry, &Url::parse("https://mail.google.com/mail/u/2/").unwrap()));
-        assert!(is_entry_origin(entry, &Url::parse("https://mail.google.com:443/url?q=x").unwrap()));
-        for bad in [
-            // Plain HTTP to the entry host is not the entry origin: it must
-            // go through the navigation rules (external browser).
-            "http://mail.google.com/mail/u/0/",
-            "http://mail.google.com/",
-            "http://mail.google.com:443/",
+        for good in ["https://mail.google.com/mail/u/2/", "https://mail.google.com:443/url?q=x"] {
+            assert!(is_entry_origin(entry, &parse(good)), "{good}");
+            assert_eq!(decide_page(entry, &parse(good)), NavDecision::InApp, "{good}");
+        }
+        // None of these counts as a finished load of the entry page. The
+        // second value is where a link or popup to it goes.
+        for (bad, target) in [
+            // Plain HTTP to the entry host opens in the external browser.
+            ("http://mail.google.com/mail/u/0/", None),
+            ("http://mail.google.com/", None),
+            ("http://mail.google.com:443/", None),
             // Other schemes cannot borrow the host name.
-            "javascript://mail.google.com/%0aalert(1)",
-            "file://mail.google.com/etc/passwd",
-            "ftp://mail.google.com/",
-            // Other hosts and ports are not the entry origin either.
-            "https://mail.google.com:8443/",
-            "https://mail.google.com.evil.example/",
-            "https://mail.google.com./",
-            "https://evil.example/https://mail.google.com/",
+            ("javascript://mail.google.com/%0aalert(1)", Some(NavDecision::Deny)),
+            ("file://mail.google.com/etc/passwd", Some(NavDecision::Deny)),
+            ("ftp://mail.google.com/", Some(NavDecision::Deny)),
+            // The allowlist names hosts, so another HTTPS port stays in the app.
+            ("https://mail.google.com:8443/", Some(NavDecision::InApp)),
+            ("https://mail.google.com.evil.example/", None),
+            ("https://mail.google.com./", None),
+            ("https://evil.example/https://mail.google.com/", None),
         ] {
-            assert!(
-                !is_entry_origin(entry, &Url::parse(bad).unwrap()),
-                "should not accept {bad:?} as the entry origin"
-            );
+            assert!(!is_entry_origin(entry, &parse(bad)), "{bad}");
+            assert_eq!(decide_page(entry, &parse(bad)), target.unwrap_or_else(|| external(bad)), "{bad}");
         }
         // The debug mock server has an http loopback entry; only its exact
         // scheme, host and port may stay in the viewer.
         let mock = "http://127.0.0.1:41234/mock/session/entry";
-        assert!(is_entry_origin(
-            mock,
-            &Url::parse("http://127.0.0.1:41234/mock/session/u/0/feed/atom").unwrap()
-        ));
+        let feed = parse("http://127.0.0.1:41234/mock/session/u/0/feed/atom");
+        assert!(is_entry_origin(mock, &feed));
+        assert_eq!(decide_page(mock, &feed), NavDecision::InApp);
         for bad in [
             "http://127.0.0.1:41235/mock/session/u/0/feed/atom",
             "http://localhost:41234/mock/session/entry",
             "https://127.0.0.1:41234/mock/session/entry",
         ] {
-            assert!(
-                !is_entry_origin(mock, &Url::parse(bad).unwrap()),
-                "should not accept {bad:?} for the mock entry"
-            );
+            assert!(!is_entry_origin(mock, &parse(bad)), "{bad}");
+            assert_eq!(decide_page(mock, &parse(bad)), external(bad), "{bad}");
         }
+        // Even an HTTP entry page gets no exception unless it is the mock server.
+        let http = "http://mail.google.com/mail/u/0/";
+        assert_eq!(decide_page(http, &parse(http)), external(http));
     }
 
     #[test]
