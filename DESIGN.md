@@ -142,7 +142,8 @@ client(두 번째 실행) → daemon
 - **UA**: Linux는 GNOME Web 형태의 Safari 계열 UA. Chrome 위장 금지. Windows WebView2는 기본 UA.
 - **IPC 격리**: Gmail 창의 `capabilities`에 권한·`remote.urls` 없음. Gmail 프로세스는 명령을 등록하지도 않는다. 설정 명령은 설정 창의 내장 페이지에만 준다(12절). 원격 페이지는 Tauri 명령을 하나도 부르지 못한다(S3에서 ACL 거부 확인). 데몬과의 통신은 Rust 쪽에서만 한다.
 - **주입 스크립트**: 웹 `Notification` 차단 한 가지(중복 알림 방지).
-- **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 메일 호스트라도 기본 브라우저로 연다. 예외는 debug 빌드가 쓰는 loopback 모의 서버의 페이지뿐이다. `google.com/url?q=`는 `q`를 꺼내 외부로.
+- **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 메일 호스트라도 기본 브라우저로 연다. 예외는 debug 빌드가 쓰는 loopback 모의 서버의 페이지뿐이고, scheme·host·port가 모두 같아야 한다. `google.com/url?q=`는 `q`를 꺼내 외부로.
+- **첫 화면 판정**: 로드가 끝난 페이지는 첫 화면과 scheme·host·port가 모두 같을 때만 메일 화면으로 보고 `Ready`를 보낸다. 폴백 조회에서 다르면 로그인 필요로 처리한다.
 - **새 창**: 별도 창은 열지 않는다. 기본 팝업 창에는 내비게이션·다운로드 처리기가 붙지 않기 때문이다. 앱 안 대상은 메인 창에서 열고, 그 외는 링크 클릭과 같은 규칙(외부 브라우저 또는 거부)을 따른다.
 - **첨부**: 다운로드는 기본 다운로드 폴더. 파일 이름에서 경로 구분자, `:`, 예약 장치 이름, 제어문자를 거르고, 같은 이름이 있으면 `이름 (1).확장자`로 저장해 덮어쓰지 않는다. 업로드는 네이티브 선택기. `dragDropEnabled=false`.
 - **단축키**: Gmail 단축키는 건드리지 않는다. 창의 X 버튼은 숨김이다. 앱이 직접 처리하는 단축키는 Linux에만 있다: `Ctrl+R` 새로고침, `Ctrl+±/0` 확대, `Ctrl+W` 숨김(`Ctrl+X`는 잘라내기 그대로), `Ctrl+Q` 데몬에 종료 요청.
