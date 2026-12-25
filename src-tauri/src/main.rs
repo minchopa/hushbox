@@ -18,7 +18,7 @@ use hushbox_core::sign_in::{is_sign_in_request, SignIn, SignInStep, GOOGLE_SIGN_
 use ipc_client::IpcClient;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,13 @@ use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{
     AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+
+/// Label of the window that shows Gmail. Every other window holds a draft.
+const MAIN_WINDOW: &str = "main";
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct ViewerCtx {
     client: Arc<IpcClient>,
@@ -45,7 +52,14 @@ struct ViewerCtx {
     sign_in: Mutex<SignIn>,
     /// Whether the entry page is on screen.
     entry_visit: Mutex<EntryVisit>,
+    /// Open draft windows. While there is one, the viewer counts as shown.
+    draft_windows: AtomicUsize,
+    /// Drafts that met a sign-in page. They open again once Gmail is shown.
+    waiting_drafts: Mutex<Vec<Url>>,
 }
+
+/// Most draft windows at one time.
+const MAX_DRAFT_WINDOWS: usize = 10;
 
 /// One stay on the entry page. Another page in between makes a new visit.
 #[derive(Default)]
@@ -82,6 +96,8 @@ impl ViewerCtx {
             reported_hidden: AtomicBool::new(false),
             sign_in: Mutex::new(SignIn::default()),
             entry_visit: Mutex::new(EntryVisit::default()),
+            draft_windows: AtomicUsize::new(0),
+            waiting_drafts: Mutex::new(Vec::new()),
         }
     }
 
@@ -155,7 +171,7 @@ fn main() {
     let result = match parsed.mode {
         ViewerMode::Settings => settings::run(),
         ViewerMode::View | ViewerMode::Fetch => {
-            run_viewer(parsed.mode, parsed.account_id, parsed.initial_url)
+            run_viewer(parsed.mode, parsed.account_id, parsed.initial_url, parsed.hidden)
         }
     };
     if let Err(e) = result {
@@ -169,6 +185,8 @@ struct ViewerArgs {
     mode: ViewerMode,
     account_id: String,
     initial_url: Option<String>,
+    /// Keep the main window hidden: only a draft is wanted.
+    hidden: bool,
 }
 
 fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
@@ -180,6 +198,7 @@ fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
     };
     let mut account: Option<String> = None;
     let mut initial_url: Option<String> = None;
+    let mut hidden = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -199,6 +218,7 @@ fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
                         .clone(),
                 );
             }
+            "--hidden" => hidden = true,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -209,6 +229,7 @@ fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
         mode,
         account_id: account,
         initial_url,
+        hidden,
     })
 }
 
@@ -371,6 +392,7 @@ fn run_viewer(
     mode: ViewerMode,
     account_id: String,
     initial_url: Option<String>,
+    hidden: bool,
 ) -> Result<(), String> {
     let entry_env = std::env::var("HUSHBOX_ENTRY_URL").ok();
     let feed_env = std::env::var("HUSHBOX_FEED_URL").ok();
@@ -403,12 +425,12 @@ fn run_viewer(
 
             let mut builder = WebviewWindowBuilder::new(
                 app,
-                "main",
+                MAIN_WINDOW,
                 WebviewUrl::External(Url::parse("about:blank").unwrap()),
             )
             .title("Hushbox")
             .inner_size(1280.0, 900.0)
-            .visible(mode == ViewerMode::View)
+            .visible(mode == ViewerMode::View && !hidden)
             .data_directory(profile)
             .initialization_script(include_str!("../inject/gmail.js"))
             .disable_drag_drop_handler();
@@ -492,20 +514,7 @@ fn run_viewer(
                     }
                     NewWindowResponse::Deny
                 })
-                .on_download(move |_webview, event| {
-                    match event {
-                        DownloadEvent::Requested { url, destination } => {
-                            *destination = open_ext::download_destination(&url, destination);
-                        }
-                        DownloadEvent::Finished { path, success, .. } => {
-                            if success {
-                                open_ext::notify_download_done(path.as_deref());
-                            }
-                        }
-                        _ => {}
-                    }
-                    true
-                })
+                .on_download(move |_webview, event| on_download(event))
                 .on_page_load(move |window, payload| match payload.event() {
                     PageLoadEvent::Started => on_page_shown(&ctx_page, &window, payload.url()),
                     PageLoadEvent::Finished => {
@@ -612,7 +621,11 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
                 let key = key.to_ascii_lowercase();
                 match key.as_str() {
                     "w" => {
-                        hide_window(&win, &ctx_keys);
+                        if win.label() == MAIN_WINDOW {
+                            hide_window(&win, &ctx_keys);
+                        } else {
+                            let _ = win.close();
+                        }
                         gtk::glib::Propagation::Stop
                     }
                     "q" => {
@@ -671,7 +684,7 @@ fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
             let (Ok(minimized), Ok(visible)) = (window.is_minimized(), window.is_visible()) else {
                 continue;
             };
-            let hidden = minimized || !visible;
+            let hidden = (minimized || !visible) && !draft_on_screen(&window, &ctx);
             since_report += 1;
             let changed = ctx.reported_hidden.load(Ordering::SeqCst) != hidden;
             if changed || since_report >= REPORT_REPEAT_SECS {
@@ -680,6 +693,16 @@ fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
             }
         }
     });
+}
+
+/// A minimized draft window counts as hidden, like the main window.
+fn draft_on_screen(main: &WebviewWindow, ctx: &ViewerCtx) -> bool {
+    ctx.draft_windows.load(Ordering::SeqCst) > 0
+        && main.app_handle().webview_windows().iter().any(|(label, window)| {
+            label != MAIN_WINDOW
+                && window.is_visible().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+        })
 }
 
 fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
@@ -694,7 +717,10 @@ fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
 
 fn hide_window(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     let _ = window.hide();
-    report_window_state(ctx, true);
+    // With a draft open, `watch_minimize` finds out what is still on screen.
+    if ctx.draft_windows.load(Ordering::SeqCst) == 0 {
+        report_window_state(ctx, true);
+    }
     sync_cookies_in_background(window, ctx);
 }
 
@@ -827,6 +853,14 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
                     let _ = ctx.client.send(&IpcMessage::Ready);
                 }
                 sync_cookies_in_background(&window, &ctx);
+                let waiting = std::mem::take(&mut *lock(&ctx.waiting_drafts));
+                if !waiting.is_empty() {
+                    thread::spawn(move || {
+                        for url in waiting {
+                            open_draft(&ctx, &window, url, true);
+                        }
+                    });
+                }
             }
         }
         ViewerMode::Fetch => {
@@ -921,6 +955,158 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
     });
 }
 
+fn show_main(ctx: &ViewerCtx, window: &WebviewWindow) {
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    report_window_state(ctx, false);
+}
+
+/// Opens a Gmail draft in a window of its own, so the main window keeps its
+/// page. It follows the same link rules, but never shows a company sign-in:
+/// signing in happens in the main window. `again`: the draft already waited
+/// for a sign-in once. It is not sent back a second time, or two pages that
+/// disagree about the session would reload each other forever.
+/// Never call this from a window event handler: building a window there hangs
+/// on Windows.
+fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool) {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let app = main.app_handle().clone();
+    if ctx.draft_windows.load(Ordering::SeqCst) >= MAX_DRAFT_WINDOWS {
+        // Show that something is there instead of doing nothing.
+        if let Some((_, window)) = app.webview_windows().iter().find(|(label, _)| *label != MAIN_WINDOW) {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        return;
+    }
+    let label = format!("draft-{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let Ok(profile) = AppPaths::from_env().and_then(|p| p.ensure_profile_dir(hushbox_core::service::SESSION_PROFILE_ID)) else {
+        return;
+    };
+    let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url.clone()))
+        .title("새 메일 - Hushbox")
+        .inner_size(820.0, 720.0)
+        .data_directory(profile)
+        .initialization_script(include_str!("../inject/gmail.js"))
+        .disable_drag_drop_handler();
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
+    }
+    let handed_over = Arc::new(AtomicBool::new(false));
+    let sign_in_first = {
+        let (ctx, app, main, label, url) = (ctx.clone(), app.clone(), main.clone(), label.clone(), url);
+        move || {
+            if again || handed_over.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (ctx, app, main, label, url) = (ctx.clone(), app.clone(), main.clone(), label.clone(), url.clone());
+            thread::spawn(move || {
+                lock(&ctx.waiting_drafts).push(url);
+                show_main(&ctx, &main);
+                // The main window may still show an inbox from before the
+                // session ended. Loading it again leads to the sign-in.
+                if ctx.entry_visit().current().is_some() {
+                    if let Ok(entry) = Url::parse(&ctx.entry_url) {
+                        ctx.open_own(&main, entry);
+                    }
+                }
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = window.destroy();
+                }
+            });
+        }
+    };
+    let (ctx_nav, ctx_new, ctx_page) = (ctx.clone(), ctx.clone(), ctx.clone());
+    let (main_new, on_company) = (main.clone(), sign_in_first.clone());
+    let built = builder
+        .on_navigation(move |url| {
+            if is_sign_in_request(url) {
+                on_company();
+                return false;
+            }
+            match draft_page(&ctx_nav.entry_url, url) {
+                NavDecision::InApp => true,
+                NavDecision::OpenExtracted(target) | NavDecision::External(target) => {
+                    open_ext::open_external(&target);
+                    false
+                }
+                NavDecision::Deny => false,
+            }
+        })
+        .on_new_window(move |url, _features| {
+            match draft_page(&ctx_new.entry_url, &url) {
+                NavDecision::InApp if matches!(url.scheme(), "https" | "http") => {
+                    let (ctx, main) = (ctx_new.clone(), main_new.clone());
+                    thread::spawn(move || {
+                        let _ = main.navigate(url);
+                        show_main(&ctx, &main);
+                    });
+                }
+                NavDecision::InApp | NavDecision::Deny => {}
+                NavDecision::OpenExtracted(target) | NavDecision::External(target) => {
+                    open_ext::open_external(&target);
+                }
+            }
+            NewWindowResponse::Deny
+        })
+        .on_download(move |_webview, event| on_download(event))
+        .on_page_load(move |_window, payload| {
+            let url = payload.url();
+            if matches!(payload.event(), PageLoadEvent::Finished)
+                && url.scheme() != "about"
+                && !is_entry_origin(&ctx_page.entry_url, url)
+            {
+                sign_in_first();
+            }
+        })
+        .build();
+    let window = match built {
+        Ok(window) => window,
+        Err(e) => {
+            eprintln!("hushbox-viewer: draft window: {e}");
+            return;
+        }
+    };
+    ctx.draft_windows.fetch_add(1, Ordering::SeqCst);
+    let ctx_gone = ctx.clone();
+    window.on_window_event(move |event| {
+        // `watch_minimize` then reports whether anything is left on screen.
+        if let WindowEvent::Destroyed = event {
+            ctx_gone.draft_windows.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    #[cfg(windows)]
+    set_big_icon(&window);
+    install_key_handler(&window, ctx);
+    let _ = window.set_focus();
+    report_window_state(ctx, false);
+}
+
+/// Where a draft window goes: the rules of a click while nobody signs in.
+fn draft_page(entry_url: &str, url: &Url) -> NavDecision {
+    match decide_page(entry_url, url, |url| SignInStep::Go(decide_navigation(url.as_str()))) {
+        SignInStep::Go(decision) => decision,
+        SignInStep::Restart => NavDecision::Deny,
+    }
+}
+
+fn on_download(event: DownloadEvent<'_>) -> bool {
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            *destination = open_ext::download_destination(&url, destination);
+        }
+        DownloadEvent::Finished { path, success, .. } => {
+            if success {
+                open_ext::notify_download_done(path.as_deref());
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
     match msg {
         IpcMessage::Show { url, .. } => {
@@ -928,10 +1114,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 return;
             }
             let Some(window) = ctx.window() else { return };
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            report_window_state(ctx, false);
+            show_main(ctx, &window);
             if let Some(target) = url {
                 match decide_navigation(&target) {
                     NavDecision::InApp => {
@@ -944,6 +1127,13 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                     }
                     NavDecision::Deny => {}
                 }
+            }
+        }
+        IpcMessage::Compose { url } => {
+            let (Some(window), ViewerMode::View) = (ctx.window(), ctx.mode) else { return };
+            match Url::parse(&url) {
+                Ok(url) if is_entry_origin(&ctx.entry_url, &url) => open_draft(ctx, &window, url, false),
+                _ => {}
             }
         }
         // This runs on the IPC reader thread: never block it on a cookie

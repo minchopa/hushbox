@@ -116,8 +116,12 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
         let st = state.lock().unwrap();
         index.and_then(|i| st.accounts.get(i).cloned())
     };
-    if kind == "entry" {
-        let html = "<!doctype html><html><head><title>Mock Gmail</title></head><body><h1>Mock Gmail</h1></body></html>";
+    let (kind, query) = kind.split_once('?').unwrap_or((kind, ""));
+    if matches!(kind, "entry" | "compose") {
+        // The query of a draft is shown as it came: it is percent-encoded.
+        let name = if kind == "entry" { "Mock Gmail" } else { "Mock draft" };
+        let query = query.replace('&', "&amp;").replace('<', "&lt;");
+        let html = format!("<!doctype html><html><head><title>{name}</title></head><body><h1>{name}</h1><p>{query}</p></body></html>");
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: SID=mock-session-token; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             html.len(),

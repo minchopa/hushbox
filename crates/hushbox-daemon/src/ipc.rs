@@ -101,6 +101,9 @@ pub enum IpcEvent {
     },
     UpdateRequest,
     SettingsRequest,
+    ComposeRequest {
+        mailto: String,
+    },
 }
 
 pub async fn read_frame_async<R: AsyncRead + Unpin>(
@@ -256,19 +259,16 @@ async fn probe_existing(path: &Path) -> Result<tokio::net::UnixStream, std::io::
 }
 
 #[cfg(unix)]
-pub async fn bind_listener(path: &Path, show_account: Option<String>) -> Result<BindResult, String> {
+/// `request` goes to the running daemon if there is one.
+pub async fn bind_listener(path: &Path, request: IpcMessage) -> Result<BindResult, String> {
     match bind_or_connect(path).await? {
         Bound::Listener(listener) => Ok(BindResult::Listener(listener)),
         Bound::Live(mut stream) => {
-            // A live daemon accepted the connection. Even if the Show write
+            // A live daemon accepted the connection. Even if the write
             // fails, never unlink its socket.
-            let show = IpcMessage::Show {
-                account_id: show_account,
-                url: None,
-            };
-            write_frame_async(&mut stream, &show)
+            write_frame_async(&mut stream, &request)
                 .await
-                .map_err(|e| format!("existing instance did not take show: {e}"))?;
+                .map_err(|e| format!("existing instance did not take the request: {e}"))?;
             Ok(BindResult::ExistingInstance)
         }
     }
@@ -477,11 +477,11 @@ mod win {
 }
 
 #[cfg(not(unix))]
-pub async fn bind_listener(_path: &Path, show_account: Option<String>) -> Result<BindResult, String> {
+pub async fn bind_listener(path: &Path, request: IpcMessage) -> Result<BindResult, String> {
     match win::bind() {
         Ok(listener) => Ok(BindResult::Listener(listener)),
         Err(_) => {
-            if send_client_show(_path, show_account, None).await.is_ok() {
+            if send_request(path, request).await.is_ok() {
                 return Ok(BindResult::ExistingInstance);
             }
             win::bind().map(BindResult::Listener)
@@ -492,19 +492,6 @@ pub async fn bind_listener(_path: &Path, show_account: Option<String>) -> Result
 #[cfg(not(unix))]
 async fn try_bind(_path: &Path) -> Result<PlatformListener, String> {
     win::bind()
-}
-
-#[cfg(not(unix))]
-pub async fn send_client_show(
-    _path: &Path,
-    account_id: Option<String>,
-    url: Option<String>,
-) -> Result<(), String> {
-    let mut stream = win::connect().await?;
-    write_frame_async(&mut stream, &IpcMessage::Show { account_id, url })
-        .await
-        .map_err(|e| format!("send: {e}"))?;
-    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -582,6 +569,9 @@ async fn handle_conn<S>(
         }
         IpcMessage::SettingsRequest => {
             let _ = events.send(IpcEvent::SettingsRequest);
+        }
+        IpcMessage::ComposeRequest { mailto } => {
+            let _ = events.send(IpcEvent::ComposeRequest { mailto });
         }
         IpcMessage::Hello {
             proto,
@@ -778,7 +768,7 @@ mod tests {
         async fn creates_missing_dir_0700_and_socket_0600() {
             let dir = test_dir("mk");
             let path = dir.join("d.sock");
-            let res = bind_listener(&path, None).await.unwrap();
+            let res = bind_listener(&path, show(None)).await.unwrap();
             assert!(matches!(res, BindResult::Listener(_)));
             let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(dmode, 0o700);
@@ -794,7 +784,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             let path = dir.join("d.sock");
-            let res = bind_listener(&path, None).await.unwrap();
+            let res = bind_listener(&path, show(None)).await.unwrap();
             assert!(matches!(res, BindResult::Listener(_)));
             let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(dmode, 0o700);
@@ -809,7 +799,7 @@ mod tests {
             std::fs::create_dir_all(&real).unwrap();
             let link = base.join("link");
             std::os::unix::fs::symlink(&real, &link).unwrap();
-            let err = bind_listener(&link.join("d.sock"), None).await;
+            let err = bind_listener(&link.join("d.sock"), show(None)).await;
             assert!(err.is_err());
             assert!(!real.join("d.sock").exists());
             let _ = std::fs::remove_dir_all(&base);
@@ -825,12 +815,16 @@ mod tests {
                 drop(l); // file remains, nobody listens -> ECONNREFUSED
             }
             assert!(path.exists());
-            let res = bind_listener(&path, None).await.unwrap();
+            let res = bind_listener(&path, show(None)).await.unwrap();
             assert!(matches!(res, BindResult::Listener(_)));
             let smode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(smode, 0o600);
             drop(res);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        fn show(account_id: Option<String>) -> IpcMessage {
+            IpcMessage::Show { account_id, url: None }
         }
 
         #[tokio::test]
@@ -842,7 +836,7 @@ mod tests {
             // succeeds via the backlog, so we must report ExistingInstance.
             let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let ino = std::fs::metadata(&path).unwrap().ino();
-            let res = bind_listener(&path, Some("acct-1".into())).await.unwrap();
+            let res = bind_listener(&path, show(Some("acct-1".into()))).await.unwrap();
             assert!(matches!(res, BindResult::ExistingInstance));
             assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
             // The original listener still owns the path and receives Show.
@@ -902,7 +896,7 @@ mod tests {
             prepare_socket_dir(&dir).unwrap();
             let path = dir.join("d.sock");
             std::fs::write(&path, b"keep").unwrap();
-            let res = bind_listener(&path, None).await;
+            let res = bind_listener(&path, show(None)).await;
             assert!(res.is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"keep");
             let _ = std::fs::remove_dir_all(&dir);

@@ -3,6 +3,7 @@ pub mod config;
 pub mod cookie;
 pub mod feed;
 pub mod ipc;
+pub mod mailto;
 pub mod navigation;
 pub mod newmail;
 pub mod paths;

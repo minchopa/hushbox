@@ -124,7 +124,12 @@ pub fn viewer_binary() -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-fn viewer_args(mode: ViewerMode, account_id: &str, initial_url: Option<&str>) -> Vec<String> {
+fn viewer_args(
+    mode: ViewerMode,
+    account_id: &str,
+    initial_url: Option<&str>,
+    hidden: bool,
+) -> Vec<String> {
     let mode_arg = match mode {
         ViewerMode::View => "view",
         ViewerMode::Fetch => "fetch",
@@ -139,6 +144,9 @@ fn viewer_args(mode: ViewerMode, account_id: &str, initial_url: Option<&str>) ->
         args.push("--initial-url".to_string());
         args.push(url.to_string());
     }
+    if hidden {
+        args.push("--hidden".to_string());
+    }
     args
 }
 
@@ -147,10 +155,11 @@ fn viewer_command(
     mode: ViewerMode,
     account_id: &str,
     initial_url: Option<&str>,
+    hidden: bool,
     mock_base: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.args(viewer_args(mode, account_id, initial_url))
+    cmd.args(viewer_args(mode, account_id, initial_url, hidden))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -170,11 +179,13 @@ fn viewer_command(
     cmd
 }
 
+/// `hidden`: the main window stays hidden, because only a draft is wanted.
 pub async fn spawn_viewer(
     auth: &AuthState,
     account_id: &str,
     mode: ViewerMode,
     initial_url: Option<&str>,
+    hidden: bool,
     mock_base: Option<&str>,
 ) -> Result<ViewerProc, String> {
     let binary = viewer_binary()?;
@@ -183,7 +194,7 @@ pub async fn spawn_viewer(
     let secret = SecretBytes::new(token.to_vec());
     auth.set(secret, account_id.to_string(), mode);
 
-    let mut cmd = viewer_command(&binary, mode, account_id, initial_url, mock_base);
+    let mut cmd = viewer_command(&binary, mode, account_id, initial_url, hidden, mock_base);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("viewer spawn: {e}"))?;
@@ -278,22 +289,22 @@ mod tests {
     #[test]
     fn viewer_args_pass_only_the_selected_initial_url() {
         let selected = "https://mail.google.com/mail/u/2/";
-        let args = viewer_args(ViewerMode::View, "main", Some(selected));
+        let args = viewer_args(ViewerMode::View, "main", Some(selected), false);
         assert_eq!(
             arg_strings(&args),
             vec!["view", "--account", "main", "--initial-url", selected]
         );
         assert!(!args.iter().any(|a| a.contains("/mail/u/0/")));
         assert_eq!(
-            arg_strings(&viewer_args(ViewerMode::View, "main", None)),
+            arg_strings(&viewer_args(ViewerMode::View, "main", None, false)),
             vec!["view", "--account", "main"]
         );
         assert_eq!(
-            arg_strings(&viewer_args(ViewerMode::Fetch, "main", None)),
+            arg_strings(&viewer_args(ViewerMode::Fetch, "main", None, false)),
             vec!["fetch", "--account", "main"]
         );
         assert_eq!(
-            arg_strings(&viewer_args(ViewerMode::Settings, "settings", None)),
+            arg_strings(&viewer_args(ViewerMode::Settings, "settings", None, false)),
             vec!["settings", "--account", "settings"]
         );
     }

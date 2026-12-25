@@ -33,7 +33,7 @@ ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'
 
 ```bash
 .claude/skills/verify/smoke.sh          # release 데몬: 실행, 메모리, 이상한 IPC 입력, 강제 종료, 잘못된 설정
-.claude/skills/verify/windows.sh        # debug 창: 열기, 닫기, 메모리 회수, 강제 종료, 설정 창
+.claude/skills/verify/windows.sh        # debug 창: 열기, 닫기, 메모리 회수, 강제 종료, 설정 창, 메일 링크
 .claude/skills/verify/signin.py         # release 창: 가짜 Google과 가짜 회사 로그인, 메일 링크로 악용
 ```
 

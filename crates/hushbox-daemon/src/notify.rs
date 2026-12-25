@@ -2,7 +2,7 @@ use crate::tray::{TrayCommand, TrayCommandSender};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The `notifications` setting. It covers new mail, sign-in and updates; the
-/// answer to a click that failed (`notify_viewer_error`) is always shown.
+/// answer to a click that failed (`show_error`) is always shown.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_enabled(on: bool) {
@@ -209,13 +209,23 @@ pub fn notify_update_failed(version: &str, reason: &str, rolled_back: bool) {
 
 pub fn notify_viewer_error(cmd_tx: TrayCommandSender) {
     let _ = cmd_tx;
+    show_error("보기 창을 열지 못했습니다");
+}
+
+/// The answer to a mail link that opens nothing. Always shown, for the same
+/// reason. The link itself holds an address, so it is not repeated.
+pub fn notify_mail_link_refused() {
+    show_error("메일 링크를 열 수 없습니다. 링크가 너무 길거나 잘못됐습니다.");
+}
+
+fn show_error(body: &str) {
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return;
     }
     let mut notification = new_notification();
     notification
         .summary("Hushbox")
-        .body("보기 창을 열지 못했습니다");
+        .body(body);
     let _ = notification.show();
 }
 
