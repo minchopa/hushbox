@@ -43,6 +43,26 @@ struct ViewerCtx {
     reported_hidden: AtomicBool,
     /// Decides when company sign-in pages may stay in the window.
     sign_in: Mutex<SignIn>,
+    /// Whether the entry page is on screen.
+    entry_visit: Mutex<EntryVisit>,
+}
+
+/// One stay on the entry page. Another page in between makes a new visit.
+#[derive(Default)]
+struct EntryVisit {
+    here: bool,
+    count: u64,
+}
+
+impl EntryVisit {
+    fn page_shown(&mut self, on_entry: bool) {
+        self.count += u64::from(on_entry && !self.here);
+        self.here = on_entry;
+    }
+
+    fn current(&self) -> Option<u64> {
+        self.here.then_some(self.count)
+    }
 }
 
 impl ViewerCtx {
@@ -61,6 +81,7 @@ impl ViewerCtx {
             done: AtomicBool::new(false),
             reported_hidden: AtomicBool::new(false),
             sign_in: Mutex::new(SignIn::default()),
+            entry_visit: Mutex::new(EntryVisit::default()),
         }
     }
 
@@ -72,6 +93,24 @@ impl ViewerCtx {
         self.sign_in.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn entry_visit(&self) -> std::sync::MutexGuard<'_, EntryVisit> {
+        self.entry_visit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for the entry page. The daemon asks for a feed as soon as the
+    /// viewer has started, and a failure at once would count toward the
+    /// sign-in notification.
+    fn wait_for_entry(&self) -> Option<u64> {
+        let end = Instant::now() + webview_js::FEED_TIMEOUT;
+        loop {
+            let visit = self.entry_visit().current();
+            if visit.is_some() || Instant::now() >= end || self.done.load(Ordering::SeqCst) {
+                return visit;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
     /// Loads an address the app chose itself. Only such an address may lead to
     /// a company sign-in, so never pass one that a page asked for.
     fn open_own(&self, window: &WebviewWindow, url: Url) {
@@ -81,13 +120,15 @@ impl ViewerCtx {
         let _ = window.navigate(url);
     }
 
-    /// Like `open_own` with Google's sign-in page. For use inside a navigation
-    /// handler, which must return before the next navigation starts.
+    /// Carries out `SignInStep::Restart`: removes the page that asked for it.
+    /// `on_page_shown` then opens Google's sign-in page. On a new thread,
+    /// because the caller is a navigation handler, which must return before
+    /// the next navigation starts.
     fn restart_sign_in(self: &Arc<Self>) {
         let ctx = self.clone();
         thread::spawn(move || {
-            if let (Some(window), Ok(url)) = (ctx.window(), Url::parse(GOOGLE_SIGN_IN_URL)) {
-                ctx.open_own(&window, url);
+            if let (Some(window), Ok(url)) = (ctx.window(), Url::parse("about:blank")) {
+                let _ = window.navigate(url);
             }
         });
     }
@@ -392,6 +433,10 @@ fn run_viewer(
                     let step = decide_page(&ctx_nav.entry_url, url, |url| {
                         ctx_nav.sign_in().navigate(url, Instant::now())
                     });
+                    // Nobody clicked in a hidden fetch, so it opens nothing.
+                    if mode == ViewerMode::Fetch {
+                        return step == SignInStep::Go(NavDecision::InApp);
+                    }
                     let decision = match step {
                         SignInStep::Go(decision) => decision,
                         SignInStep::Restart => {
@@ -418,6 +463,9 @@ fn run_viewer(
                 // on_navigation there); everything else follows the same rules
                 // as a click.
                 .on_new_window(move |url, _features| {
+                    if mode == ViewerMode::Fetch {
+                        return NewWindowResponse::Deny;
+                    }
                     let load_in_main = |url: Url| {
                         if let Some(w) = ctx_new.window() {
                             let _ = w.navigate(url);
@@ -746,12 +794,20 @@ fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, 
 
 /// The window has no address bar, so its title names the host of a company
 /// sign-in page.
-fn on_page_shown(ctx: &ViewerCtx, window: &WebviewWindow, url: &Url) {
-    let at_company = {
+fn on_page_shown(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, url: &Url) {
+    ctx.entry_visit().page_shown(is_entry_origin(&ctx.entry_url, url));
+    let (open_sign_in, at_company) = {
         let mut sign_in = ctx.sign_in();
-        sign_in.page_shown(url, Instant::now());
-        sign_in.at_company()
+        (sign_in.page_shown(url, Instant::now()), sign_in.at_company())
     };
+    if open_sign_in {
+        let (ctx, window) = (ctx.clone(), window.clone());
+        thread::spawn(move || {
+            if let Ok(url) = Url::parse(GOOGLE_SIGN_IN_URL) {
+                ctx.open_own(&window, url);
+            }
+        });
+    }
     let _ = window.set_title(&match url.host_str() {
         Some(host) if at_company => format!("{host} - Hushbox"),
         _ => "Hushbox".into(),
@@ -805,9 +861,20 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
     let ctx = ctx.clone();
     let window = window.clone();
     thread::spawn(move || {
+        // The script runs in whatever page is shown. Only Gmail's own answer
+        // counts: a company sign-in page could make up a feed.
+        let visit = ctx.wait_for_entry();
         let before_cookies = read_feed_cookies(&window, &ctx.feed_url);
         let feed_url = ctx.feed_url.clone();
-        let result = match webview_js::fetch_feed_via_webview(&window, &feed_url) {
+        let fetched = match visit {
+            Some(_) => webview_js::fetch_feed_via_webview(&window, &feed_url),
+            None => Err("not on the entry page".into()),
+        };
+        let still_there = visit.is_some() && ctx.entry_visit().current() == visit;
+        let result = match fetched {
+            _ if !still_there => FeedResult::Error {
+                kind: "not_on_gmail".into(),
+            },
             Ok((status, text)) => match classify_fetched_body(status, &text) {
                 FeedClassification::Feed(_) => FeedResult::Ok { xml: text },
                 FeedClassification::NeedLogin => FeedResult::NeedLogin,
@@ -1015,6 +1082,24 @@ mod tests {
         );
         let other = "https://example.com/doc";
         assert_eq!(decide(&entry, other), NavDecision::External(other.into()));
+    }
+
+    #[test]
+    fn an_entry_visit_ends_with_any_other_page() {
+        let mut visit = EntryVisit::default();
+        assert_eq!(visit.current(), None);
+        visit.page_shown(false);
+        assert_eq!(visit.current(), None);
+        visit.page_shown(true);
+        let first = visit.current();
+        assert!(first.is_some());
+        // Gmail loading itself again is still Gmail.
+        visit.page_shown(true);
+        assert_eq!(visit.current(), first);
+        visit.page_shown(false);
+        assert_eq!(visit.current(), None);
+        visit.page_shown(true);
+        assert!(visit.current().is_some() && visit.current() != first);
     }
 
     #[test]
