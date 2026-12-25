@@ -67,6 +67,8 @@ Download the archive for your system from the [releases page](https://github.com
 
 The two programs must stay in the same folder. In a folder you can write to, Hushbox can update itself; elsewhere (for example `/usr/bin`) it only shows the release page.
 
+A version marked "Pre-release" on the releases page is a beta. Hushbox never offers betas as updates, so you have to download them yourself.
+
 ## Updates
 
 The daemon asks GitHub once a day whether there is a newer release (one request to `api.github.com`, without any account data; GitHub sees your IP address and the Hushbox version). When there is one, you get a notification and a tray item. Nothing is downloaded or installed until you click it. Without a tray, run:
@@ -183,6 +185,14 @@ Both commands should produce no output.
 ## Releasing
 
 A release is built by `.github/workflows/release.yml` when a tag `vX.Y.Z` is pushed. The tag, the workspace version in `Cargo.toml` and `src-tauri/tauri.conf.json` must agree. Running the workflow by hand is a trial: it builds, packages and signs with a throwaway key, and publishes nothing.
+
+The tag publishes a beta, a GitHub pre-release that installed versions are not offered. Once it has proved itself, turn the same files into the regular release, which installed versions then find:
+
+```bash
+gh release edit vX.Y.Z --prerelease=false --latest
+```
+
+A beta that needs a fix gets a new version number.
 
 Before the first release, create the signing key once, on a trusted computer:
 

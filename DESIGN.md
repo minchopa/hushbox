@@ -1,7 +1,7 @@
 # DESIGN.md — Hushbox v2 (순수 Rust 데몬 + WebView 자식 분리)
 
 - **개정일**: 2026-12-24 (현재 코드와 다른 곳 정리), 2026-12-23 (설정 창 추가, 12절), 2026-12-17 (v1 2026-12-16 대체)
-- **상태**: 0.3.0 코드 기준 문서. 2-프로세스 구조를 채택한다.
+- **상태**: 0.4.0 코드 기준 문서. 2-프로세스 구조를 채택한다.
 - **근거**: 단일 Tauri 프로세스는 창 destroy 후에도 174~214MB가 남았다(GTK/Mesa 상주, WebKitNetworkProcess 잔류). 프로세스를 끝내는 것 말고는 이 메모리를 돌려받을 방법이 없다.
 - **표기**: "검증 필요"는 아직 실측하지 않은 가정이다. 데몬 메모리의 25MB와 15MB는 목표이고, 실측값은 11절에 있다.
 
@@ -179,7 +179,7 @@ dist/                         설정 창 페이지(settings.html, settings.css, 
 packaging/linux/hushbox.desktop     Exec=hushbox-daemon --show
 scripts/measure_idle.sh       프로세스 트리 PSS 측정
 .github/workflows/build.yml   Linux 빌드·테스트·의존성 검사, Windows 빌드
-.github/workflows/release.yml 태그 푸시로 서명된 릴리스 게시(수동 실행은 게시 없는 시험)
+.github/workflows/release.yml 태그 푸시로 서명된 베타(GitHub pre-release) 게시(수동 실행은 게시 없는 시험)
 scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서명
 ```
 
@@ -216,11 +216,12 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 
 ### 범위
 - 데몬이 하루 한 번 GitHub의 최신 릴리스를 확인해 알리고, 사용자가 누르면 두 바이너리를 한 쌍으로 바꾸고 재시작한다. 내려받기·교체·재시작은 사용자가 누른 뒤에만 한다.
-- 하지 않는 것: 자동 설치, 권한 상승(sudo/UAC), 프리릴리스 채널, 델타 업데이트, 이전 버전으로 되돌리는 메뉴, x86_64 외 아키텍처, 코드 서명 인증서, 설치 프로그램.
+- 하지 않는 것: 자동 설치, 권한 상승(sudo/UAC), 프리릴리스 채널(베타는 릴리스 페이지에서 직접 받는다), 델타 업데이트, 이전 버전으로 되돌리는 메뉴, x86_64 외 아키텍처, 코드 서명 인증서, 설치 프로그램.
 - 업데이터는 아카이브를 풀지 않는다. 릴리스에 따로 올린 바이너리 원본 2개만 받는다. 그래서 압축 해제 코드와 경로 탈출 문제가 없다.
 
 ### 확인
 - `GET https://api.github.com/repos/minchopa/hushbox/releases/latest`. 토큰·쿠키·Referer를 보내지 않는다. 응답에서는 `tag_name`, `draft`, `prerelease`만 쓰고 내려받을 주소는 상수로 조립한다.
+- 태그를 올리면 먼저 베타(GitHub pre-release)로 공개한다. `releases/latest`는 pre-release를 돌려주지 않으므로 설치된 앱에 제안되지 않는다. 써 보고 괜찮으면 `gh release edit vX.Y.Z --prerelease=false --latest`로 같은 파일을 정식으로 바꾸고, 그때부터 제안된다. 베타를 고치면 버전 번호를 올린다.
 - 시작 2분 뒤 첫 확인, 그 뒤 24시간마다. 시각·ETag·알린 버전은 `<데이터 폴더>/update.json`(0600)에 둔다. 재시작해도 24시간 안에는 다시 묻지 않고, 이미 찾은 새 버전은 파일에서 바로 보여 준다.
 - 실패하면 1시간부터 두 배씩 최대 24시간까지 미루고 로그만 남긴다. 403/429의 한도 헤더를 따른다. 릴리스가 하나도 없는 404는 새 버전 없음으로 본다.
 - `v숫자.숫자.숫자` 태그이고 draft·prerelease가 아니며 현재보다 클 때만 새 버전이다. 앞자리 0(`v01.2.3`)도 거부한다. 릴리스가 철회되면 제안도 거둔다.
