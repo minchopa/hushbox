@@ -1,8 +1,11 @@
 name: release
 
-# A pushed tag vX.Y.Z builds, signs and publishes a release. A manual run is a
-# trial: it goes through the same build and packaging with a throwaway key and
-# has neither the permission nor a step to publish anything.
+# A pushed tag vX.Y.Z builds, signs and publishes a beta: a GitHub pre-release,
+# which installed versions are not offered. After trying it, make it the regular
+# release by hand, with the same files:
+#   gh release edit vX.Y.Z --prerelease=false --latest
+# A manual run is a trial: it goes through the same build and packaging with a
+# throwaway key and has neither the permission nor a step to publish anything.
 on:
   push:
     tags: ['v*']
@@ -125,18 +128,18 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: ./target/debug/examples/verify_release release "$VERSION"
-      # Clients only see releases/latest, which never returns a draft, so a
-      # half-uploaded release is never offered.
-      - name: Upload as a draft, check the upload, then publish
+      # Clients only see releases/latest, which never returns a draft or a
+      # pre-release, so neither a half-uploaded release nor a beta is offered.
+      - name: Upload as a draft, check the upload, then publish as a beta
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          gh release create "$TAG" --draft --verify-tag --generate-notes \
+          gh release create "$TAG" --draft --prerelease --verify-tag --generate-notes \
             --title "Hushbox $VERSION" release/*
           mkdir uploaded
           gh release download "$TAG" --dir uploaded
           ./target/debug/examples/verify_release uploaded "$VERSION"
-          gh release edit "$TAG" --draft=false --latest
+          gh release edit "$TAG" --draft=false --prerelease
