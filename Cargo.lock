@@ -1428,7 +1428,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hushbox-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "roxmltree",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "hushbox-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-manifest",
  "embed-resource",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "hushbox-update"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hushbox-core",
  "libc",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "hushbox-viewer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "gtk",
