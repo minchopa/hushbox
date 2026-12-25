@@ -56,10 +56,6 @@ impl SlotState {
         }
     }
 
-    pub fn is_idle(&self) -> bool {
-        matches!(self, SlotState::Idle)
-    }
-
     /// Drops a queued reopen URL when the session changes underneath a
     /// stopping viewer, so the next spawn cannot open a stale account. A
     /// queued open without a URL names no account and stays queued.
@@ -92,7 +88,6 @@ pub enum SlotEvent {
     FetchTimeout,
     FetchResultDelivered,
     Exited,
-    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +100,6 @@ pub enum SlotAction {
     Send(IpcMessage),
     KillViewer,
     SlotError { kind: String },
-    ExitDaemon,
 }
 
 fn shutdown_msg() -> IpcMessage {
@@ -149,7 +143,6 @@ pub fn transition(
                 url: None,
             }]
         }
-        (S::Idle, E::Quit) => vec![A::ExitDaemon],
         (S::Idle, _) => vec![],
 
         (S::Spawning { account_id, mode }, E::Hello { account_id: hello_id, mode: hello_mode }) => {
@@ -192,7 +185,6 @@ pub fn transition(
                 kind: "spawn_exited".into(),
             }]
         }
-        (S::Spawning { .. }, E::Quit) => vec![A::ExitDaemon],
         (S::Spawning { .. }, _) => vec![],
 
         (S::Fetching { account_id }, E::Hello { account_id: hello_id, mode: ViewerMode::Fetch }) => {
@@ -227,7 +219,6 @@ pub fn transition(
             *state = S::Idle;
             vec![]
         }
-        (S::Fetching { .. }, E::Quit) => vec![A::ExitDaemon],
         (S::Fetching { .. }, _) => vec![],
 
         (S::Visible { account_id }, E::OpenRequest { account_id: new_id, url }) => {
@@ -256,7 +247,6 @@ pub fn transition(
             *state = S::Idle;
             vec![]
         }
-        (S::Visible { .. }, E::Quit) => vec![A::ExitDaemon],
         (S::Visible { .. }, _) => vec![],
 
         (S::Grace { account_id }, E::OpenRequest { account_id: new_id, url }) => {
@@ -294,7 +284,6 @@ pub fn transition(
             *state = S::Idle;
             vec![]
         }
-        (S::Grace { .. }, E::Quit) => vec![A::ExitDaemon],
         (S::Grace { .. }, _) => vec![],
 
         (S::Stopping { account_id, next }, E::Exited) => {
@@ -348,7 +337,6 @@ pub fn transition(
             };
             vec![]
         }
-        (S::Stopping { .. }, E::Quit) => vec![A::ExitDaemon],
         (S::Stopping { .. }, _) => vec![],
     }
 }
@@ -610,17 +598,6 @@ mod tests {
             transition(&mut s, SlotEvent::Exited, 180);
             assert_eq!(s, SlotState::Idle);
         }
-    }
-
-    #[test]
-    fn quit_requests_daemon_exit() {
-        let mut s = SlotState::Visible {
-            account_id: "a".into(),
-        };
-        assert_eq!(
-            transition(&mut s, SlotEvent::Quit, 180),
-            vec![SlotAction::ExitDaemon]
-        );
     }
 
     #[test]

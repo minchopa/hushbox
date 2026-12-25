@@ -37,13 +37,15 @@ fn run() -> Result<String, String> {
     let mut expected = vec![
         format!("hushbox-{version}-{LINUX}.tar.gz"),
         format!("hushbox-{version}-{WINDOWS}.zip"),
+        format!("hushbox-{version}-amd64.deb"),
+        format!("hushbox-{version}-setup.exe"),
     ];
     for target in [LINUX, WINDOWS] {
         expected.extend(Binary::SWAP_ORDER.map(|b| b.asset_name(version, target)));
     }
     expected.sort();
     if !sums.names().eq(expected.iter().map(String::as_str)) {
-        return Err("SHA256SUMS does not list exactly the six release files".into());
+        return Err("SHA256SUMS does not list exactly the eight release files".into());
     }
     for name in &expected {
         if Sha256::digest(read(name)?)[..] != sums.get(name)?[..] {
@@ -52,9 +54,9 @@ fn run() -> Result<String, String> {
     }
     let files = std::fs::read_dir(dir).map_err(|e| e.to_string())?.count();
     if files != expected.len() + 2 {
-        return Err(format!("{files} files in the release directory, expected 8"));
+        return Err(format!("{files} files in the release directory, expected 10"));
     }
-    Ok(format!("release {version}: signature, 8 files and 6 checksums are correct"))
+    Ok(format!("release {version}: signature, 10 files and 8 checksums are correct"))
 }
 
 fn main() {

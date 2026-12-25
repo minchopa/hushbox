@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Acts on the windows of the X display in $DISPLAY.
 x11.py close TITLE   ask that window to close, as its X button does
+x11.py visible TITLE whether a window with that title is on screen
 x11.py shot FILE.png take a picture of the whole display once something is drawn"""
 import ctypes as c
 import sys
@@ -32,7 +33,14 @@ x.XInternAtom.argtypes, x.XInternAtom.restype = [P, c.c_char_p, c.c_int], W
 x.XQueryTree.argtypes = [P, W, P, P, P, P]
 x.XGetWindowProperty.argtypes = [P, W, W, c.c_long, c.c_long, c.c_int, W, P, P, P, P, P]
 x.XSendEvent.argtypes = [P, W, c.c_int, c.c_long, P]
+x.XGetWindowAttributes.argtypes = [P, W, P]
 x.XSync.argtypes = [P, c.c_int]
+
+
+class Attributes(c.Structure):
+    _fields_ = [("place", c.c_int * 5), ("visual", P), ("root", W), ("window_class", c.c_int),
+                ("gravity", c.c_int * 3), ("planes", W * 2), ("save_under", c.c_int), ("colormap", W),
+                ("map_installed", c.c_int), ("map_state", c.c_int), ("pad", c.c_long * 16)]
 
 
 class ClientMessage(c.Structure):
@@ -57,7 +65,11 @@ x.XQueryTree(display, x.XDefaultRootWindow(display), c.byref(root), c.byref(pare
              c.byref(children), c.byref(count))
 found = 0
 for window in children[:count.value]:
-    if title(window) == arg:
+    if title(window) == arg and action == "visible":
+        attributes = Attributes()
+        x.XGetWindowAttributes(display, window, c.byref(attributes))
+        found += attributes.map_state == 2
+    elif title(window) == arg:
         event = ClientMessage(type=33, window=window, message_type=atom(b"WM_PROTOCOLS"), format=32)
         event.data[0] = atom(b"WM_DELETE_WINDOW")
         x.XSendEvent(display, window, 0, 0, c.byref(event))

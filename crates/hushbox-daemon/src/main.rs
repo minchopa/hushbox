@@ -17,6 +17,7 @@ mod viewer;
 use hushbox_core::config::{wait_secs, Config};
 use hushbox_core::cookie::{CookieEntry, SecretString};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
+use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
 use hushbox_core::settings::MAX_GRACE_SECS;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
@@ -34,6 +35,8 @@ use tray::{AccountUi, SharedUiState, TrayCommand, TrayCommandSender, TrayHandle,
 
 /// How long a click on a not yet confirmed account stays valid.
 const QUEUED_OPEN_SECS: u64 = 30;
+/// Most drafts that wait for a starting viewer.
+const MAX_WAITING_DRAFTS: usize = 10;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -48,9 +51,11 @@ struct Args {
     update: bool,
     /// Open the settings window, in the running daemon if there is one.
     settings: bool,
+    /// A `mailto:` link: open a draft instead of the inbox.
+    mailto: Option<String>,
 }
 
-const USAGE: &str = "usage: hushbox-daemon [--show] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N]";
+const USAGE: &str = "usage: hushbox-daemon [--show] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N] [mailto:LINK]";
 
 #[derive(Debug)]
 enum Command {
@@ -91,8 +96,18 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--help" | "-h" => return Ok(Command::Print(USAGE.into())),
             "--version" => return Ok(Command::Print(version_line())),
+            link if args.mailto.is_none() && mailto::is_mailto(link) => {
+                args.mailto = Some(arg);
+            }
             _ => return Err(format!("unknown option (argument {})", index + 1)),
         }
+    }
+    // The link comes from another program. Next to it stand only the options of
+    // our own launchers, so a badly quoted link cannot add one that acts.
+    if args.mailto.is_some()
+        && (args.update || args.settings || args.show_account.is_some() || args.after_update.is_some())
+    {
+        return Err("a mailto link cannot be combined with this option".into());
     }
     if let Some(text) = grace {
         let secs: Option<u64> = text.parse().ok();
@@ -347,7 +362,6 @@ fn slot_event_label(ev: &SlotEvent) -> &'static str {
         SlotEvent::FetchTimeout => "fetch_timeout",
         SlotEvent::FetchResultDelivered => "fetch_result",
         SlotEvent::Exited => "exited",
-        SlotEvent::Quit => "quit",
     }
 }
 
@@ -374,6 +388,11 @@ struct Daemon {
     /// Last logged discovery summary (logged again only when it changes).
     /// Account of the latest open request; empty for a plain open.
     last_named_open: String,
+    /// The user asked for the main window while a viewer was starting or
+    /// stopping. Without that, a viewer started for a draft keeps it hidden.
+    main_wanted: bool,
+    /// Draft addresses for the viewer that is starting.
+    drafts: Vec<String>,
     /// Named open waiting for a poll to confirm the account, and its limit.
     queued_open: Option<(String, Instant)>,
     last_discovery: String,
@@ -421,7 +440,11 @@ async fn run(args: Args) -> Result<(), String> {
     let listener = if args.after_update.is_some() {
         ipc::bind_listener_waiting(&paths.socket_path, update::REBIND_WAIT).await?
     } else {
-        match ipc::bind_listener(&paths.socket_path, args.show_account.clone()).await? {
+        let request = match &args.mailto {
+            Some(link) => IpcMessage::ComposeRequest { mailto: link.clone() },
+            None => IpcMessage::Show { account_id: args.show_account.clone(), url: None },
+        };
+        match ipc::bind_listener(&paths.socket_path, request).await? {
             ipc::BindResult::ExistingInstance => {
                 println!("[daemon] existing_instance_show_sent");
                 return Ok(());
@@ -530,6 +553,8 @@ async fn run(args: Args) -> Result<(), String> {
         pending_fetch_epoch: None,
         pending_fallback: None,
         last_named_open: String::new(),
+        main_wanted: false,
+        drafts: Vec::new(),
         queued_open: None,
         last_discovery: String::new(),
         _mock_server: mock_server,
@@ -560,7 +585,9 @@ async fn run(args: Args) -> Result<(), String> {
         println!("[daemon] update_commit from={from} to={}", update::current_version());
     }
 
-    if args.show {
+    if let Some(link) = &args.mailto {
+        daemon.compose(link).await;
+    } else if args.show {
         daemon.open_account("").await;
     }
     if args.settings {
@@ -652,11 +679,57 @@ impl Daemon {
                 }
             }
         };
+        self.main_wanted = true;
         self.dispatch_slot_event(SlotEvent::OpenRequest {
             account_id: SESSION_PROFILE_ID.to_string(),
             url,
         })
         .await;
+        if matches!(self.slot, SlotState::Idle | SlotState::Visible { .. }) {
+            self.main_wanted = false;
+        }
+    }
+
+    /// Opens a draft for a `mailto` link in a window of its own, in the first
+    /// account like a plain open. The main window stays as it is: hidden, or
+    /// on the page the user is reading.
+    async fn compose(&mut self, link: &str) {
+        let url = match &self._mock_server {
+            Some(server) => mailto::compose_url_at(&format!("{}/compose", server.session_base()), link),
+            None => mailto::compose_url(link),
+        };
+        let Some(url) = url else {
+            println!("[daemon] compose_refused");
+            notify::notify_mail_link_refused();
+            return;
+        };
+        if self.drafts.len() >= MAX_WAITING_DRAFTS {
+            println!("[daemon] compose_refused reason=too_many");
+            return;
+        }
+        println!("[daemon] compose");
+        self.drafts.push(url);
+        match self.slot {
+            // A draft window counts as an open window. Said here already, so
+            // the grace period cannot end before the viewer reports it.
+            SlotState::Visible { .. } | SlotState::Grace { .. } => {
+                self.dispatch_slot_event(SlotEvent::Shown).await;
+                self.send_drafts().await;
+            }
+            _ => {
+                self.dispatch_slot_event(SlotEvent::OpenRequest {
+                    account_id: SESSION_PROFILE_ID.to_string(),
+                    url: None,
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn send_drafts(&mut self) {
+        for url in std::mem::take(&mut self.drafts) {
+            self.send_to_viewer(IpcMessage::Compose { url }).await;
+        }
     }
 
     fn queue_named_open(&mut self) {
@@ -814,11 +887,15 @@ impl Daemon {
                             queue.push_back(SlotEvent::Exited);
                             continue;
                         }
+                        let hidden = mode == ViewerMode::View
+                            && !std::mem::take(&mut self.main_wanted)
+                            && !self.drafts.is_empty();
                         match viewer::spawn_viewer(
                             &self.auth,
                             &account_id,
                             mode,
                             url.as_deref(),
+                            hidden,
                             mock_base.as_deref(),
                         )
                         .await
@@ -850,14 +927,13 @@ impl Daemon {
                         println!("[daemon] slot_error={kind}");
                         notify::notify_viewer_error(self.cmd_tx.clone());
                     }
-                    SlotAction::ExitDaemon => {
-                        self.quitting = true;
-                    }
                 }
             }
             self.sync_deadlines(Instant::now());
             self.mark_dirty();
             if matches!(self.slot, SlotState::Idle) {
+                // The viewer they waited for did not start; that was reported.
+                self.drafts.clear();
                 if let Some(id) = self.pending_fallback.take() {
                     queue.push_back(SlotEvent::FallbackNeeded { account_id: id });
                 }
@@ -1128,6 +1204,7 @@ impl Daemon {
             }
             ipc::IpcEvent::UpdateRequest => self.request_update().await,
             ipc::IpcEvent::SettingsRequest => self.open_settings().await,
+            ipc::IpcEvent::ComposeRequest { mailto } => self.compose(&mailto).await,
             ipc::IpcEvent::ViewerHello { conn_id, mode: ViewerMode::Settings, out, .. } => {
                 self.settings_hello(conn_id, out).await;
             }
@@ -1170,6 +1247,12 @@ impl Daemon {
                 println!("[daemon] viewer_hello account={account_id} mode={mode:?}");
                 self.dispatch_slot_event(SlotEvent::Hello { account_id, mode })
                     .await;
+                if mode == ViewerMode::View {
+                    if std::mem::take(&mut self.main_wanted) {
+                        self.send_to_viewer(IpcMessage::Show { account_id: None, url: None }).await;
+                    }
+                    self.send_drafts().await;
+                }
             }
             ipc::IpcEvent::ViewerMessage { conn_id, msg } => {
                 let current = self.viewer.as_ref().and_then(|v| v.conn_id) == Some(conn_id);
@@ -1415,6 +1498,25 @@ mod tests {
         }
         for line in ["--version", "--mock --version", "--help", "-h"] {
             assert!(matches!(parse(line), Ok(Command::Print(_))), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_mailto_link_adds_no_option() {
+        let args = run("--show mailto:a@example.invalid?subject=x");
+        assert_eq!(args.mailto.as_deref(), Some("mailto:a@example.invalid?subject=x"));
+        assert!(run("--mock MAILTO:a@example.invalid").mailto.is_some());
+        for line in [
+            "mailto:a --update",
+            "mailto:a --settings",
+            "--account a@example.invalid mailto:a",
+            "--after-update 0.3.0 mailto:a",
+            "mailto:a mailto:b",
+            "a@example.invalid",
+            "https://example.com/",
+        ] {
+            let error = parse(line).unwrap_err();
+            assert!(!error.contains("example.invalid"), "{error}");
         }
     }
 
