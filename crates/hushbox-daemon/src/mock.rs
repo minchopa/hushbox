@@ -69,6 +69,10 @@ impl Drop for MockFeedServer {
 }
 
 fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) {
+    // On Windows an accepted socket is non-blocking like its listener. Reading
+    // would then end before the request arrives, and closing the connection
+    // with the request unread resets it.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 8192];
     let mut req = Vec::new();
@@ -176,4 +180,31 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_a_request_that_comes_late() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // What Windows does by itself, because the server's listener is
+        // non-blocking.
+        stream.set_nonblocking(true).unwrap();
+        let state = Arc::new(Mutex::new(MockState { accounts: Vec::new(), counts: HashMap::new() }));
+        let server = thread::spawn(move || handle_conn(stream, port, &state));
+        // The request comes late and in two parts.
+        for part in ["GET /mock/session/entry HTTP/1.1\r\n", "Host: x\r\n\r\n"] {
+            thread::sleep(Duration::from_millis(100));
+            client.write_all(part.as_bytes()).unwrap();
+        }
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        server.join().unwrap();
+    }
 }
