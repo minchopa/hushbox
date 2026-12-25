@@ -347,7 +347,6 @@ fn slot_event_label(ev: &SlotEvent) -> &'static str {
         SlotEvent::FetchTimeout => "fetch_timeout",
         SlotEvent::FetchResultDelivered => "fetch_result",
         SlotEvent::Exited => "exited",
-        SlotEvent::Quit => "quit",
     }
 }
 
@@ -849,9 +848,6 @@ impl Daemon {
                     SlotAction::SlotError { kind } => {
                         println!("[daemon] slot_error={kind}");
                         notify::notify_viewer_error(self.cmd_tx.clone());
-                    }
-                    SlotAction::ExitDaemon => {
-                        self.quitting = true;
                     }
                 }
             }
