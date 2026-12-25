@@ -9,7 +9,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
 - System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
-- Safe external links: only Google/Gmail pages stay in the app; other links are validated and opened in the system browser.
+- Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.
 - Update notice with one-click install: signed releases from GitHub, both programs replaced together, automatic return to the previous version if the new one does not start.
 - Settings window: the running version, a check for updates, the daily check, notifications, start at login (Windows) and the grace period. Changes are saved at once and need no restart.
 - Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
@@ -19,7 +19,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 ```text
 crates/hushbox-core     Shared types and logic with no GUI dependencies:
                         IPC framing, Atom parser, new-mail tracking, config,
-                        paths, cookie types, navigation rules.
+                        paths, cookie types, navigation and sign-in rules.
 crates/hushbox-daemon   Resident pure-Rust daemon: system tray, notifications,
                         Atom polling, account/settings state, IPC server, viewer
                         lifecycle, and an in-memory cookie jar. It never links
@@ -48,11 +48,15 @@ The settings window is a second viewer process with its own WebView profile (`pr
 - The daemon keeps cookies in memory only, wraps secret values to avoid accidental debug output, and does not log cookies, tokens, or feed contents.
 - Remote pages cannot invoke Tauri commands or change settings. The Gmail process registers no commands, its capability has no permissions, and no capability has `remote.urls`. The settings commands are granted only to the bundled page in the settings window, which cannot navigate anywhere else. The daemon accepts settings messages only from the process it started for that window, with that process's own token, and checks every value itself.
 - Release builds reject mock endpoint overrides; debug builds allow only loopback HTTP(S) mock endpoints. The daemon's `--mock` and `--mock-nocookies` flags are diagnostics used by CI: they start a loopback mock feed with fake accounts and never touch real cookies.
-- Only HTTPS pages on an explicit list of Google hosts stay in the app. External URLs are validated before being handed to the OS browser; unsupported schemes and control characters are rejected.
+- Only HTTPS pages on an explicit list of Google hosts stay in the app, with one exception: company sign-in (SAML or OIDC single sign-on) for Google Workspace. It opens only when a sign-in that the app itself started is sent on by Google with a sign-in request. HTTPS pages on any host then stay in the app, and the window title shows the host, until Gmail opens or 15 minutes pass. Links in a mail, popups and plain HTTP never use it. Details are in [docs/SECURITY.md](docs/SECURITY.md) (Korean). External URLs are validated before being handed to the OS browser; unsupported schemes and control characters are rejected.
 - Pages cannot open extra app windows: a popup to an allowed Google page loads in the main window, and any other popup follows the same rules as a link click.
 - Downloads are saved to the Downloads folder without a prompt. File names are cleaned (no path separators, colons, reserved device names, or control characters), and an existing file is never overwritten: `name (1).ext` is used instead.
 - Sign-in happens inside the app's WebView, and the daemon reuses that session's cookies to read the Gmail Atom feed. Google may treat sign-in from an embedded WebView differently from a regular browser, for example with extra security prompts.
 - Known limitation: the WebView (WebKitGTK on Linux, WebView2 on Windows) stores session cookies inside the profile directory. Protection is limited to that per-user directory, which is the same level as an ordinary OS browser. It does not protect against a malicious process running as the same user. Keyring-backed cookie storage is not currently included.
+
+## Reporting a vulnerability
+
+Please report security problems privately through [GitHub's private vulnerability reporting](https://github.com/minchopa/hushbox/security/advisories/new), not in a public issue. Leave out cookies, tokens and mail contents.
 
 ## Installing a release
 

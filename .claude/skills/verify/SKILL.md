@@ -34,11 +34,12 @@ ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'
 ```bash
 .claude/skills/verify/smoke.sh          # release 데몬: 실행, 메모리, 이상한 IPC 입력, 강제 종료, 잘못된 설정
 .claude/skills/verify/windows.sh        # debug 창: 열기, 닫기, 메모리 회수, 강제 종료, 설정 창
+.claude/skills/verify/signin.py         # release 창: 가짜 Google과 가짜 회사 로그인, 메일 링크로 악용
 ```
 
 - `FAIL`이 하나라도 있으면 원인을 찾아 보고한다.
 - `windows.sh`가 마지막에 알려 주는 임시 폴더의 그림을 직접 열어 본다. 오류 화면이 뜨거나 글자가 깨져도 스크립트는 통과한다. 본 뒤 지운다.
-- `Xvnc`나 `python3-gi`가 없으면 `windows.sh`는 돌지 않는다. 실제 화면으로 대신하지 말고 "확인하지 못함"에 적는다.
+- `Xvnc`나 `python3-gi`가 없으면 `windows.sh`는, `Xvnc`나 `bwrap`이 없으면 `signin.py`는 돌지 않는다. 실제 화면으로 대신하지 말고 "확인하지 못함"에 적는다.
 
 ## 3. 바꾼 곳을 직접 망가뜨리기
 스크립트는 늘 같은 것만 본다. 이번에 바꾼 동작마다 아래에서 맞는 것을 골라 하나 이상 새로 해 본다. 스크립트의 격리 방법(임시 폴더, `--mock`)을 그대로 쓴다.

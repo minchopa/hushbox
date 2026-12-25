@@ -14,6 +14,7 @@ use hushbox_core::ipc::{
 use hushbox_core::navigation::{decide_navigation, NavDecision};
 use hushbox_core::paths::AppPaths;
 use hushbox_core::service::{is_loopback_http_url, resolve_viewer_endpoints};
+use hushbox_core::sign_in::{is_sign_in_request, SignIn, SignInStep, GOOGLE_SIGN_IN_URL};
 use ipc_client::IpcClient;
 use std::io::Read;
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ struct ViewerCtx {
     done: AtomicBool,
     /// The window state last reported to the daemon (true = hidden).
     reported_hidden: AtomicBool,
+    /// Decides when company sign-in pages may stay in the window.
+    sign_in: Mutex<SignIn>,
 }
 
 impl ViewerCtx {
@@ -57,11 +60,36 @@ impl ViewerCtx {
             shutting_down: AtomicBool::new(false),
             done: AtomicBool::new(false),
             reported_hidden: AtomicBool::new(false),
+            sign_in: Mutex::new(SignIn::default()),
         }
     }
 
     fn window(&self) -> Option<WebviewWindow> {
         self.window.lock().ok().and_then(|w| w.clone())
+    }
+
+    fn sign_in(&self) -> std::sync::MutexGuard<'_, SignIn> {
+        self.sign_in.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Loads an address the app chose itself. Only such an address may lead to
+    /// a company sign-in, so never pass one that a page asked for.
+    fn open_own(&self, window: &WebviewWindow, url: Url) {
+        if self.mode == ViewerMode::View {
+            self.sign_in().app_opens(Instant::now());
+        }
+        let _ = window.navigate(url);
+    }
+
+    /// Like `open_own` with Google's sign-in page. For use inside a navigation
+    /// handler, which must return before the next navigation starts.
+    fn restart_sign_in(self: &Arc<Self>) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            if let (Some(window), Ok(url)) = (ctx.window(), Url::parse(GOOGLE_SIGN_IN_URL)) {
+                ctx.open_own(&window, url);
+            }
+        });
     }
 }
 
@@ -163,12 +191,12 @@ fn initial_navigation_url(entry_url: &str, requested: Option<&str>) -> Result<Ur
 
 /// Where a page or a popup of the viewer goes. The loopback mock server that a
 /// debug build was started with stays in the app although it is plain HTTP;
-/// the real entry page has no such exception.
-fn decide_page(entry_url: &str, url: &Url) -> NavDecision {
+/// the real entry page has no such exception. `decide` rules on the rest.
+fn decide_page(entry_url: &str, url: &Url, decide: impl FnOnce(&Url) -> SignInStep) -> SignInStep {
     if is_loopback_http_url(entry_url) && is_entry_origin(entry_url, url) {
-        return NavDecision::InApp;
+        return SignInStep::Go(NavDecision::InApp);
     }
-    decide_navigation(url.as_str())
+    decide(url)
 }
 
 /// Tauri (tao) sets only the window's small icon (ICON_SMALL). Without an
@@ -350,9 +378,28 @@ fn run_viewer(
             let ctx_page = ctx.clone();
             let ctx_new = ctx.clone();
             let ctx_nav = ctx.clone();
+            let app_nav = app_handle.clone();
             builder = builder
                 .on_navigation(move |url| {
-                    match decide_page(&ctx_nav.entry_url, url) {
+                    // A hidden fetch must not open the browser when Google
+                    // sends it straight on to a company.
+                    if mode == ViewerMode::Fetch && is_sign_in_request(url) {
+                        if !ctx_nav.fetch_once.swap(true, Ordering::SeqCst) {
+                            report_need_login(ctx_nav.clone(), app_nav.clone());
+                        }
+                        return false;
+                    }
+                    let step = decide_page(&ctx_nav.entry_url, url, |url| {
+                        ctx_nav.sign_in().navigate(url, Instant::now())
+                    });
+                    let decision = match step {
+                        SignInStep::Go(decision) => decision,
+                        SignInStep::Restart => {
+                            ctx_nav.restart_sign_in();
+                            return false;
+                        }
+                    };
+                    match decision {
                         NavDecision::InApp => true,
                         NavDecision::OpenExtracted(target) => {
                             open_ext::open_external(&target);
@@ -376,7 +423,17 @@ fn run_viewer(
                             let _ = w.navigate(url);
                         }
                     };
-                    match decide_page(&ctx_new.entry_url, &url) {
+                    let step = decide_page(&ctx_new.entry_url, &url, |url| {
+                        ctx_new.sign_in().popup(url, Instant::now())
+                    });
+                    let decision = match step {
+                        SignInStep::Go(decision) => decision,
+                        SignInStep::Restart => {
+                            ctx_new.restart_sign_in();
+                            return NewWindowResponse::Deny;
+                        }
+                    };
+                    match decision {
                         NavDecision::InApp if matches!(url.scheme(), "https" | "http") => {
                             load_in_main(url);
                         }
@@ -401,8 +458,9 @@ fn run_viewer(
                     }
                     true
                 })
-                .on_page_load(move |window, payload| {
-                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                .on_page_load(move |window, payload| match payload.event() {
+                    PageLoadEvent::Started => on_page_shown(&ctx_page, &window, payload.url()),
+                    PageLoadEvent::Finished => {
                         on_page_finished(ctx_page.clone(), window, payload.url().clone());
                     }
                 });
@@ -469,7 +527,7 @@ fn run_viewer(
                 });
             }
 
-            let _ = window.navigate(Url::parse(&ctx.initial_url).unwrap());
+            ctx.open_own(&window, Url::parse(&ctx.initial_url).unwrap());
             Ok(())
         })
         .build(app_context())
@@ -686,6 +744,20 @@ fn send_cookie_sync(window: &WebviewWindow, client: &IpcClient, feed_url: &str, 
     }
 }
 
+/// The window has no address bar, so its title names the host of a company
+/// sign-in page.
+fn on_page_shown(ctx: &ViewerCtx, window: &WebviewWindow, url: &Url) {
+    let at_company = {
+        let mut sign_in = ctx.sign_in();
+        sign_in.page_shown(url, Instant::now());
+        sign_in.at_company()
+    };
+    let _ = window.set_title(&match url.host_str() {
+        Some(host) if at_company => format!("{host} - Hushbox"),
+        _ => "Hushbox".into(),
+    });
+}
+
 fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
     if url.scheme() == "about" {
         return;
@@ -706,23 +778,27 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
                 return;
             }
             if !on_entry {
-                // Off the main thread: this runs inside the page-load handler.
-                let app = window.app_handle().clone();
-                thread::spawn(move || {
-                    let _ = ctx.client.send(&IpcMessage::FeedResult {
-                        result: FeedResult::NeedLogin,
-                    });
-                    ctx.fetch_result_sent.store(true, Ordering::SeqCst);
-                    let _ = ctx.client.send(&IpcMessage::Exiting {
-                        reason: "need_login".into(),
-                    });
-                    finish_viewer(&ctx, &app);
-                });
+                report_need_login(ctx, window.app_handle().clone());
             } else {
                 spawn_feed_fetch(&ctx, &window, true);
             }
         }
     }
+}
+
+/// Ends a fetch viewer that met a sign-in. Works off the main thread, because
+/// the callers are WebView handlers.
+fn report_need_login(ctx: Arc<ViewerCtx>, app: AppHandle) {
+    thread::spawn(move || {
+        let _ = ctx.client.send(&IpcMessage::FeedResult {
+            result: FeedResult::NeedLogin,
+        });
+        ctx.fetch_result_sent.store(true, Ordering::SeqCst);
+        let _ = ctx.client.send(&IpcMessage::Exiting {
+            reason: "need_login".into(),
+        });
+        finish_viewer(&ctx, &app);
+    });
 }
 
 fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bool) {
@@ -793,7 +869,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 match decide_navigation(&target) {
                     NavDecision::InApp => {
                         if let Ok(u) = Url::parse(&target) {
-                            let _ = window.navigate(u);
+                            ctx.open_own(&window, u);
                         }
                     }
                     NavDecision::OpenExtracted(t) | NavDecision::External(t) => {
@@ -870,12 +946,20 @@ fn finish_viewer(ctx: &ViewerCtx, app: &AppHandle) {
     app.exit(0);
 }
 
-#[allow(dead_code)]
-fn _unused(_: Instant) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A click on a page while nobody is signing in.
+    fn decide_page(entry_url: &str, url: &Url) -> NavDecision {
+        let step = super::decide_page(entry_url, url, |url| {
+            SignIn::default().navigate(url, Instant::now())
+        });
+        match step {
+            SignInStep::Go(decision) => decision,
+            SignInStep::Restart => panic!("restarted for {url}"),
+        }
+    }
 
     #[test]
     fn initial_navigation_uses_the_selected_account_url_only() {
