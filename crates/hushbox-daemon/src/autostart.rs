@@ -1,16 +1,20 @@
 //! Start at login. On Windows this is the `Hushbox` value under the user's
 //! Run key; the registry is the only place that holds it, so the settings
-//! screen and Task Manager cannot disagree. Not supported elsewhere yet.
+//! screen and Task Manager cannot disagree. On Linux it is the user's XDG
+//! autostart entry, which desktop settings read and change as well.
 
 use hushbox_core::settings::AutostartState;
 
 #[cfg(windows)]
 pub use win::Autostart;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use xdg::Autostart;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Autostart;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Autostart {
     pub fn new(_daemon: std::path::PathBuf) -> Self {
         Self
@@ -22,6 +26,158 @@ impl Autostart {
 
     pub fn set(&self, _on: bool) -> Result<(), String> {
         Err("start at login is not supported on this system".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod xdg {
+    use super::AutostartState;
+    use hushbox_core::paths::AppPaths;
+    use std::path::{Path, PathBuf};
+
+    pub struct Autostart {
+        daemon: PathBuf,
+        /// `None`: the user's config folder is unknown.
+        entry: Option<PathBuf>,
+    }
+
+    /// The program as one quoted argument of an `Exec` key. The file format
+    /// takes one level of backslashes away and the quotes another one.
+    fn exec_value(program: &Path) -> Result<String, String> {
+        let text = program.to_str().ok_or("the program folder has a name that is not valid text")?;
+        if text.chars().any(char::is_control) {
+            return Err("the program folder has a control character in its name".into());
+        }
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '\\' => out.push_str(r"\\\\"),
+                '"' | '`' | '$' => {
+                    out.push_str(r"\\");
+                    out.push(c);
+                }
+                '%' => out.push_str("%%"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        Ok(out)
+    }
+
+    /// The value of a key in the main group of a desktop file.
+    fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        text.lines()
+            .skip_while(|line| line.trim() != "[Desktop Entry]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .map(|(_, value)| value.trim())
+    }
+
+    impl Autostart {
+        pub fn new(daemon: PathBuf) -> Self {
+            // In a test run this is a folder inside HUSHBOX_TEST_DIR.
+            let config = AppPaths::from_env().ok().and_then(|p| Some(p.config_dir.parent()?.to_path_buf()));
+            Self { daemon, entry: config.map(|dir| dir.join("autostart/hushbox.desktop")) }
+        }
+
+        pub fn state(&self) -> AutostartState {
+            let Some(entry) = &self.entry else {
+                return AutostartState::Unsupported;
+            };
+            let Ok(text) = std::fs::read_to_string(entry) else {
+                return AutostartState::Off;
+            };
+            // Desktop settings switch an entry off with one of these.
+            if value(&text, "Hidden") == Some("true")
+                || value(&text, "X-GNOME-Autostart-enabled") == Some("false")
+            {
+                return AutostartState::Off;
+            }
+            match (value(&text, "Exec"), exec_value(&self.daemon)) {
+                (None, _) => AutostartState::Off,
+                (Some(found), Ok(ours)) if found == ours => AutostartState::On,
+                _ => AutostartState::OtherPath,
+            }
+        }
+
+        pub fn set(&self, on: bool) -> Result<(), String> {
+            let entry = self.entry.as_ref().ok_or("the config folder is unknown")?;
+            if !on {
+                return match std::fs::remove_file(entry) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("autostart entry: {e}")),
+                    _ => Ok(()),
+                };
+            }
+            if self.state() == AutostartState::On {
+                return Ok(());
+            }
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName=Hushbox\nExec={}\nIcon=hushbox\nTerminal=false\n",
+                exec_value(&self.daemon)?
+            );
+            // Renamed into place, so a login never finds half a file.
+            let part = entry.with_extension("desktop.part");
+            let write = || {
+                std::fs::create_dir_all(entry.parent().unwrap_or(Path::new("/")))?;
+                std::fs::write(&part, text)?;
+                std::fs::rename(&part, entry)
+            };
+            write().map_err(|e: std::io::Error| {
+                let _ = std::fs::remove_file(&part);
+                format!("autostart entry: {e}")
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn entry_round_trip() {
+            let dir = std::env::temp_dir().join(format!("hbx-autostart-{}", std::process::id()));
+            let entry = dir.join("autostart/hushbox.desktop");
+            let at = |daemon: &str| Autostart { daemon: daemon.into(), entry: Some(entry.clone()) };
+            let (here, moved) = (at("/home/한글 폴더/hushbox-daemon"), at("/opt/hushbox-daemon"));
+            assert_eq!(here.state(), AutostartState::Off);
+            here.set(false).unwrap();
+
+            here.set(true).unwrap();
+            assert_eq!(here.state(), AutostartState::On);
+            assert_eq!(moved.state(), AutostartState::OtherPath);
+            let text = std::fs::read_to_string(&entry).unwrap();
+            assert!(text.contains("\nExec=\"/home/한글 폴더/hushbox-daemon\"\n"), "{text}");
+
+            // Switched off in the desktop's settings, then on again here.
+            for off in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+                std::fs::write(&entry, format!("{text}{off}\n")).unwrap();
+                assert_eq!(here.state(), AutostartState::Off, "{off}");
+                here.set(true).unwrap();
+                assert_eq!(here.state(), AutostartState::On);
+            }
+            // A key of another group does not count.
+            std::fs::write(&entry, format!("{text}[Other]\nHidden=true\n")).unwrap();
+            assert_eq!(here.state(), AutostartState::On);
+            std::fs::write(&entry, "junk").unwrap();
+            assert_eq!(here.state(), AutostartState::Off);
+
+            moved.set(true).unwrap();
+            assert_eq!(moved.state(), AutostartState::On);
+            moved.set(false).unwrap();
+            assert!(!entry.exists());
+            assert_eq!(std::fs::read_dir(entry.parent().unwrap()).unwrap().count(), 0);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn special_characters_are_quoted() {
+            let quoted = |p: &str| exec_value(Path::new(p));
+            assert_eq!(quoted("/a b/c").unwrap(), r#""/a b/c""#);
+            assert_eq!(quoted(r#"/a"$`%\b"#).unwrap(), r#""/a\\"\\$\\`%%\\\\b""#);
+            assert!(quoted("/a\nExec=evil").is_err());
+        }
     }
 }
 

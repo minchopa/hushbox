@@ -145,7 +145,8 @@ client(두 번째 실행) → daemon
 - **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 메일 호스트라도 기본 브라우저로 연다. 예외는 debug 빌드가 쓰는 loopback 모의 서버의 페이지뿐이고, scheme·host·port가 모두 같아야 한다. `google.com/url?q=`는 `q`를 꺼내 외부로.
 - **회사 로그인(SAML·OIDC)**: 허용 목록의 예외다. `sign_in.rs`의 상태 기계가 정한다. 상태는 믿지 않음(기본), 시작함(앱이 주소를 열었고 아직 페이지가 뜨지 않음, 60초), 메일 위에서 시작함(같지만 믿지 않는 페이지가 아직 떠 있음, 60초), Google 로그인, 회사 로그인(15분)이다. 앱이 직접 연 주소에서 이어진 상태에서 로그인 요청 주소로 갈 때만 회사 로그인이 되고, 이때 HTTPS는 모두 앱 안에서 연다. 상태를 되돌리는 것은 실제로 뜬 페이지(`PageLoadEvent::Started`)다. Linux의 탐색 콜백은 iframe에도 불려서 기준으로 쓸 수 없다. Gmail에서 시작했거나 메일 위에서 시작한 로그인은 `about:blank`로 이전 페이지를 없앤 뒤 고정된 계정 추가 주소로 다시 연다. 폴백 조회는 예외를 쓰지 않고, 회사로 넘어가면 로그인 필요로 처리하며, 새 창과 바깥 브라우저는 언제나 열지 않는다. 열리고 닫히는 조건은 [docs/SECURITY.md](docs/SECURITY.md)에 있다.
 - **첫 화면 판정**: 로드가 끝난 페이지는 첫 화면과 scheme·host·port가 모두 같을 때만 메일 화면으로 보고 `Ready`를 보낸다. 폴백 조회에서 다르면 로그인 필요로 처리한다. 열린 창에서 피드를 읽을 때(`FetchFeed`)는 시작부터 끝까지 첫 화면 출처에 머물렀을 때만 결과를 쓰고, 아니면 `not_on_gmail` 오류로 보낸다.
-- **새 창**: 별도 창은 열지 않는다. 기본 팝업 창에는 내비게이션·다운로드 처리기가 붙지 않기 때문이다. 앱 안 대상은 메인 창에서 열고, 그 외는 링크 클릭과 같은 규칙(외부 브라우저 또는 거부)을 따른다.
+- **새 창**: 페이지는 별도 창을 열지 못한다. 기본 팝업 창에는 내비게이션·다운로드 처리기가 붙지 않기 때문이다. 앱 안 대상은 메인 창에서 열고, 그 외는 링크 클릭과 같은 규칙(외부 브라우저 또는 거부)을 따른다.
+- **메일 링크(`mailto:`)**: `hushbox-daemon mailto:...`이 `ComposeRequest`로 데몬에 넘기고, 데몬이 검사한 Gmail 작성 주소를 `Compose`로 viewer에 보낸다. viewer는 초안마다 창을 하나 연다(최대 10개). 메인 창은 숨은 채로 두거나 보던 화면 그대로 둔다. 초안 창이 화면에 있으면 viewer는 보이는 상태다. 마지막 창이 닫히면 유예가 시작된다. 로그인이 필요하면 초안 창을 닫고 메인 창에서 로그인한 뒤 한 번만 다시 연다.
 - **첨부**: 다운로드는 기본 다운로드 폴더. 파일 이름에서 경로 구분자, `:`, 예약 장치 이름, 제어문자를 거르고, 같은 이름이 있으면 `이름 (1).확장자`로 저장해 덮어쓰지 않는다. 업로드는 네이티브 선택기. `dragDropEnabled=false`.
 - **단축키**: Gmail 단축키는 건드리지 않는다. 창의 X 버튼은 숨김이다. 앱이 직접 처리하는 단축키는 Linux에만 있다: `Ctrl+R` 새로고침, `Ctrl+±/0` 확대, `Ctrl+W` 숨김(`Ctrl+X`는 잘라내기 그대로), `Ctrl+Q` 데몬에 종료 요청.
 - **Wayland**: 기본 실행은 그대로 두고 앱이 `WEBKIT_DISABLE_DMABUF_RENDERER`를 정하지 않는다. 이 값을 1로 두면 활성 메모리가 약 35MB 차이 난다.
@@ -165,7 +166,7 @@ crates/hushbox-daemon/
   src/mock.rs                 `--mock`용 loopback 모의 피드 서버
   src/tray/{mod,linux,windows}.rs
   src/settings.rs             설정 창 프로세스의 실행·종료, 설정 변경 적용
-  src/autostart.rs            로그인할 때 시작(Windows Run 값)
+  src/autostart.rs            로그인할 때 시작(Windows Run 값, Linux autostart 파일)
   src/update.rs               업데이터 연결: 확인 시점, 트레이·알림, 새 데몬에 넘기는 순서
 crates/hushbox-update/          GUI 의존 0: 버전 비교, 릴리스 확인, 서명·체크섬 검증, 두 파일 교체·롤백·복구(11절)
 src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
@@ -176,7 +177,9 @@ src-tauri/                    hushbox-viewer (Tauri v2 WebView 호스트)
   src/webview_js.rs           WebView 스크립트 결과 해석
   capabilities/{default,settings}.json, inject/gmail.js
 dist/                         설정 창 페이지(settings.html, settings.css, settings.js)
-packaging/linux/hushbox.desktop     Exec=hushbox-daemon --show
+packaging/linux/              메뉴 항목(mailto 처리기 포함), 사용자용 install.sh
+packaging/windows/hushbox.iss Windows 사용자용 설치 프로그램(Inno Setup)
+scripts/build_deb.sh          Debian·Ubuntu 패키지
 scripts/measure_idle.sh       프로세스 트리 PSS 측정
 .github/workflows/build.yml   Linux 빌드·테스트·의존성 검사, Windows 빌드
 .github/workflows/release.yml 태그 푸시로 서명된 베타(GitHub pre-release) 게시(수동 실행은 게시 없는 시험)
@@ -204,19 +207,20 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 10. Windows: CI에서 두 바이너리 빌드 성공. 실기 동작은 약속하지 않고 스모크 결과만 보고한다.
 
 ## 9. 아직 넣지 않은 것
-`mailto` 처리기, Linux의 로그인 시 자동 시작(Windows는 설정 창에서 지원), IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windows 설치 패키지·서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
+IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windows 코드 서명, 네이버메일 등 타 서비스 어댑터(단, `hushbox-core`의 서비스 관련 상수는 한 모듈에 모아 둔다).
 
 ## 10. 검증되지 않은 것과 결정 필요 사항
 1. **실제 Gmail 계정 로그인 검증이 필요하다.** 2단계 인증 통과, 실제 쿠키로 Atom 피드 200 응답, 데몬 요청이 WebView 세션을 깨지 않는지는 실제 계정 로그인으로 확인해야 한다. 여기서 실패하면 폴백(`fetch` 모드)을 기본 경로로 바꾸고, 그 경우 폴링 때마다 viewer가 잠깐 뜨므로 주기를 5분 이상으로 늘려야 한다.
 2. (2026-12-17 결정) 알림 지연은 기본 60초 폴링으로 충분하다. IMAP 옵션은 앞당기지 않는다.
 3. (2026-12-17 결정) 기능 기준은 "표준 화면 기능 유지, Chrome 전용 기능(오프라인 메일, Gmail 내 Meet 통화) 제외"다.
-4. Windows 실기 동작(트레이 메시지 펌프, 토스트 클릭, named pipe DACL)은 추가 검증이 필요하다.
+4. `mailto` 링크를 실제 Gmail 작성 화면(`/mail/u/0/?extsrc=mailto&url=`)으로 여는 것은 실제 계정으로 확인해야 한다. 시험은 가짜 Gmail로만 했다.
+5. Windows 실기 동작(트레이 메시지 펌프, 토스트 클릭, named pipe DACL)은 추가 검증이 필요하다.
 
 ## 11. 자동 업데이트
 
 ### 범위
 - 데몬이 하루 한 번 GitHub의 최신 릴리스를 확인해 알리고, 사용자가 누르면 두 바이너리를 한 쌍으로 바꾸고 재시작한다. 내려받기·교체·재시작은 사용자가 누른 뒤에만 한다.
-- 하지 않는 것: 자동 설치, 권한 상승(sudo/UAC), 프리릴리스 채널(베타는 릴리스 페이지에서 직접 받는다), 델타 업데이트, 이전 버전으로 되돌리는 메뉴, x86_64 외 아키텍처, 코드 서명 인증서, 설치 프로그램.
+- 하지 않는 것: 자동 설치, 권한 상승(sudo/UAC), 프리릴리스 채널(베타는 릴리스 페이지에서 직접 받는다), 델타 업데이트, 이전 버전으로 되돌리는 메뉴, x86_64 외 아키텍처, 코드 서명 인증서. 설치 프로그램과 패키지는 처음 설치할 때만 쓰고 업데이터는 받지 않는다.
 - 업데이터는 아카이브를 풀지 않는다. 릴리스에 따로 올린 바이너리 원본 2개만 받는다. 그래서 압축 해제 코드와 경로 탈출 문제가 없다.
 
 ### 확인
@@ -292,6 +296,6 @@ scripts/release_*.sh          버전 일치 검사, 릴리스 파일 조립, 서
 - `config.toml`은 데몬만 쓴다. 바꿀 때마다 파일을 다시 읽어 한 값만 바꾸고 저장한 뒤 적용한다. 그래서 `--grace-secs` 같은 실행 인자 값이 파일에 섞이지 않는다. 해석할 수 없는 파일은 덮어쓰지 않고 오류를 보여 준다.
 - 파일에 손으로 적은 `poll_secs`와 `grace_secs`는 0보다 큰 부호 없는 64비트 정수면 받는다. 그보다 큰 수는 해석할 수 없어 시작할 때 이유를 쓰고 끝난다. 기다리는 시간은 100년까지로 계산해 시각 계산이 넘치지 않는다.
 - 모든 항목이 재시작 없이 적용된다. 유예 시간을 바꾸면 이미 숨은 Gmail 창은 새 시간으로 처음부터 다시 기다린다.
-- 로그인할 때 시작은 파일에 두지 않고 Run 값을 직접 읽고 쓴다. 작업 관리자에서 끈 상태(`StartupApproved`)도 꺼짐으로 본다.
+- 로그인할 때 시작은 파일에 두지 않고 Run 값을 직접 읽고 쓴다. 작업 관리자에서 끈 상태(`StartupApproved`)도 꺼짐으로 본다. Linux에서는 `~/.config/autostart/hushbox.desktop`이고, 데스크톱 설정에서 끈 상태(`Hidden`, `X-GNOME-Autostart-enabled=false`)도 꺼짐으로 본다.
 - `--mock`은 `config-mock.toml`을 쓴다. 실제 설정을 바꾸지 않는다.
 - 업데이트 확인과 설치는 다른 메시지다. 확인을 두 번 눌러도 설치되지 않는다.
