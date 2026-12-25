@@ -108,6 +108,9 @@ fn feed_fetch_start_js(feed_url: &str) -> String {
     )
 }
 
+/// How long one feed fetch may take.
+pub const FEED_TIMEOUT: Duration = Duration::from_secs(12);
+
 const FEED_FETCH_POLL_JS: &str = r#"(() => {
   if (!window.__gdFeedDone) return '';
   return JSON.stringify({
@@ -125,7 +128,7 @@ pub fn fetch_feed_via_webview(
 ) -> Result<(u16, String), String> {
     let start_js = feed_fetch_start_js(feed_url);
     let _ = eval_js(window, &start_js);
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let deadline = std::time::Instant::now() + FEED_TIMEOUT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(150));
         if let Ok(raw) = eval_js(window, FEED_FETCH_POLL_JS) {

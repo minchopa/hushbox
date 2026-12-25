@@ -3,13 +3,16 @@
 Every run gets its own network without internet, folders, bus and screen, so
 the real account and browser are never touched. Needs bwrap, openssl, Xvnc,
 dbus-run-session, libXtst and libproxy for GLib.
-Usage: signin.py [scenario ...]"""
+Usage: signin.py [scenario ...]
+HBX_RELEASE names another folder with the two programs, to compare builds."""
 import ctypes
 import http.server
 import json
 import os
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,7 +24,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 HERE = Path(__file__).resolve()
 ROOT = HERE.parents[3]
-RELEASE = ROOT / "target/release"
+RELEASE = Path(os.environ.get("HBX_RELEASE", ROOT / "target/release"))
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 HOSTS = ["mail.google.com", "accounts.google.com", "www.google.com",
          "sso.company.test", "mfa.vendor.test", "evil.test", "plain.test"]
@@ -30,6 +33,9 @@ INBOX = "https://mail.google.com/mail/u/0/"
 SIGNIN = "https://accounts.google.com/signin"
 EVIL = "https://evil.test/login?SAMLRequest=x&RelayState=y"
 EVIL_OIDC = "https://evil.test/oidc?client_id=x&redirect_uri=" + quote("https://accounts.google.com/x", "")
+USER = "user@company.test"
+FEED = (f'<feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for {USER}</title>'
+        '<entry><id>tag:1</id><title>Fake</title></entry></feed>')
 OWN_ADD = "GET accounts.google.com/AddSession"
 # What a mail could link to. Each must end in the external browser.
 MAIL_LINKS = [
@@ -39,6 +45,7 @@ MAIL_LINKS = [
     ("go", "https://accounts.google.com/samlredirect?domain=evil.test"),
 ]
 MAIL_LINKS_OUT = [EVIL, EVIL, EVIL_OIDC, "http://plain.test/x?SAMLRequest=x", EVIL, EVIL]
+COOKIE = "SID=ok; Domain=google.com; Path=/; Secure; HttpOnly"
 SAML_PATH = ["GET sso.company.test/start", "GET mfa.vendor.test/step", "POST sso.company.test/done",
              "POST www.google.com/a/company.test/acs", "GET accounts.google.com/finish",
              "GET mail.google.com/mail/u/0/"]
@@ -48,6 +55,11 @@ SAML_PATH = ["GET sso.company.test/start", "GET mfa.vendor.test/step", "POST sso
 # path: requests that must appear in this order. out: external opens, exactly.
 # never: must not be requested. hidden: no window, Google skips its own page.
 # log: what the daemon must have written.
+# reopen: opens the account again from outside once Gmail is shown; that second
+# inbox is slow. feed: Gmail's feed works. fake_feed: the company page stays and
+# leaves a feed of its own where the app's script looks for one. ask: the script
+# plays the daemon and asks for the feed after this request, or at once. (The
+# real daemon would ask on such a page only after 15 minutes.) title: at the end.
 SCENARIOS = {
     "saml sign-in, then mail links": dict(
         sso="saml", inbox=MAIL_LINKS, path=SAML_PATH, out=MAIL_LINKS_OUT, never="evil.test"),
@@ -75,13 +87,30 @@ SCENARIOS = {
     "hidden mail check that Google sends straight to the company": dict(
         hidden=True, sso="saml", path=["GET accounts.google.com/ServiceLogin"], out=[],
         never="company.test", log="fetch_result=need_login"),
+    "hidden mail check on a page that opens others": dict(
+        hidden="pushy", path=["GET accounts.google.com/ServiceLogin"], out=[],
+        never="evil.test", log="fetch_result=need_login"),
+    "mail link while the app opens an account slowly": dict(
+        signed_in=True, feed=True, reopen=True, inbox=[("wait", ""), ("go", EVIL)], sso="saml",
+        path=["GET mail.google.com/mail/u/0/", "GET mail.google.com/mail/u/0/", OWN_ADD, *SAML_PATH],
+        out=[], never="evil.test"),
+    "mail link to a Google page while the app opens an account slowly": dict(
+        signed_in=True, feed=True, reopen=True, inbox=[("wait", ""), ("go", SIGNIN + "?to=evil")], sso="saml",
+        path=["GET mail.google.com/mail/u/0/", "GET mail.google.com/mail/u/0/", OWN_ADD, *SAML_PATH],
+        out=[], never="evil.test"),
+    "company page that makes up a feed": dict(
+        ask="GET mfa.vendor.test/step", sso="saml", fake_feed=True, quiet=16, title="mfa.vendor.test - Hushbox",
+        path=SAML_PATH[:2], out=[], never="evil.test", log="feed error not_on_gmail"),
+    "feed asked for before Gmail is shown": dict(
+        ask="", signed_in=True, feed=True, path=["GET mail.google.com/mail/u/0/"],
+        out=[], never="evil.test", log="feed ok"),
 }
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
     """An HTTPS proxy that answers as every host itself."""
     protocol_version = "HTTP/1.1"
-    run, tls, site, display, inbox_done = {}, None, None, None, False
+    run, tls, site, display, inboxes = {}, None, None, None, 0
     seen, lock = [], threading.Lock()
 
     def log_message(self, *args):
@@ -110,21 +139,22 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def go(self, url, **headers):
         self.reply(302, Location=url, **headers)
 
-    def page(self, text, acts=(), then=""):
+    def page(self, text, acts=(), then="", **headers):
         """A page that performs acts one by one and then runs a script. A new
         window needs a real click, so the mouse clicks on a page-wide link."""
         self.reply(200, f"""<!doctype html><title>{text}</title><h1>{text}</h1>
 <a id=link target=_blank style="position:fixed;inset:0"></a><script>
 const acts = {json.dumps(list(acts))};
-const next = () => {{
+const next = async () => {{
   const act = acts.shift();
   if (!act) {{ {then}; return; }}
-  if (act[0] === 'go') location.href = act[1];
+  if (act[0] === 'wait') await fetch('/wait').catch(() => 0);  // The app's load ends it.
+  else if (act[0] === 'go') location.href = act[1];
   else {{ link.href = act[1]; fetch('/click'); }}
   setTimeout(next, 900);
 }};
 setTimeout(next, 700);
-</script>""")
+</script>""", **headers)
 
     def post_to(self, text, url, acts=()):
         self.page(text, acts, f"""const f = document.createElement('form'); f.method = 'post';
@@ -143,8 +173,12 @@ document.body.append(f); f.submit()""")
         if path == "/click":
             click()
             return self.reply(204)
+        if path == "/wait":
+            while Fake.inboxes < 2:
+                time.sleep(0.05)
+            return self.reply(204)
         if path.endswith("/feed/atom"):
-            return self.reply(401)
+            return self.reply(200, FEED) if self.run.get("feed") and "/u/0/" in path else self.reply(401)
         with self.lock:
             self.seen.append(f"{self.command} {host}{path}" + ("?Email" if "Email" in query else ""))
         run, google = self.run, "https://accounts.google.com"
@@ -152,8 +186,18 @@ document.body.append(f); f.submit()""")
             case "mail.google.com", _:
                 if not run.get("signed_in") and "SID=ok" not in self.headers.get("Cookie", ""):
                     return self.go(f"{google}/ServiceLogin?continue={quote(INBOX, '')}")
-                acts, Fake.inbox_done = [] if Fake.inbox_done else run.get("inbox", []), True
-                return self.page("받은편지함", acts)
+                Fake.inboxes += 1
+                if run.get("reopen") and Fake.inboxes == 2:
+                    time.sleep(4)
+                acts = run.get("inbox", []) if Fake.inboxes == 1 else []
+                return self.page("받은편지함", acts, Set_Cookie=COOKIE)
+            case "accounts.google.com", "/ServiceLogin" if run.get("hidden") == "pushy":
+                # The slow picture keeps the page from being finished.
+                return self.reply(200, f"<script>open({json.dumps(EVIL)}); location.href = 'https://evil.test/x'"
+                                       "</script><img src=/slow>")
+            case "accounts.google.com", "/slow":
+                time.sleep(3)
+                return self.reply(404)
             case "accounts.google.com", "/ServiceLogin" if run.get("hidden"):
                 return self.go(f"/next?to={run['sso']}")
             case "accounts.google.com", "/ServiceLogin" | "/AddSession":
@@ -171,6 +215,10 @@ document.body.append(f); f.submit()""")
                 return self.go(EVIL)
             case "sso.company.test", "/start":
                 return self.go("https://mfa.vendor.test/step?session=1")
+            case "mfa.vendor.test", "/step" if run.get("fake_feed"):
+                return self.reply(200, f"""<script>const text = {json.dumps(FEED)};
+window.fetch = () => Promise.resolve({{status: 200, text: () => Promise.resolve(text)}});
+Object.assign(window, {{__gdFeedDone: true, __gdFeedStatus: 200, __gdFeedText: text, __gdFeedErr: ''}})</script>""")
             case "mfa.vendor.test", "/step":
                 return self.post_to("Second step", "https://sso.company.test/done", run.get("mfa", []))
             case "sso.company.test", "/done":
@@ -180,7 +228,7 @@ document.body.append(f); f.submit()""")
             case "www.google.com", "/a/company.test/acs" if "SAMLResponse=ok" in getattr(self, "body", ""):
                 return self.go(google + "/finish")
             case "accounts.google.com", "/finish" | "/code":
-                return self.go(INBOX, Set_Cookie="SID=ok; Domain=google.com; Path=/; Secure; HttpOnly")
+                return self.go(INBOX, Set_Cookie=COOKIE)
         self.page(f"{host}{path}")
 
 
@@ -210,6 +258,43 @@ def window_titles():
     return titles
 
 
+def play_daemon(asks, env, log):
+    """Starts the viewer like the daemon does, asks for the feed and logs the answer."""
+    path = Path(env["XDG_RUNTIME_DIR"]) / "hushbox/daemon.sock"
+    path.parent.mkdir(0o700)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(path))
+    server.listen()
+    viewer = subprocess.Popen([RELEASE / "hushbox-viewer", "view", "--account", "main"], env=env,
+                              stdin=subprocess.PIPE, stdout=log, stderr=log)
+    viewer.stdin.write(bytes(32))
+    viewer.stdin.flush()
+    connection = server.accept()[0]
+
+    def send(kind):
+        data = json.dumps({"v": 1, "msg": {"type": kind}}).encode()
+        connection.sendall(struct.pack("<I", len(data)) + data)
+
+    def ask():
+        while asks and asks not in Fake.seen:
+            time.sleep(0.05)
+        time.sleep(1 if asks else 0)
+        send("fetch_feed")
+
+    def read():
+        stream = connection.makefile("rb")
+        while head := stream.read(4):
+            msg = json.loads(stream.read(struct.unpack("<I", head)[0]))["msg"]
+            if msg["type"] == "hello":
+                send("hello_ack")
+                threading.Thread(target=ask, daemon=True).start()
+            if msg["type"] == "feed_result":
+                print("feed", msg["result"]["status"], msg["result"].get("kind", ""), file=log, flush=True)
+
+    threading.Thread(target=read, daemon=True).start()
+    return viewer
+
+
 def in_order(wanted, seen):
     rest = iter(seen)
     return all(want in rest for want in wanted)
@@ -231,14 +316,23 @@ def inside(name, folder):
     Fake.display = display.encode()
     proxy = f"http://127.0.0.1:{server.server_port}"
     env = os.environ | {"DISPLAY": display, "http_proxy": proxy, "https_proxy": proxy}
-    daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--show"])], env=env,
-                              stdout=open(folder / "log", "w"), stderr=subprocess.STDOUT)
+    log = open(folder / "log", "w")
+    if "ask" in run:
+        daemon = play_daemon(run["ask"], env, log)
+    else:
+        daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--show"])], env=env,
+                                  stdout=log, stderr=subprocess.STDOUT)
     opened = folder / "opened"
     out = lambda: opened.read_text().splitlines() if opened.exists() else []
     # Ends once nothing new has happened for a while, so that something
     # unexpected after the last expected step is seen too.
-    end, last, before, titles = time.time() + 60, time.time(), None, set()
-    while time.time() < end and time.time() - last < (6 if Fake.seen else 30):
+    end, last, before, titles, reopen = time.time() + 60, time.time(), None, set(), run.get("reopen")
+    while time.time() < end and time.time() - last < (run.get("quiet", 6) if Fake.seen else 30):
+        # Denied until the daemon has read the feed.
+        if reopen and Fake.inboxes == 1:
+            subprocess.run([RELEASE / "hushbox-daemon", "--show", "--account", USER], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            reopen = "open_allowed" not in (folder / "log").read_text()
         now = (len(Fake.seen), len(out()))
         if now != before:
             last, before = time.time(), now
@@ -257,10 +351,11 @@ def inside(name, folder):
         problems.append("the account in a link reached Google")
     if "GET mfa.vendor.test/step" in run["path"] and "mfa.vendor.test - Hushbox" not in titles:
         problems.append(f"the title did not name the company page: {titles}")
-    if not run.get("hidden") and "Hushbox" not in now_titles:
+    if not run.get("hidden") and run.get("title", "Hushbox") not in now_titles:
         problems.append(f"wrong title at the end: {now_titles}")
     if run.get("log", "") not in (folder / "log").read_text():
-        problems.append(f"the daemon did not write {run['log']}")
+        problems.append(f"not in the log: {run['log']}")
+        problems.append("log: " + (folder / "log").read_text()[-600:])
     if daemon.poll() is not None:
         problems.append("the daemon ended")
     print(("FAIL  " if problems else "PASS  ") + name)
@@ -309,7 +404,7 @@ def outside(name, certificates):
         done = subprocess.run(
             ["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--die-with-parent",
              "--dev-bind", "/", "/", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", folder, folder,
-             "--ro-bind", ROOT, ROOT,
+             "--ro-bind", ROOT, ROOT, "--ro-bind", RELEASE, RELEASE,
              *(["--bind", shots, shots] if shots else []),
              "--ro-bind", certificates / "ca.pem", CA_FILE, "--",
              "dbus-run-session", f"--config-file={folder}/bus.conf", "--",
