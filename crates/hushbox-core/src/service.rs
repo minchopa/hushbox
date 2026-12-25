@@ -50,7 +50,7 @@ pub fn is_allowed_host(host: &str) -> bool {
 /// session cookie for a country domain. Explicit list, no pattern: one entry for
 /// each Google country domain in https://www.google.com/supported_domains
 /// (fetched 2026-12-21).
-const COUNTRY_ACCOUNTS_HOSTS: &[&str] = &[
+pub(crate) const COUNTRY_ACCOUNTS_HOSTS: &[&str] = &[
     "accounts.google.ad", "accounts.google.ae", "accounts.google.al", "accounts.google.am",
     "accounts.google.as", "accounts.google.at", "accounts.google.az", "accounts.google.ba",
     "accounts.google.be", "accounts.google.bf", "accounts.google.bg", "accounts.google.bi",
