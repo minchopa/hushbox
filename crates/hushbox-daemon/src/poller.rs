@@ -181,13 +181,6 @@ impl SessionRuntime {
         self.accounts.iter().find(|a| a.email == email)
     }
 
-    /// Replaces the shared session cookie jar and invalidates every cached
-    /// account-index mapping. Named opens stay refused until a fresh poll
-    /// verifies the mapping for the new session.
-    pub fn replace_cookies(&mut self, cookies: Vec<hushbox_core::cookie::CookieEntry>) {
-        self.replace_cookies_with_source(cookies, false);
-    }
-
     /// Replaces the cookie jar. A sync marked as coming from the viewer fetch
     /// that just verified the feed keeps the mapping established by that
     /// feed valid for the newly stored cookies; every other replacement
@@ -832,7 +825,7 @@ mod tests {
 
         // A cookie sync swaps the shared session; before the next poll no
         // old account mapping may open a mailbox.
-        rt.replace_cookies(vec![CookieEntry {
+        rt.replace_cookies_with_source(vec![CookieEntry {
             name: "SID".into(),
             value: SecretString::new("new-session".into()),
             domain: Some(".google.com".into()),
@@ -840,7 +833,7 @@ mod tests {
             secure: true,
             http_only: true,
             expires: None,
-        }]);
+        }], false);
         assert_eq!(rt.resolve_open_index(A), Err(OpenDenied::Unverified));
         assert_eq!(rt.resolve_open_index(B), Err(OpenDenied::Unverified));
         assert_eq!(resolved_url(&rt, A), None);
@@ -867,7 +860,7 @@ mod tests {
         assert_eq!(rt.resolve_open_index(A), Ok(0));
         assert_eq!(rt.resolve_open_index(B), Ok(1));
 
-        rt.replace_cookies(vec![CookieEntry {
+        rt.replace_cookies_with_source(vec![CookieEntry {
             name: "SID".into(),
             value: SecretString::new("new-session".into()),
             domain: Some(".google.com".into()),
@@ -875,7 +868,7 @@ mod tests {
             secure: true,
             http_only: true,
             expires: None,
-        }]);
+        }], false);
         assert_ne!(rt.session_epoch, old_epoch);
 
         // A FeedResult from before the cookie replacement arrives late.
