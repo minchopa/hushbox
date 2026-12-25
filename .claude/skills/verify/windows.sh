@@ -61,7 +61,7 @@ seen() { # text [seconds]: waits for it in the log, then empties the log
 helpers() { grep -lsz "^HUSHBOX_TEST_DIR=$HUSHBOX_TEST_DIR\$" /proc/[0-9]*/environ |
   cut -d/ -f3 | while read -r p; do grep -sH . "/proc/$p/comm"; done | grep -E 'hushbox-viewer|WebKit'; }
 gone() { for _ in $(seq 20); do helpers > /dev/null || return 0; sleep 0.25; done; helpers; return 1; }
-running() { helpers | grep -q WebKitWeb; }
+running() { for _ in $(seq 40); do [[ $(helpers) == *WebKitWeb* ]] && return 0; sleep 0.25; done; helpers; return 1; }
 close() { python3 "$here/x11.py" close "$1"; }
 visible() { python3 "$here/x11.py" visible "$1" 2> /dev/null; }
 hidden() { ! visible "$1"; }
@@ -73,7 +73,7 @@ echo "== close and free the memory"
 start --show --grace-secs 3
 check "Gmail window opens" seen 'spawning->visible'
 [ "$fails" -eq 0 ] || exit 1
-sleep 2; check "WebKit runs" running; check "screenshot gmail.png" shot gmail
+check "WebKit runs" running; sleep 2; check "screenshot gmail.png" shot gmail
 check "asks the window to close" close Hushbox
 check "closing starts the grace period" seen 'visible->grace'
 "$bin" --mock > /dev/null 2>&1
