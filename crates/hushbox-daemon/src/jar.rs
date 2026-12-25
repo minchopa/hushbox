@@ -23,10 +23,6 @@ impl CookieJar {
         self.cookies = cookies;
     }
 
-    pub fn clear(&mut self) {
-        self.cookies.clear();
-    }
-
     pub fn header(&self) -> String {
         let now = now_unix();
         let live: Vec<CookieEntry> = self
@@ -36,10 +32,6 @@ impl CookieJar {
             .cloned()
             .collect();
         cookie_header(&live)
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.cookies.iter().map(|c| c.name.clone()).collect()
     }
 
     /// Applies a Set-Cookie header from a feed response to the in-memory jar
@@ -208,14 +200,5 @@ mod tests {
         assert_eq!(parse_http_date("Tue, 29-Feb-2028 12:34:56 GMT"), Some(1_835_440_496));
         assert_eq!(parse_http_date("garbage"), None);
         assert_eq!(parse_http_date("Thu, 01 Foo 2026 00:00:00 GMT"), None);
-    }
-
-    #[test]
-    fn clear_drops_everything() {
-        let mut jar = CookieJar::new();
-        jar.replace(vec![entry("SID", "a", None)]);
-        jar.clear();
-        assert!(jar.is_empty());
-        assert_eq!(jar.header(), "");
     }
 }

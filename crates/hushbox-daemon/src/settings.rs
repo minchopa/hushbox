@@ -97,7 +97,7 @@ impl Daemon {
             }
             return;
         }
-        match viewer::spawn_viewer(&self.auth, SETTINGS_PROFILE_ID, ViewerMode::Settings, None, None).await {
+        match viewer::spawn_viewer(&self.auth, SETTINGS_PROFILE_ID, ViewerMode::Settings, None, false, None).await {
             Ok(proc) => {
                 println!("[daemon] settings_open pid={}", proc.pid);
                 self.settings = Some(SettingsWindow {

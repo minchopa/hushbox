@@ -88,6 +88,16 @@ pub enum IpcMessage {
     /// `hushbox-daemon --settings`: open the settings window, as the tray item
     /// does. It carries no data either.
     SettingsRequest,
+    /// `hushbox-daemon mailto:...`: open a draft for this link. The daemon
+    /// checks the link again; it never sends mail.
+    ComposeRequest {
+        mailto: String,
+    },
+    /// Daemon to Gmail viewer: open this Gmail draft address in a window of
+    /// its own.
+    Compose {
+        url: String,
+    },
     /// Settings window to daemon. Accepted only on a connection that was
     /// authenticated for `ViewerMode::Settings`; each one is answered with
     /// `SettingsState`.
@@ -140,6 +150,9 @@ impl fmt::Debug for IpcMessage {
             IpcMessage::QuitRequest => write!(f, "QuitRequest"),
             IpcMessage::UpdateRequest => write!(f, "UpdateRequest"),
             IpcMessage::SettingsRequest => write!(f, "SettingsRequest"),
+            // Addresses and text of a mail: never shown.
+            IpcMessage::ComposeRequest { .. } => write!(f, "ComposeRequest"),
+            IpcMessage::Compose { .. } => write!(f, "Compose"),
             IpcMessage::SettingsLoad => write!(f, "SettingsLoad"),
             IpcMessage::SettingsChange { change } => write!(f, "SettingsChange {{ {change:?} }}"),
             IpcMessage::SettingsCheckUpdate => write!(f, "SettingsCheckUpdate"),

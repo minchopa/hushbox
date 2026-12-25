@@ -1,10 +1,14 @@
 [Desktop Entry]
 Type=Application
 Name=Hushbox
-Comment=Lightweight webmail tray client (two-process Rust daemon + WebView)
-Exec=hushbox-daemon --show
-Icon=mail-message-new
+GenericName=Mail Client
+GenericName[ko]=메일
+Comment=Read Gmail in a light desktop app
+Comment[ko]=가벼운 Gmail 데스크톱 앱
+Exec=hushbox-daemon --show %u
+Icon=hushbox
 Terminal=false
 Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;
 StartupNotify=false
-X-GNOME-Autostart-enabled=false
+StartupWMClass=hushbox-viewer

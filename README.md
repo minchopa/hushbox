@@ -10,8 +10,9 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 - System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.
+- Mail links: as the default mail app, Hushbox opens a `mailto:` link as a Gmail draft in a window of its own, without disturbing the main window.
 - Update notice with one-click install: signed releases from GitHub, both programs replaced together, automatic return to the previous version if the new one does not start.
-- Settings window: the running version, a check for updates, the daily check, notifications, start at login (Windows) and the grace period. Changes are saved at once and need no restart.
+- Settings window: the running version, a check for updates, the daily check, notifications, start at login and the grace period. Changes are saved at once and need no restart.
 - Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
 
 ## Architecture
@@ -49,7 +50,7 @@ The settings window is a second viewer process with its own WebView profile (`pr
 - Remote pages cannot invoke Tauri commands or change settings. The Gmail process registers no commands, its capability has no permissions, and no capability has `remote.urls`. The settings commands are granted only to the bundled page in the settings window, which cannot navigate anywhere else. The daemon accepts settings messages only from the process it started for that window, with that process's own token, and checks every value itself.
 - Release builds reject mock endpoint overrides; debug builds allow only loopback HTTP(S) mock endpoints. The daemon's `--mock` and `--mock-nocookies` flags are diagnostics used by CI: they start a loopback mock feed with fake accounts and never touch real cookies.
 - Only HTTPS pages on an explicit list of Google hosts stay in the app, with one exception: company sign-in (SAML or OIDC single sign-on) for Google Workspace. It opens only when a sign-in that the app itself started is sent on by Google with a sign-in request. HTTPS pages on any host then stay in the app, and the window title shows the host, until Gmail opens or 15 minutes pass. Links in a mail, popups and plain HTTP never use it. Details are in [docs/SECURITY.md](docs/SECURITY.md) (Korean). External URLs are validated before being handed to the OS browser; unsupported schemes and control characters are rejected.
-- Pages cannot open extra app windows: a popup to an allowed Google page loads in the main window, and any other popup follows the same rules as a link click.
+- Only the daemon opens extra windows, for the draft of a mail link. A mail link can fill in recipients, subject and text, but it cannot attach files or send anything. Pages cannot open extra app windows: a popup to an allowed Google page loads in the main window, and any other popup follows the same rules as a link click.
 - Downloads are saved to the Downloads folder without a prompt. File names are cleaned (no path separators, colons, reserved device names, or control characters), and an existing file is never overwritten: `name (1).ext` is used instead.
 - Sign-in happens inside the app's WebView, and the daemon reuses that session's cookies to read the Gmail Atom feed. Google may treat sign-in from an embedded WebView differently from a regular browser, for example with extra security prompts.
 - Known limitation: the WebView (WebKitGTK on Linux, WebView2 on Windows) stores session cookies inside the profile directory. Protection is limited to that per-user directory, which is the same level as an ordinary OS browser. It does not protect against a malicious process running as the same user. Keyring-backed cookie storage is not currently included.
@@ -60,14 +61,31 @@ Please report security problems privately through [GitHub's private vulnerabilit
 
 ## Installing a release
 
-Download the archive for your system from the [releases page](https://github.com/minchopa/hushbox/releases) and put `hushbox-daemon` and `hushbox-viewer` into one folder that belongs to you:
+Download a file from the [releases page](https://github.com/minchopa/hushbox/releases):
 
-- Linux: `~/.local/bin`
-- Windows: `%LOCALAPPDATA%\Programs\Hushbox`
+| System | File | Installs to | Updates itself |
+|---|---|---|---|
+| Windows 10/11 | `hushbox-<version>-setup.exe` | `%LOCALAPPDATA%\Programs\Hushbox`, no administrator rights | yes |
+| Linux, any distribution | `hushbox-<version>-x86_64-unknown-linux-gnu.tar.gz`: unpack it and run `./install.sh` as your own user | `~/.local/bin` | yes |
+| Debian 12+, Ubuntu 22.04+ | `hushbox-<version>-amd64.deb`: `sudo apt install ./hushbox-<version>-amd64.deb` | `/usr/bin` | no, it shows the release page |
 
-The two programs must stay in the same folder. In a folder you can write to, Hushbox can update itself; elsewhere (for example `/usr/bin`) it only shows the release page.
+- The Windows files have no code-signing certificate, so Windows SmartScreen may warn about an unknown publisher.
+- Linux needs WebKitGTK 4.1 and, on GNOME, the AppIndicator extension for the tray icon. The package installs WebKitGTK itself.
+- To remove Hushbox: the Windows settings, `./install.sh --uninstall`, or `sudo apt remove hushbox`. Your sign-in and settings stay; delete the folders under [Files and runtime paths](#files-and-runtime-paths) to remove them too.
+
+You can also unpack the archive and put `hushbox-daemon` and `hushbox-viewer` into any folder that belongs to you. The two programs must stay in the same folder. In a folder you can write to, Hushbox can update itself; elsewhere (for example `/usr/bin`) it only shows the release page.
 
 A version marked "Pre-release" on the releases page is a beta. Hushbox never offers betas as updates, so you have to download them yourself.
+
+## Opening mail links
+
+Hushbox never makes itself the default mail app. Choose it in the settings of your system (Windows: Settings > Apps > Default apps > Hushbox), or on Linux run:
+
+```bash
+xdg-settings set default-url-scheme-handler mailto hushbox.desktop
+```
+
+A mail link then opens a draft in the first signed-in account. Hushbox passes on recipients, subject, text and the message being answered; other fields, such as attachments, are dropped. Links over 8 KiB are refused with a notice.
 
 ## Updates
 
@@ -96,10 +114,10 @@ hushbox-daemon --settings
 | Daily update check | `update_check` in `config.toml` | on |
 | Notifications for new mail, sign-in and updates | `notifications` in `config.toml` | on |
 | Grace period before a hidden window's memory is freed | `grace_secs` in `config.toml` | 180 seconds |
-| Start at login (Windows only) | the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | off |
+| Start at login | Windows: the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Linux: `~/.config/autostart/hushbox.desktop` | off |
 
 - Every change is saved and applied at once. A value edited in `config.toml` by hand still needs a restart of the daemon. Saving from the window rewrites the file without its comments.
-- The notifications switch does not cover the "download finished" notice and the notice that a window could not be opened.
+- The notifications switch does not cover the "download finished" notice and the notices that a window or a mail link could not be opened.
 - `poll_secs` (how often mail is checked, 60 seconds by default) can only be set in the file.
 - Accounts are not managed here: add and remove them in Gmail's own account menu.
 
@@ -153,7 +171,7 @@ You can also start the daemon directly:
 ./target/release/hushbox-daemon --show
 ```
 
-Linux desktop launcher: install `packaging/linux/hushbox.desktop` into your application menu and make sure `hushbox-daemon` is on `PATH`.
+To open a draft, add a mail link: `hushbox-daemon 'mailto:someone@example.com?subject=Hello'`.
 
 ### Files and runtime paths
 

@@ -60,7 +60,19 @@ SAML_PATH = ["GET sso.company.test/start", "GET mfa.vendor.test/step", "POST sso
 # leaves a feed of its own where the app's script looks for one. ask: the script
 # plays the daemon and asks for the feed after this request, or at once. (The
 # real daemon would ask on such a page only after 15 minutes.) title: at the end.
+# draft: started with a mailto link. "refused": Google never accepts the session
+# for the draft. drafts: how often the draft may be requested.
 SCENARIOS = {
+    # A main window that was never shown still has the name of the program.
+    "mailto link with a session": dict(
+        title="hushbox-viewer",
+        draft=True, signed_in=True, path=["GET mail.google.com/mail/u/0/?draft"], drafts=1, out=[], never="evil.test"),
+    "mailto link before a company sign-in": dict(
+        draft=True, sso="saml", path=[*SAML_PATH, "GET mail.google.com/mail/u/0/?draft"], drafts=2,
+        out=[], never="evil.test"),
+    "mailto link that Google keeps sending to the sign-in": dict(
+        draft="refused", signed_in=True, sso="saml", drafts=2, out=[], never="company.test",
+        path=["GET mail.google.com/mail/u/0/?draft", "GET mail.google.com/mail/u/0/", "GET mail.google.com/mail/u/0/?draft"]),
     "saml sign-in, then mail links": dict(
         sso="saml", inbox=MAIL_LINKS, path=SAML_PATH, out=MAIL_LINKS_OUT, never="evil.test"),
     "oidc sign-in": dict(
@@ -180,12 +192,17 @@ document.body.append(f); f.submit()""")
         if path.endswith("/feed/atom"):
             return self.reply(200, FEED) if self.run.get("feed") and "/u/0/" in path else self.reply(401)
         with self.lock:
-            self.seen.append(f"{self.command} {host}{path}" + ("?Email" if "Email" in query else ""))
+            self.seen.append(f"{self.command} {host}{path}" + ("?Email" if "Email" in query else "")
+                             + ("?draft" if "extsrc" in query else ""))
         run, google = self.run, "https://accounts.google.com"
         match host, path:
+            case "mail.google.com", _ if "extsrc" in query and run["draft"] == "refused":
+                return self.go(f"{google}/ServiceLogin?continue={quote(INBOX, '')}")
             case "mail.google.com", _:
                 if not run.get("signed_in") and "SID=ok" not in self.headers.get("Cookie", ""):
                     return self.go(f"{google}/ServiceLogin?continue={quote(INBOX, '')}")
+                if "extsrc" in query:
+                    return self.page("초안 " + query["url"][0])
                 Fake.inboxes += 1
                 if run.get("reopen") and Fake.inboxes == 2:
                     time.sleep(4)
@@ -253,7 +270,7 @@ def window_titles():
     for child in children[:count.value]:
         name = ctypes.c_char_p()
         if x.XFetchName(display, window(child), ctypes.byref(name)):
-            titles.add(name.value.decode())
+            titles.add(name.value.decode(errors="replace"))
     x.XCloseDisplay(display)
     return titles
 
@@ -320,7 +337,8 @@ def inside(name, folder):
     if "ask" in run:
         daemon = play_daemon(run["ask"], env, log)
     else:
-        daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--show"])], env=env,
+        daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--show"]),
+                                   *(["mailto:a@example.invalid?subject=x"] if run.get("draft") else [])], env=env,
                                   stdout=log, stderr=subprocess.STDOUT)
     opened = folder / "opened"
     out = lambda: opened.read_text().splitlines() if opened.exists() else []
@@ -347,6 +365,8 @@ def inside(name, folder):
         problems.append(f"wrong external opens, expected {run['out']}")
     if any(run["never"] in line for line in Fake.seen):
         problems.append(f"{run['never']} was loaded in the app")
+    if "drafts" in run and sum(line.endswith("?draft") for line in Fake.seen) > run["drafts"]:
+        problems.append("the draft was loaded too often")
     if any("?Email" in line for line in Fake.seen):
         problems.append("the account in a link reached Google")
     if "GET mfa.vendor.test/step" in run["path"] and "mfa.vendor.test - Hushbox" not in titles:
@@ -392,7 +412,8 @@ def outside(name, certificates):
 <listen>unix:path={folder}/run/bus</listen><policy context="default">
 <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith("HUSHBOX_") and k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+               if not k.startswith("HUSHBOX_") and k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                                                 "SSL_CERT_FILE", "SSL_CERT_DIR")
                and not k.lower().endswith("_proxy")}
         env |= {"HOME": f"{folder}/home", "XDG_RUNTIME_DIR": f"{folder}/run", "GDK_BACKEND": "x11",
                 "HUSHBOX_TEST_DIR": f"{folder}/t", "HUSHBOX_NO_NOTIFY": "1",

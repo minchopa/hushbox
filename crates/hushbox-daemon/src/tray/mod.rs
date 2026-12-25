@@ -146,7 +146,6 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub struct TrayHandle {
     handle: ksni::Handle<linux::LinuxTray>,
-    state: SharedUiState,
 }
 
 #[cfg(target_os = "linux")]
@@ -156,7 +155,7 @@ impl TrayHandle {
         cmd_tx: TrayCommandSender,
     ) -> Result<Self, String> {
         use ksni::TrayMethods;
-        let tray = linux::LinuxTray::new(state.clone(), cmd_tx);
+        let tray = linux::LinuxTray::new(state, cmd_tx);
         // Keep watching D-Bus for org.kde.StatusNotifierWatcher if it is not
         // yet running at daemon startup (e.g. desktop login race or GNOME
         // AppIndicators enabled later). Headless sessions without a D-Bus
@@ -166,7 +165,7 @@ impl TrayHandle {
             .spawn()
             .await
             .map_err(|e| format!("tray: {e}"))?;
-        Ok(Self { handle, state })
+        Ok(Self { handle })
     }
 
     pub async fn refresh(&self) {
@@ -177,17 +176,12 @@ impl TrayHandle {
     pub async fn close(self) {
         self.handle.shutdown().await;
     }
-
-    pub fn state(&self) -> &SharedUiState {
-        &self.state
-    }
 }
 
 #[cfg(windows)]
 pub struct TrayHandle {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    state: SharedUiState,
 }
 
 #[cfg(windows)]
@@ -198,16 +192,14 @@ impl TrayHandle {
     ) -> Result<Self, String> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let state_clone = state.clone();
         let stop_clone = stop.clone();
         let thread = std::thread::spawn(move || {
-            windows::run_tray_thread(state_clone, cmd_tx, stop_clone, ready_tx)
+            windows::run_tray_thread(state, cmd_tx, stop_clone, ready_tx)
         });
         match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
                 stop,
                 thread: Some(thread),
-                state,
             }),
             Ok(Err(e)) => {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -226,10 +218,6 @@ impl TrayHandle {
 
     /// Dropping the handle stops the tray thread and waits for it.
     pub async fn close(self) {}
-
-    pub fn state(&self) -> &SharedUiState {
-        &self.state
-    }
 }
 
 #[cfg(windows)]
