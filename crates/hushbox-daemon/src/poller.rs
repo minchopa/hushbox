@@ -1,5 +1,6 @@
 use hushbox_core::config::wait_secs;
 use hushbox_core::atom::{parse_atom, AtomFeed};
+use hushbox_core::inbox::{InboxMail, MAX_ACCOUNT_MAILS};
 use hushbox_core::preview::MailPreview;
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
@@ -59,6 +60,8 @@ pub struct MailAccount {
     pub index: u32,
     pub tracker: NewMailTracker,
     pub unread: usize,
+    /// The mails of the last feed, for the list window. Memory only.
+    pub mails: Vec<InboxMail>,
     /// Seen in the current discovery round.
     seen: bool,
 }
@@ -70,12 +73,15 @@ impl MailAccount {
             index,
             tracker: NewMailTracker::new(20),
             unread: 0,
+            mails: Vec::new(),
             seen: true,
         }
     }
 
     fn observe(&mut self, feed: &AtomFeed) -> PollAction {
         self.unread = feed.entries.len();
+        self.mails =
+            feed.entries.iter().take(MAX_ACCOUNT_MAILS).map(|e| InboxMail::new(&self.email, e)).collect();
         match self.tracker.observe(&feed.entries) {
             MailNotification::Baseline { count } => PollAction::Baseline { count },
             MailNotification::None => PollAction::None,
@@ -136,6 +142,8 @@ pub struct SessionRuntime {
     /// may sync back as the same session.
     verified_fetch_epoch: Option<u64>,
     pub next_poll: Instant,
+    /// Unix seconds of the last feed from Gmail; 0: none yet.
+    pub synced_at: i64,
 }
 
 impl SessionRuntime {
@@ -153,6 +161,7 @@ impl SessionRuntime {
             session_epoch: 0,
             verified_fetch_epoch: None,
             next_poll: Instant::now(),
+            synced_at: 0,
         }
     }
 
@@ -189,6 +198,9 @@ impl SessionRuntime {
             && self.verified_fetch_epoch == Some(self.session_epoch);
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.verified_fetch_epoch = None;
+        if cookies.is_empty() {
+            self.forget_mails();
+        }
         self.jar.replace(cookies);
         if !preserve {
             for account in self.accounts.iter_mut() {
@@ -279,7 +291,11 @@ impl SessionRuntime {
                 }
                 action
             }
-            FeedResult::NeedLogin | FeedResult::Error { .. } => self.on_fallback_need_login(),
+            FeedResult::NeedLogin => {
+                self.forget_mails();
+                self.on_fallback_need_login()
+            }
+            FeedResult::Error { .. } => self.on_fallback_need_login(),
         })
     }
 
@@ -306,6 +322,7 @@ impl SessionRuntime {
         self.fallback_failures = self.fallback_failures.saturating_add(1);
         if self.fallback_failures >= 3 {
             self.state = PollState::NeedLogin;
+            self.forget_mails();
             PollAction::NeedLogin
         } else {
             self.state = PollState::Stale;
@@ -313,7 +330,17 @@ impl SessionRuntime {
         }
     }
 
+    /// The sign-in is gone: nothing of its mail stays in memory.
+    fn forget_mails(&mut self) {
+        for account in self.accounts.iter_mut() {
+            account.mails = Vec::new();
+        }
+    }
+
     fn mark_session_ok(&mut self) {
+        self.synced_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
         self.offline_failures = 0;
         self.fallback_failures = 0;
         self.state = PollState::Ok;
@@ -369,6 +396,7 @@ impl SessionRuntime {
                 // gets NeedLogin on every HTTP poll, and a reset would keep
                 // it from ever reaching PollState::NeedLogin.
                 self.state = PollState::Stale;
+                self.forget_mails();
                 if self.fallback_allowed(now) {
                     self.begin_fallback(now);
                     return Err(PollAction::RequestFallback);
@@ -554,6 +582,49 @@ mod tests {
         let acts = round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[7, 8])), None], now);
         assert_eq!(acts, vec![PollAction::None, new_mail(8)]);
         assert_eq!(rt.account_by_email(B).unwrap().unread, 2);
+    }
+
+    fn shown(rt: &SessionRuntime) -> Vec<(String, usize)> {
+        rt.accounts.iter().map(|a| (a.email.clone(), a.mails.len())).collect()
+    }
+
+    #[test]
+    fn the_list_follows_the_feeds() {
+        let mut rt = rt();
+        let now = Instant::now();
+        let many: Vec<u32> = (0..25).collect();
+        round(&mut rt, &[Some(feed(A, &many)), Some(feed(B, &[7])), None], now);
+        assert_eq!(shown(&rt), [(A.to_string(), MAX_ACCOUNT_MAILS), (B.to_string(), 1)]);
+        assert!(rt.synced_at > 0);
+        // Everything was read; then the first account signs out.
+        round(&mut rt, &[Some(feed(A, &[])), Some(feed(B, &[7])), None], now);
+        assert_eq!(shown(&rt), [(A.to_string(), 0), (B.to_string(), 1)]);
+        round(&mut rt, &[Some(feed(B, &[7])), None], now);
+        assert_eq!(shown(&rt), [(B.to_string(), 1)]);
+        assert_eq!(rt.accounts[0].mails[0].account, B);
+    }
+
+    #[test]
+    fn the_list_is_dropped_with_the_sign_in_only() {
+        let now = Instant::now();
+        let ready = || {
+            let mut rt = rt();
+            round(&mut rt, &[Some(feed(A, &[1, 2])), None], now);
+            rt
+        };
+        let mut rt = ready();
+        rt.on_network_error();
+        assert_eq!(shown(&rt), [(A.to_string(), 2)]);
+        round(&mut rt, &[None], now);
+        assert_eq!(shown(&rt), [(A.to_string(), 0)]);
+        let mut rt = ready();
+        rt.replace_cookies_with_source(Vec::new(), false);
+        assert_eq!(shown(&rt), [(A.to_string(), 0)]);
+        let mut rt = ready();
+        rt.apply_fetch_result(0, FeedResult::Error { kind: "x".into() });
+        assert_eq!(shown(&rt), [(A.to_string(), 2)]);
+        rt.apply_fetch_result(0, FeedResult::NeedLogin);
+        assert_eq!(shown(&rt), [(A.to_string(), 0)]);
     }
 
     #[test]

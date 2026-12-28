@@ -3,7 +3,7 @@
 // The daemon owns every value. This page sends one change at a time and then
 // shows what the daemon reports back; it never assumes that a change worked.
 
-const GRACE_CHOICES = [30, 60, 180, 300, 600, 1800];
+const GRACE_CHOICES = [10, 30, 60, 180, 300, 600, 1800];
 const $ = (id) => document.getElementById(id);
 const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
 

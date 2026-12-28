@@ -1,11 +1,11 @@
 //! The settings window. It is a viewer process of its own (`hushbox-viewer
 //! settings`), outside the slot of the Gmail viewer, so an open settings
 //! screen neither keeps Gmail alive nor is closed with it. Closing the window
-//! ends the process; a minimized one ends after the same grace period.
+//! ends the process; a minimized one stays.
 
 use crate::autostart::Autostart;
 use crate::{notify, slot, viewer, Daemon};
-use hushbox_core::config::{wait_secs, Config};
+use hushbox_core::config::Config;
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::preview::{new_mail_text, MailPreview};
 use hushbox_core::settings::{
@@ -22,39 +22,26 @@ enum Due {
     Nothing,
     /// It never said Hello.
     StartFailed,
-    /// Minimized for the whole grace period.
-    Retire,
     /// Told to stop, but still running.
     Kill,
 }
 
-/// Timers of the window process. An open window has none.
+/// Timers of the window process. An open or minimized window has none.
 #[derive(Debug)]
 enum Phase {
     Starting { since: Instant },
     Open,
-    Minimized { since: Instant },
     Stopping { since: Instant, reopen: bool },
 }
 
 impl Phase {
-    fn due(&self, now: Instant, grace_secs: u64) -> Due {
+    fn due(&self, now: Instant) -> Due {
         match self {
             Self::Starting { since } if now >= *since + Duration::from_millis(slot::SPAWN_TIMEOUT_MS) => {
                 Due::StartFailed
             }
-            Self::Minimized { since } if now >= *since + wait_secs(grace_secs) => Due::Retire,
             Self::Stopping { since, .. } if now >= *since + STOP_WAIT => Due::Kill,
             _ => Due::Nothing,
-        }
-    }
-
-    /// The window repeats its state now and then; a repeat changes nothing.
-    fn window_state(&mut self, hidden: bool, now: Instant) {
-        match self {
-            Self::Open if hidden => *self = Self::Minimized { since: now },
-            Self::Minimized { .. } if !hidden => *self = Self::Open,
-            _ => {}
         }
     }
 }
@@ -92,8 +79,7 @@ impl Daemon {
             match &mut window.phase {
                 Phase::Starting { .. } => {}
                 Phase::Stopping { reopen, .. } => *reopen = true,
-                Phase::Open | Phase::Minimized { .. } => {
-                    window.phase = Phase::Open;
+                Phase::Open => {
                     window.send(IpcMessage::Show { account_id: None, url: None }).await;
                 }
             }
@@ -152,17 +138,6 @@ impl Daemon {
     }
 
     pub async fn handle_settings_message(&mut self, msg: IpcMessage) {
-        let hidden = match msg {
-            IpcMessage::WindowHidden => Some(true),
-            IpcMessage::WindowShown => Some(false),
-            _ => None,
-        };
-        if let Some(hidden) = hidden {
-            if let Some(window) = self.settings.as_mut() {
-                window.phase.window_state(hidden, Instant::now());
-            }
-            return;
-        }
         let mut error = None;
         let mut test_sent = None;
         match msg {
@@ -260,7 +235,6 @@ impl Daemon {
     }
 
     pub async fn tick_settings(&mut self) {
-        let grace_secs = self.config.grace_secs;
         let Some(window) = self.settings.as_mut() else {
             return;
         };
@@ -278,15 +252,8 @@ impl Daemon {
             }
             return;
         }
-        match window.phase.due(Instant::now(), grace_secs) {
+        match window.phase.due(Instant::now()) {
             Due::Nothing => {}
-            Due::Retire => {
-                println!("[daemon] settings_retired reason=minimized");
-                window.phase = Phase::Stopping { since: Instant::now(), reopen: false };
-                window
-                    .send(IpcMessage::Shutdown { deadline_ms: STOP_WAIT.as_millis() as u64 })
-                    .await;
-            }
             due @ (Due::StartFailed | Due::Kill) => {
                 println!("[daemon] settings_killed reason={due:?}");
                 viewer::kill_proc(&mut window.proc);
@@ -321,50 +288,23 @@ impl Daemon {
 mod tests {
     use super::*;
 
-    const GRACE: u64 = 60;
-
     fn after(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
     }
 
     #[test]
     fn open_window_is_never_retired() {
-        let mut phase = Phase::Open;
-        phase.window_state(false, Instant::now());
-        assert_eq!(phase.due(after(10 * 24 * 3600), GRACE), Due::Nothing);
-    }
-
-    #[test]
-    fn minimized_window_is_retired_after_the_grace_period() {
-        let start = Instant::now();
-        let mut phase = Phase::Open;
-        phase.window_state(true, start);
-        // The repeated report must not start the wait again.
-        phase.window_state(true, start + Duration::from_secs(45));
-        assert_eq!(phase.due(start + Duration::from_secs(59), GRACE), Due::Nothing);
-        assert_eq!(phase.due(start + Duration::from_secs(GRACE), GRACE), Due::Retire);
-        // A shorter period takes effect while the window is minimized.
-        assert_eq!(phase.due(start + Duration::from_secs(10), 10), Due::Retire);
-        phase.window_state(false, start + Duration::from_secs(50));
-        assert_eq!(phase.due(start + Duration::from_secs(2 * GRACE), GRACE), Due::Nothing);
-    }
-
-    #[test]
-    fn huge_grace_period_never_ends_and_never_panics() {
-        let mut phase = Phase::Open;
-        phase.window_state(true, Instant::now());
-        assert_eq!(phase.due(after(10 * 24 * 3600), u64::MAX), Due::Nothing);
+        assert_eq!(Phase::Open.due(after(10 * 24 * 3600)), Due::Nothing);
     }
 
     #[test]
     fn start_and_stop_have_a_time_limit() {
         let since = Instant::now();
         let starting = Phase::Starting { since };
-        assert_eq!(starting.due(since, GRACE), Due::Nothing);
-        assert_eq!(starting.due(after(16), GRACE), Due::StartFailed);
-        let mut stopping = Phase::Stopping { since, reopen: false };
-        stopping.window_state(false, since);
-        assert_eq!(stopping.due(since, GRACE), Due::Nothing);
-        assert_eq!(stopping.due(after(4), GRACE), Due::Kill);
+        assert_eq!(starting.due(since), Due::Nothing);
+        assert_eq!(starting.due(after(16)), Due::StartFailed);
+        let stopping = Phase::Stopping { since, reopen: false };
+        assert_eq!(stopping.due(since), Due::Nothing);
+        assert_eq!(stopping.due(after(4)), Due::Kill);
     }
 }

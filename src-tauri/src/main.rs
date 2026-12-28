@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI-subsystem apps, so no console window opens.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod inbox;
 mod ipc_client;
 mod open_ext;
 mod settings;
@@ -136,6 +137,17 @@ impl ViewerCtx {
         let _ = window.navigate(url);
     }
 
+    /// Opens an account or a mail. Going to another mail of the page that is
+    /// shown loads nothing, so there is no page to wait for, and the rules for
+    /// an address the app opened must not start.
+    fn open_named(&self, window: &WebviewWindow, url: Url) {
+        if window.url().is_ok_and(|shown| same_page(&shown, &url)) {
+            let _ = window.navigate(url);
+        } else {
+            self.open_own(window, url);
+        }
+    }
+
     /// Carries out `SignInStep::Restart`: removes the page that asked for it.
     /// `on_page_shown` then opens Google's sign-in page. On a new thread,
     /// because the caller is a navigation handler, which must return before
@@ -148,6 +160,16 @@ impl ViewerCtx {
             }
         });
     }
+}
+
+/// The addresses differ only in the part after `#`, and `to` has one.
+fn same_page(shown: &Url, to: &Url) -> bool {
+    let page = |url: &Url| {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        url
+    };
+    to.fragment().is_some() && page(shown) == page(to)
 }
 
 fn main() {
@@ -168,8 +190,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The id of the Start menu entry, so its taskbar button and our windows are
+    // one.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let id: Vec<u16> = hushbox_core::service::WINDOWS_APP_ID.encode_utf16().chain([0]).collect();
+        // SAFETY: a string that ends with a zero.
+        unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    }
     let result = match parsed.mode {
         ViewerMode::Settings => settings::run(),
+        ViewerMode::Inbox => inbox::run(),
         ViewerMode::View | ViewerMode::Fetch => {
             run_viewer(parsed.mode, parsed.account_id, parsed.initial_url, parsed.hidden)
         }
@@ -194,6 +226,7 @@ fn parse_viewer_args(args: &[String]) -> Result<ViewerArgs, String> {
         Some("view") => ViewerMode::View,
         Some("fetch") => ViewerMode::Fetch,
         Some("settings") => ViewerMode::Settings,
+        Some("inbox") => ViewerMode::Inbox,
         other => return Err(format!("unknown mode: {other:?}")),
     };
     let mut account: Option<String> = None;
@@ -540,7 +573,7 @@ fn run_viewer(
 
             install_key_handler(&window, &ctx);
             if mode == ViewerMode::View {
-                watch_minimize(window.clone(), ctx.clone());
+                watch_window(window.clone(), ctx.clone());
             }
 
             let ctx_reader = ctx.clone();
@@ -662,29 +695,24 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
 }
 
 /// Keeps the daemon's idea of the window state in step with the real window.
-/// A minimized or hidden window counts as hidden: the daemon then starts the
-/// grace timer and retires the viewer (and every WebView helper process) when
-/// it expires. A window that is visible and not minimized counts as shown,
-/// which cancels the timer, so an open window is never retired.
+/// A closed window is only hidden: the daemon then starts the grace timer and
+/// retires the viewer (and every WebView helper process) when it expires. A
+/// minimized window is still open and keeps its page.
 ///
-/// No toolkit event reports minimize on every platform (tao has none on
-/// Windows, and GTK only through window-state changes), so the state is
-/// polled once a second. A change is sent at once, and the current state is
-/// repeated every REPORT_REPEAT_SECS, so one lost or out-of-order message
-/// (for example a restore that raced a Show) cannot leave an open window in
-/// the grace timer. The daemon ignores a repeat that changes nothing. On
-/// Wayland most compositors do not report the minimized state at all; there
-/// only closing the window retires the viewer.
-fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
+/// The state is polled once a second. A change is sent at once, and the current
+/// state is repeated every REPORT_REPEAT_SECS, so one lost or out-of-order
+/// message (for example a close that raced a Show) cannot leave an open window
+/// in the grace timer. The daemon ignores a repeat that changes nothing.
+fn watch_window(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
     const REPORT_REPEAT_SECS: u32 = 15;
     thread::spawn(move || {
         let mut since_report = 0u32;
         while !ctx.done.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_secs(1));
-            let (Ok(minimized), Ok(visible)) = (window.is_minimized(), window.is_visible()) else {
+            let Ok(visible) = window.is_visible() else {
                 continue;
             };
-            let hidden = (minimized || !visible) && !draft_on_screen(&window, &ctx);
+            let hidden = !visible && !draft_is_open(&window, &ctx);
             since_report += 1;
             let changed = ctx.reported_hidden.load(Ordering::SeqCst) != hidden;
             if changed || since_report >= REPORT_REPEAT_SECS {
@@ -695,14 +723,13 @@ fn watch_minimize(window: WebviewWindow, ctx: Arc<ViewerCtx>) {
     });
 }
 
-/// A minimized draft window counts as hidden, like the main window.
-fn draft_on_screen(main: &WebviewWindow, ctx: &ViewerCtx) -> bool {
+fn draft_is_open(main: &WebviewWindow, ctx: &ViewerCtx) -> bool {
     ctx.draft_windows.load(Ordering::SeqCst) > 0
-        && main.app_handle().webview_windows().iter().any(|(label, window)| {
-            label != MAIN_WINDOW
-                && window.is_visible().unwrap_or(false)
-                && !window.is_minimized().unwrap_or(false)
-        })
+        && main
+            .app_handle()
+            .webview_windows()
+            .iter()
+            .any(|(label, window)| label != MAIN_WINDOW && window.is_visible().unwrap_or(false))
 }
 
 fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
@@ -717,7 +744,7 @@ fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
 
 fn hide_window(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
     let _ = window.hide();
-    // With a draft open, `watch_minimize` finds out what is still on screen.
+    // With a draft open, `watch_window` finds out what is still on screen.
     if ctx.draft_windows.load(Ordering::SeqCst) == 0 {
         report_window_state(ctx, true);
     }
@@ -846,7 +873,7 @@ fn on_page_finished(ctx: Arc<ViewerCtx>, window: WebviewWindow, url: Url) {
     }
     let on_entry = is_entry_origin(&ctx.entry_url, &url);
     match ctx.mode {
-        ViewerMode::Settings => {}
+        ViewerMode::Settings | ViewerMode::Inbox => {}
         ViewerMode::View => {
             if on_entry {
                 if !ctx.ready_sent.swap(true, Ordering::SeqCst) {
@@ -1072,7 +1099,7 @@ fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool)
     ctx.draft_windows.fetch_add(1, Ordering::SeqCst);
     let ctx_gone = ctx.clone();
     window.on_window_event(move |event| {
-        // `watch_minimize` then reports whether anything is left on screen.
+        // `watch_window` then reports whether anything is left on screen.
         if let WindowEvent::Destroyed = event {
             ctx_gone.draft_windows.fetch_sub(1, Ordering::SeqCst);
         }
@@ -1119,7 +1146,7 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 match decide_navigation(&target) {
                     NavDecision::InApp => {
                         if let Ok(u) = Url::parse(&target) {
-                            ctx.open_own(&window, u);
+                            ctx.open_named(&window, u);
                         }
                     }
                     NavDecision::OpenExtracted(t) | NavDecision::External(t) => {
@@ -1135,6 +1162,15 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 Ok(url) if is_entry_origin(&ctx.entry_url, &url) => open_draft(ctx, &window, url, false),
                 _ => {}
             }
+        }
+        IpcMessage::Hide => {
+            let Some(window) = ctx.window() else { return };
+            for (label, draft) in window.app_handle().webview_windows() {
+                if label != MAIN_WINDOW {
+                    let _ = draft.close();
+                }
+            }
+            hide_window(&window, ctx);
         }
         // This runs on the IPC reader thread: never block it on a cookie
         // read, or later messages (Show, Shutdown) are never handled.
@@ -1206,6 +1242,18 @@ fn finish_viewer(ctx: &ViewerCtx, app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_another_mail_of_the_shown_page_loads_nothing() {
+        let same = |a: &str, b: &str| same_page(&Url::parse(a).unwrap(), &Url::parse(b).unwrap());
+        let gmail = "https://mail.google.com/mail/u/0/";
+        assert!(same(&format!("{gmail}#inbox"), &format!("{gmail}#all/19b")));
+        assert!(same(gmail, &format!("{gmail}#all/19b")));
+        assert!(!same(gmail, "https://mail.google.com/mail/u/1/#all/19b"));
+        assert!(!same("https://accounts.google.com/", &format!("{gmail}#all/19b")));
+        // Without a mail it is a real load, as before.
+        assert!(!same(gmail, gmail));
+    }
 
     /// A click on a page while nobody is signing in.
     fn decide_page(entry_url: &str, url: &Url) -> NavDecision {

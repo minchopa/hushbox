@@ -5,7 +5,7 @@
 
 use crate::{
     app_context, connect_daemon, finish_viewer, on_daemon_closed, report_window_state,
-    watch_minimize, ViewerCtx,
+    watch_window, ViewerCtx,
 };
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::paths::AppPaths;
@@ -133,7 +133,7 @@ pub fn run() -> Result<(), String> {
                     finish_viewer(&ctx_close, &app_close);
                 }
             });
-            watch_minimize(window, ctx.clone());
+            watch_window(window, ctx.clone());
             let (ctx_reader, ctx_closed) = (ctx.clone(), ctx.clone());
             ctx.client.start_reader(
                 move |msg| handle_daemon_message(&ctx_reader, msg),

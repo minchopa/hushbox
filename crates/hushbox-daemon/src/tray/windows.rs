@@ -1,4 +1,4 @@
-use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, SETTINGS_LABEL};
+use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, INBOX_LABEL, SETTINGS_LABEL};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -88,6 +88,7 @@ fn command_for(id: &str) -> Option<TrayCommand> {
         return Some(TrayCommand::Open(email.to_string()));
     }
     match id {
+        "inbox" => Some(TrayCommand::Inbox),
         "check" => Some(TrayCommand::CheckNow),
         "update-apply" => Some(TrayCommand::UpdateApply),
         "update-page" => Some(TrayCommand::UpdateOpenPage),
@@ -112,6 +113,9 @@ fn signature(ui: &UiState) -> String {
 fn build_menu(ui: &UiState) -> Result<Menu, String> {
     type Accel = tray_icon::menu::accelerator::Accelerator;
     let menu = Menu::new();
+    let inbox = MenuItem::with_id("inbox", INBOX_LABEL, true, None::<Accel>);
+    menu.append(&inbox).map_err(|e| format!("menu: {e}"))?;
+    menu.append(&PredefinedMenuItem::separator()).map_err(|e| format!("menu: {e}"))?;
     // One item per signed-in account; it opens that account's inbox in the
     // one viewer. Accounts are added and removed in Gmail's own account
     // menu, so the tray has no add or delete items.

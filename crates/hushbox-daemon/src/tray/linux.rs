@@ -1,4 +1,4 @@
-use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, SETTINGS_LABEL};
+use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, INBOX_LABEL, SETTINGS_LABEL};
 use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, Tray};
 
@@ -50,17 +50,20 @@ impl Tray for LinuxTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let snap = self.snapshot();
-        let email = match snap.accounts.first() {
-            Some(first) if !snap.needs_plain_open() => first.email.clone(),
-            _ => String::new(),
-        };
-        let _ = self.cmd_tx.send(TrayCommand::Open(email));
+        let _ = self.cmd_tx.send(TrayCommand::Inbox);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let snap = self.snapshot();
-        let mut items: Vec<MenuItem<Self>> = Vec::new();
+        let tx = self.cmd_tx.clone();
+        let inbox = StandardItem {
+            label: INBOX_LABEL.into(),
+            activate: Box::new(move |_this: &mut Self| {
+                let _ = tx.send(TrayCommand::Inbox);
+            }),
+            ..Default::default()
+        };
+        let mut items: Vec<MenuItem<Self>> = vec![inbox.into(), MenuItem::Separator];
         // One item per signed-in account; accounts are added and removed in
         // Gmail's own account menu, so there are no add or delete items.
         for account in &snap.accounts {
@@ -90,9 +93,7 @@ impl Tray for LinuxTray {
                 .into(),
             );
         }
-        if !items.is_empty() {
-            items.push(MenuItem::Separator);
-        }
+        items.push(MenuItem::Separator);
         let tx = self.cmd_tx.clone();
         items.push(
             StandardItem {

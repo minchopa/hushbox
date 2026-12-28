@@ -6,7 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const DEFAULT_POLL_SECS: u64 = 60;
-pub const DEFAULT_GRACE_SECS: u64 = 180;
+pub const DEFAULT_GRACE_SECS: u64 = 10;
+/// The default before the list window. Those versions wrote it into the file
+/// with the first changed setting, so there it is not a choice of the user.
+const OLD_DEFAULT_GRACE_SECS: u64 = 180;
 
 /// Longest wait made from a configured number of seconds (100 years). The file
 /// accepts any number above zero, but a clock cannot count that far ahead.
@@ -76,7 +79,12 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let cfg: Config = toml::from_str(&text).map_err(|e| format!("config parse: {e}"))?;
+                let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("config parse: {e}"))?;
+                // Every version with the new default also writes this key.
+                let old_file = !toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("notification_preview"));
+                if old_file && cfg.grace_secs == OLD_DEFAULT_GRACE_SECS {
+                    cfg.grace_secs = DEFAULT_GRACE_SECS;
+                }
                 cfg.validate()?;
                 Ok(cfg)
             }
@@ -219,6 +227,21 @@ mod tests {
         assert_eq!(set("hidden").unwrap().notification_preview, PreviewMode::Hidden);
         // Never guess: a typing mistake must not show what should be hidden.
         assert!(set("hiden").is_err());
+    }
+
+    #[test]
+    fn the_old_default_wait_becomes_the_new_one() {
+        let path = std::env::temp_dir().join(format!("hbx-cfg-grace-{}.toml", std::process::id()));
+        let grace = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Config::load(&path).unwrap().grace_secs
+        };
+        assert_eq!(grace("poll_secs = 60\n"), DEFAULT_GRACE_SECS);
+        assert_eq!(grace("grace_secs = 180\n"), DEFAULT_GRACE_SECS);
+        assert_eq!(grace("grace_secs = 60\n"), 60);
+        // Chosen in this version.
+        assert_eq!(grace("grace_secs = 180\nnotification_preview = \"full\"\n"), 180);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

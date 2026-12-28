@@ -2,6 +2,7 @@ pub mod atom;
 pub mod config;
 pub mod cookie;
 pub mod feed;
+pub mod inbox;
 pub mod ipc;
 pub mod mailto;
 pub mod navigation;

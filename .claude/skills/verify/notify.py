@@ -47,7 +47,7 @@ if "HBX_T" not in os.environ:
             shutil.rmtree(T, ignore_errors=True)
 
     with ThreadPoolExecutor() as pool:
-        results = list(pool.map(run, ("modes", "after_release", "settings")))
+        results = list(pool.map(run, ("modes", "inbox", "settings")))
     for result in results:
         print(result.stdout, end="")
     print(f"== look at the screenshots in {shots}")
@@ -207,25 +207,8 @@ def modes():
     stop(process)
 
 
-def after_release():
-    process = start("poll_secs = 14\ngrace_secs = 3\n", "--show")
-    if not check("the window opens", wait(lambda: "spawning->visible" in log())):
-        return stop(process)
-    time.sleep(2)
-    before = pss(helpers())
-    x11("close", "Hushbox")
-    check("the memory is freed", wait(lambda: not helpers(), 10),
-          f"{before:.0f} MB of window processes, now {pss(helpers()):.0f} MB")
-    check("new mail still notifies", wait(lambda: shown, 16))
-    begin = time.monotonic()
-    if shown:
-        click(shown[0])
-    check("a click opens the window again", wait(lambda: x11("visible", "Hushbox")),
-          f"{time.monotonic() - begin:.1f} s")
-    check("the daemon ends cleanly", stop(process) == 0)
-
-
-def settings():
+def pointer():
+    """Returns a function that clicks at a place of the screen."""
     x, xtst = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
     x.XOpenDisplay.restype = ctypes.c_void_p
     display = ctypes.c_void_p(x.XOpenDisplay(None))
@@ -237,7 +220,40 @@ def settings():
             time.sleep(0.1)
             xtst.XTestFakeButtonEvent(display, 1, down, 0)
         x.XSync(display, 0)
+    return x, xtst, display, press
 
+
+def inbox():
+    """The list window: a notification brings it, a mail opens Gmail."""
+    process = start("poll_secs = 2\ngrace_secs = 3\n")
+    if not check("new mail notifies", wait(lambda: shown)):
+        return stop(process)
+    check("no window process runs before", not helpers())
+    begin = time.monotonic()
+    click(shown[0])
+    check("a click on the notification shows the list", wait(lambda: x11("visible", "Hushbox")),
+          f"{time.monotonic() - begin:.1f} s from nothing")
+    time.sleep(2)
+    check("screenshot inbox.png", x11("shot", SHOTS + "/inbox.png"))
+    only_list = helpers()
+    check("the list runs no WebView", set(only_list.values()) == {"hushbox-viewer"},
+          f"{pss(only_list):.0f} MB")
+    press = pointer()[3]
+    # Without a window manager the window is at 0,0. Look at inbox.png if the
+    # layout changed and this misses the first mail.
+    press(200, 140)
+    check("a click on a mail opens it in Gmail",
+          wait(lambda: "mail=true" in log() and "spawning->visible" in log()))
+    time.sleep(2)
+    check("screenshot inbox-gmail.png", x11("shot", SHOTS + "/inbox-gmail.png"))
+    print(f"      with Gmail: {pss(helpers()):.0f} MB")
+    check("no mail or account in the log", not any(t in log() for t in ("Mock", "example.invalid")))
+    check("the daemon ends cleanly", stop(process) == 0)
+    check("nothing is left", wait(lambda: not helpers(), 5))
+
+
+def settings():
+    x, xtst, display, press = pointer()
     process = start("poll_secs = 600\n", "--settings")
     if not check("the settings window opens", wait(lambda: "settings_open pid=" in log())):
         return stop(process)

@@ -1,19 +1,20 @@
 # Hushbox
 
-Hushbox is an ultra-lightweight desktop webmail client built with Rust and Tauri v2. It splits the app into two processes: a small resident daemon written in pure Rust (~10 MB idle) and a WebView viewer that exits completely, along with its helper processes, when you close or minimize the window.
+Hushbox is an ultra-lightweight desktop webmail client built with Rust and Tauri v2. It splits the app into two processes: a small resident daemon written in pure Rust (~10 MB idle) and windows that run only when needed. A light native list of your unread mail can stay open all day; Gmail itself opens for a mail, a reply or the full view, and leaves memory when you close it.
 
 Hushbox currently supports Gmail and Google Workspace. Service-specific endpoints, hosts, and feed parsing are isolated so additional webmail providers can be added later.
 
 ## Features
 
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
-- System tray that lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
+- Light inbox window: the unread mails of every account with sender, subject and the start of the text, drawn with native controls instead of a WebView. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. A click on a mail opens it in Gmail.
+- System tray that shows the inbox window, lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.
 - Mail links: as the default mail app, Hushbox opens a `mailto:` link as a Gmail draft in a window of its own, without disturbing the main window.
 - Update notice with one-click install: signed releases from GitHub, both programs replaced together, automatic return to the previous version if the new one does not start.
 - Settings window: the running version, a check for updates, the daily check, notifications, start at login and the grace period. Changes are saved at once and need no restart.
-- Minimal idle footprint: closing the window stops the viewer and all WebKit/WebView helper processes; only the small daemon remains.
+- Minimal idle footprint: closing Gmail stops its viewer and all WebKit/WebView helper processes. The daemon and the inbox window together use about 50 MB on Linux.
 
 ## Architecture
 
@@ -32,12 +33,16 @@ src-tauri               hushbox-viewer (Tauri v2): the WebView child process.
                         It handles login, cookies, navigation/download rules,
                         and hidden `fetch` mode fallback, and exits when the
                         window is closed or the daemon goes away. `settings`
-                        mode is a separate process with the settings window.
+                        mode is a separate process with the settings window,
+                        `inbox` mode one with the inbox window (GTK or Win32,
+                        no WebView).
 ```
 
-The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one Gmail viewer exists at a time; switching accounts navigates that viewer to the other account's `/mail/u/N/`. The daemon finds the signed-in accounts by reading `/mail/u/0/feed/atom`, `/mail/u/1/feed/atom`, ... until Gmail repeats an account or asks for sign-in, and drops an account that no longer appears. After the window is closed or minimized, the daemon waits for a grace period (180 seconds by default), then shuts the viewer down and reclaims its memory. Restoring a minimized window before then keeps the viewer running. On Wayland, most compositors do not report the minimized state, so only closing the window retires the viewer.
+The daemon spawns the viewer on demand and communicates over a Unix domain socket on Linux or a Windows named pipe on Windows. Only one Gmail viewer exists at a time; switching accounts navigates that viewer to the other account's `/mail/u/N/`. The daemon finds the signed-in accounts by reading `/mail/u/0/feed/atom`, `/mail/u/1/feed/atom`, ... until Gmail repeats an account or asks for sign-in, and drops an account that no longer appears. After the Gmail window is closed, the daemon waits for a grace period (10 seconds by default), then shuts the viewer down and reclaims its memory. Opening Gmail again before then keeps the viewer running. A minimized Gmail window stays as it is. 「Gmail 닫기」 in the inbox window closes Gmail without going to its window.
 
-The settings window is a second viewer process with its own WebView profile (`profiles/settings`) that shows only the page in `dist/`. It is independent of the Gmail viewer: opening it does not start Gmail, and it neither keeps a hidden Gmail viewer alive nor ends with it. Closing it ends its process at once; minimizing it ends it after the same grace period.
+The inbox window shows what the regular check of the Atom feeds brings, up to 20 unread mails for each account. A mail you have read leaves the list with the next check. The list is kept in memory only and is dropped when you sign out. Hushbox started at login stays in the tray until you open it; `hushbox-daemon --gmail` opens Gmail directly.
+
+The settings window is a second viewer process with its own WebView profile (`profiles/settings`) that shows only the page in `dist/`. It is independent of the Gmail viewer: opening it does not start Gmail, and it neither keeps a hidden Gmail viewer alive nor ends with it. Closing it ends its process at once.
 
 ## Security model and known limitations
 
@@ -114,7 +119,7 @@ hushbox-daemon --settings
 | Daily update check | `update_check` in `config.toml` | on |
 | Notifications for new mail, sign-in and updates | `notifications` in `config.toml` | on |
 | What a new-mail notification shows: `full` (sender, subject and the start of the text), `subject` (sender and subject) or `hidden` (only that mail arrived) | `notification_preview` in `config.toml` | `full` |
-| Grace period before a hidden window's memory is freed | `grace_secs` in `config.toml` | 180 seconds |
+| Grace period before the memory of a closed Gmail window is freed | `grace_secs` in `config.toml` | 10 seconds |
 | Start at login | Windows: the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Linux: `~/.config/autostart/hushbox.desktop` | off |
 
 - Every change is saved and applied at once. A value edited in `config.toml` by hand still needs a restart of the daemon. Saving from the window rewrites the file without its comments.

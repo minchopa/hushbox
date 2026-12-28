@@ -337,7 +337,7 @@ def inside(name, folder):
     if "ask" in run:
         daemon = play_daemon(run["ask"], env, log)
     else:
-        daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--show"]),
+        daemon = subprocess.Popen([RELEASE / "hushbox-daemon", *([] if run.get("hidden") else ["--gmail"]),
                                    *(["mailto:a@example.invalid?subject=x"] if run.get("draft") else [])], env=env,
                                   stdout=log, stderr=subprocess.STDOUT)
     opened = folder / "opened"
@@ -348,7 +348,7 @@ def inside(name, folder):
     while time.time() < end and time.time() - last < (run.get("quiet", 6) if Fake.seen else 30):
         # Denied until the daemon has read the feed.
         if reopen and Fake.inboxes == 1:
-            subprocess.run([RELEASE / "hushbox-daemon", "--show", "--account", USER], env=env,
+            subprocess.run([RELEASE / "hushbox-daemon", "--account", USER], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             reopen = "open_allowed" not in (folder / "log").read_text()
         now = (len(Fake.seen), len(out()))

@@ -134,6 +134,7 @@ fn viewer_args(
         ViewerMode::View => "view",
         ViewerMode::Fetch => "fetch",
         ViewerMode::Settings => "settings",
+        ViewerMode::Inbox => "inbox",
     };
     let mut args = vec![
         mode_arg.to_string(),

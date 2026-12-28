@@ -1,4 +1,5 @@
 use crate::cookie::{CookieEntry, SecretBytes};
+use crate::inbox::InboxState;
 use crate::settings::{SettingChange, SettingsState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,6 +27,8 @@ pub enum ViewerMode {
     /// The settings window: a process of its own that shows only the bundled
     /// settings page.
     Settings,
+    /// The list window: a process of its own without a WebView.
+    Inbox,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +101,9 @@ pub enum IpcMessage {
     Compose {
         url: String,
     },
+    /// Daemon to Gmail viewer: hide the main window and close the drafts, as
+    /// if the user had closed them.
+    Hide,
     /// Settings window to daemon. Accepted only on a connection that was
     /// authenticated for `ViewerMode::Settings`; each one is answered with
     /// `SettingsState`.
@@ -112,6 +118,21 @@ pub enum IpcMessage {
     /// Daemon to settings window: the values as they are now.
     SettingsState {
         state: SettingsState,
+    },
+    /// List window to daemon. Accepted only on a connection that was
+    /// authenticated for `ViewerMode::Inbox`. It names a mail by its id, never
+    /// by an address; an empty id opens the account's inbox.
+    InboxOpenMail {
+        account: String,
+        id: String,
+    },
+    InboxOpenGmail,
+    /// Close Gmail now and free its memory.
+    InboxCloseGmail,
+    InboxRefresh,
+    /// Daemon to list window: the list as it is now.
+    InboxState {
+        state: InboxState,
     },
 }
 
@@ -155,12 +176,19 @@ impl fmt::Debug for IpcMessage {
             // Addresses and text of a mail: never shown.
             IpcMessage::ComposeRequest { .. } => write!(f, "ComposeRequest"),
             IpcMessage::Compose { .. } => write!(f, "Compose"),
+            IpcMessage::Hide => write!(f, "Hide"),
             IpcMessage::SettingsLoad => write!(f, "SettingsLoad"),
             IpcMessage::SettingsChange { change } => write!(f, "SettingsChange {{ {change:?} }}"),
             IpcMessage::SettingsCheckUpdate => write!(f, "SettingsCheckUpdate"),
             IpcMessage::SettingsInstallUpdate => write!(f, "SettingsInstallUpdate"),
             IpcMessage::SettingsTestNotification => write!(f, "SettingsTestNotification"),
             IpcMessage::SettingsState { .. } => write!(f, "SettingsState"),
+            // An address and mail text: never shown.
+            IpcMessage::InboxOpenMail { .. } => write!(f, "InboxOpenMail"),
+            IpcMessage::InboxOpenGmail => write!(f, "InboxOpenGmail"),
+            IpcMessage::InboxCloseGmail => write!(f, "InboxCloseGmail"),
+            IpcMessage::InboxRefresh => write!(f, "InboxRefresh"),
+            IpcMessage::InboxState { .. } => write!(f, "InboxState"),
         }
     }
 }

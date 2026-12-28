@@ -70,24 +70,24 @@ alive() { kill -0 "$pid" 2>/dev/null; }
 
 if [ "$HBX_PART" = gmail ]; then
 echo "== close and free the memory"
-start --show --grace-secs 3
+start --gmail --grace-secs 3
 check "Gmail window opens" seen 'spawning->visible'
 [ "$fails" -eq 0 ] || exit 1
 check "WebKit runs" running; sleep 2; check "screenshot gmail.png" shot gmail
 check "asks the window to close" close Hushbox
 check "closing starts the grace period" seen 'visible->grace'
-"$bin" --mock > /dev/null 2>&1
+"$bin" --mock --gmail > /dev/null 2>&1
 check "opening again in the grace period keeps the viewer" seen 'grace->visible'
 close Hushbox
 check "the viewer ends after the grace period" seen 'stopping->idle'
 check "no viewer or WebKit process is left" gone
 
 echo "== interruption"
-"$bin" --mock > /dev/null 2>&1; check "opens again" seen 'spawning->visible'
+"$bin" --mock --gmail > /dev/null 2>&1; check "opens again" seen 'spawning->visible'
 kill -9 "$(helpers | grep viewer | head -1 | cut -d/ -f3)"
 check "a killed viewer returns to idle" seen '\->idle'
 check "the daemon still runs" alive
-"$bin" --mock > /dev/null 2>&1; check "opens after the crash" seen 'spawning->visible'
+"$bin" --mock --gmail > /dev/null 2>&1; check "opens after the crash" seen 'spawning->visible'
 kill -9 "$pid"; wait "$pid" 2>/dev/null
 check "a killed daemon leaves no viewer behind" gone
 elif [ "$HBX_PART" = draft ]; then
@@ -105,7 +105,7 @@ close "$draft"
 check "closing the draft starts the grace period" seen 'visible->grace'
 "$bin" --mock 'mailto:b@example.invalid' > /dev/null 2>&1
 check "another link in the grace period keeps the viewer" seen 'grace->visible'
-sleep 1; "$bin" --mock > /dev/null 2>&1; sleep 1
+sleep 1; "$bin" --mock --gmail > /dev/null 2>&1; sleep 1
 check "a plain start shows the main window too" visible Hushbox
 close Hushbox; sleep 4
 check "the draft stays when the main window closes" visible "$draft"
@@ -115,7 +115,7 @@ check "the viewer ends after the last window" seen 'stopping->idle'
 check "nothing is left" gone
 echo "== many links at once while the viewer starts, then a plain start"
 for i in 1 2 3; do "$bin" --mock "mailto:$i@example.invalid" > /dev/null 2>&1; done
-"$bin" --mock > /dev/null 2>&1
+"$bin" --mock --gmail > /dev/null 2>&1
 check "opens" seen 'spawning->visible'; sleep 3
 check "the main window is on screen" visible Hushbox
 check "so is a draft" visible "$draft"
@@ -125,7 +125,7 @@ else
 echo "== huge grace period in the config file"
 mkdir -p "$HUSHBOX_TEST_DIR/config"
 echo 'grace_secs = 9223372036854775807' > "$HUSHBOX_TEST_DIR/config/config-mock.toml"
-start --show
+start --gmail
 check "Gmail window opens" seen 'spawning->visible'
 [ "$fails" -eq 0 ] || exit 1
 sleep 1; close Hushbox

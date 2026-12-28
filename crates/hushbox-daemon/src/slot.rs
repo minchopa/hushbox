@@ -151,8 +151,8 @@ pub fn transition(
                     ViewerMode::View => S::Visible {
                         account_id: account_id.clone(),
                     },
-                    // The settings window never uses this slot.
-                    ViewerMode::Fetch | ViewerMode::Settings => S::Fetching { account_id },
+                    // The settings and list windows never use this slot.
+                    ViewerMode::Fetch | ViewerMode::Settings | ViewerMode::Inbox => S::Fetching { account_id },
                 };
             }
             vec![]

@@ -505,6 +505,7 @@ impl Daemon {
         );
         self.stop_viewer().await;
         self.reset_slot();
+        let show = self.stop_inbox().await || show;
         let settings = self.stop_settings().await;
         if let Err(e) = install.swap(&lock, from, version, &SystemFiles, SwapMode::NATIVE) {
             self.reopen(show, settings).await;
@@ -576,7 +577,7 @@ impl Daemon {
 
     async fn reopen(&mut self, show: bool, settings: bool) {
         if show && !self.quitting {
-            self.open_account("").await;
+            self.open_inbox().await;
         }
         if settings && !self.quitting {
             self.open_settings().await;

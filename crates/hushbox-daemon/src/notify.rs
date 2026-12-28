@@ -99,13 +99,8 @@ pub fn register_app_id(data_dir: &std::path::Path) {
     unsafe { RegCloseKey(key) };
 }
 
-/// `title` and `body` are made by `new_mail_text`. A click opens the account.
-pub fn notify_new_mail(
-    account_id: &str,
-    title: &str,
-    body: &str,
-    cmd_tx: TrayCommandSender,
-) -> bool {
+/// `title` and `body` are made by `new_mail_text`. A click shows the list window.
+pub fn notify_new_mail(title: &str, body: &str, cmd_tx: TrayCommandSender) -> bool {
     if !enabled() {
         return false;
     }
@@ -119,12 +114,11 @@ pub fn notify_new_mail(
         .action("default", "열기");
     match notification.show() {
         Ok(handle) => {
-            let account_id = account_id.to_string();
             std::thread::spawn(move || {
                 handle.wait_for_action(move |action| {
                     if action == "default" {
                         println!("[daemon] notification_click kind=new_mail");
-                        let _ = cmd_tx.send(TrayCommand::Open(account_id.clone()));
+                        let _ = cmd_tx.send(TrayCommand::Inbox);
                     }
                 });
             });
@@ -266,7 +260,7 @@ mod tests {
     fn switch_silences_notifications() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_enabled(false);
-        assert!(!notify_new_mail("a", "a", "b", tx.clone()));
+        assert!(!notify_new_mail("a", "b", tx.clone()));
         assert!(!notify_test("a", "b"));
         assert!(!notify_need_login("", "Gmail", tx.clone()));
         assert!(!notify_update_available("9.9.9", false, tx));

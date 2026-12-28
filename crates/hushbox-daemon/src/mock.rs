@@ -48,7 +48,7 @@ impl MockFeedServer {
             let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
             while !stop2.load(Ordering::Relaxed) && Instant::now() < deadline {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_conn(stream, port, &state),
+                    Ok((stream, _)) => handle_conn(stream, &state),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
                     }
@@ -71,7 +71,7 @@ impl Drop for MockFeedServer {
     }
 }
 
-fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) {
+fn handle_conn(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
     // On Windows an accepted socket is non-blocking like its listener. Reading
     // would then end before the request arrives, and closing the connection
     // with the request unread resets it.
@@ -174,7 +174,7 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
     let mut entries_xml = String::new();
     for i in 1..=entries {
         entries_xml.push_str(&format!(
-            "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"http://127.0.0.1:{port}/mock/{account}/msg/{i}\"/><modified>2026-12-17T00:00:00Z</modified><author><name>Mock &lt;i&gt;sender&lt;/i&gt;</name></author><summary>{MOCK_SUMMARY}</summary></entry>"
+            "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"https://mail.google.com/mail/u/0?message_id={i:x}&amp;view=conv\"/><modified>2026-12-17T00:00:00Z</modified><author><name>Mock &lt;i&gt;sender&lt;/i&gt;</name></author><summary>{MOCK_SUMMARY}</summary></entry>"
         ));
     }
     let xml = format!(
@@ -203,7 +203,7 @@ mod tests {
         // non-blocking.
         stream.set_nonblocking(true).unwrap();
         let state = Arc::new(Mutex::new(MockState { accounts: Vec::new(), counts: HashMap::new() }));
-        let server = thread::spawn(move || handle_conn(stream, port, &state));
+        let server = thread::spawn(move || handle_conn(stream, &state));
         // The request comes late and in two parts.
         for part in ["GET /mock/session/entry HTTP/1.1\r\n", "Host: x\r\n\r\n"] {
             thread::sleep(Duration::from_millis(100));

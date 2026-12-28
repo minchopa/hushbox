@@ -17,6 +17,8 @@ pub struct AuthState {
     viewer: Arc<Mutex<ExpectedAuth>>,
     /// The settings window runs beside the Gmail viewer, with its own token.
     settings: Arc<Mutex<ExpectedAuth>>,
+    /// So does the list window.
+    inbox: Arc<Mutex<ExpectedAuth>>,
 }
 
 #[derive(Default)]
@@ -31,6 +33,7 @@ impl AuthState {
         match mode {
             ViewerMode::View | ViewerMode::Fetch => &self.viewer,
             ViewerMode::Settings => &self.settings,
+            ViewerMode::Inbox => &self.inbox,
         }
     }
 
@@ -542,6 +545,15 @@ fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
                 | M::SettingsInstallUpdate
                 | M::SettingsTestNotification
         ),
+        ViewerMode::Inbox => matches!(
+            msg,
+            M::InboxOpenMail { .. }
+                | M::InboxOpenGmail
+                | M::InboxCloseGmail
+                | M::InboxRefresh
+                | M::SettingsRequest
+                | M::QuitRequest
+        ),
     }
 }
 
@@ -687,6 +699,26 @@ mod tests {
         drop(client);
         conn.await.unwrap();
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn only_the_list_window_may_open_mails() {
+        let messages = [
+            IpcMessage::InboxOpenMail { account: "a@example.invalid".into(), id: "1".into() },
+            IpcMessage::InboxOpenGmail,
+            IpcMessage::InboxCloseGmail,
+            IpcMessage::InboxRefresh,
+        ];
+        for msg in &messages {
+            assert!(viewer_may_send(ViewerMode::Inbox, msg));
+            for mode in [ViewerMode::View, ViewerMode::Fetch, ViewerMode::Settings] {
+                assert!(!viewer_may_send(mode, msg), "{mode:?} {msg:?}");
+            }
+            assert!(!format!("{msg:?}").contains("example"));
+        }
+        for msg in [IpcMessage::Ready, IpcMessage::SettingsLoad, IpcMessage::CookieSync { cookies: Vec::new(), from_fetch: false }] {
+            assert!(!viewer_may_send(ViewerMode::Inbox, &msg), "{msg:?}");
+        }
     }
 
     fn settings_messages() -> Vec<IpcMessage> {

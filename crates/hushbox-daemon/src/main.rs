@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod inbox;
 mod ipc;
 mod jar;
 mod mock;
@@ -16,6 +17,7 @@ mod viewer;
 
 use hushbox_core::config::{wait_secs, Config};
 use hushbox_core::cookie::{CookieEntry, SecretString};
+use hushbox_core::inbox::message_url;
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
@@ -38,12 +40,17 @@ use tray::{AccountUi, SharedUiState, TrayCommand, TrayCommandSender, TrayHandle,
 const QUEUED_OPEN_SECS: u64 = 30;
 /// Most drafts that wait for a starting viewer.
 const MAX_WAITING_DRAFTS: usize = 10;
+/// Wait after "Gmail 닫기" in the list window: time for Gmail to save a draft.
+const CLOSE_SOON: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default)]
 struct Args {
     mock: bool,
     mock_nocookies: bool,
+    /// Show the list window.
     show: bool,
+    /// Open Gmail itself instead of the list.
+    gmail: bool,
     show_account: Option<String>,
     grace_secs: Option<u64>,
     /// Started by the daemon of this version as part of an update.
@@ -56,7 +63,7 @@ struct Args {
     mailto: Option<String>,
 }
 
-const USAGE: &str = "usage: hushbox-daemon [--show] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N] [mailto:LINK]";
+const USAGE: &str = "usage: hushbox-daemon [--show] [--gmail] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N] [mailto:LINK]";
 
 #[derive(Debug)]
 enum Command {
@@ -81,6 +88,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 args.mock_nocookies = true;
             }
             "--show" => args.show = true,
+            "--gmail" => args.gmail = true,
             "--account" => {
                 let email = value()?;
                 if email.trim().is_empty() || email.starts_with('-') {
@@ -380,6 +388,10 @@ struct Daemon {
     viewer: Option<viewer::ViewerProc>,
     slot: SlotState,
     settings: Option<settings::SettingsWindow>,
+    inbox: Option<inbox::InboxWindow>,
+    door: inbox::Door,
+    /// Gmail was closed from the list window: free it without the full wait.
+    close_soon: bool,
     grace_deadline: Option<Instant>,
     spawn_deadline: Option<Instant>,
     fetch_deadline: Option<Instant>,
@@ -389,6 +401,10 @@ struct Daemon {
     /// Last logged discovery summary (logged again only when it changes).
     /// Account of the latest open request; empty for a plain open.
     last_named_open: String,
+    /// Message to open in that account.
+    last_named_mail: Option<String>,
+    /// Address asked for while the viewer was starting with another one.
+    late_open: Option<String>,
     /// The user asked for the main window while a viewer was starting or
     /// stopping. Without that, a viewer started for a draft keeps it hidden.
     main_wanted: bool,
@@ -443,7 +459,11 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         let request = match &args.mailto {
             Some(link) => IpcMessage::ComposeRequest { mailto: link.clone() },
-            None => IpcMessage::Show { account_id: args.show_account.clone(), url: None },
+            // An empty name asks for Gmail, none at all for the list window.
+            None => IpcMessage::Show {
+                account_id: args.show_account.clone().or(args.gmail.then(String::new)),
+                url: None,
+            },
         };
         match ipc::bind_listener(&paths.socket_path, request).await? {
             ipc::BindResult::ExistingInstance => {
@@ -510,7 +530,9 @@ async fn run(args: Args) -> Result<(), String> {
         status: "절전 중".into(),
         ..Default::default()
     }));
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
+    let door = inbox::Door::default();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
+    let mut cmd_rx = door.guard(cmd_rx);
     let tray = match TrayHandle::spawn(ui_state.clone(), cmd_tx.clone()).await {
         Ok(handle) => {
             println!("[daemon] tray=ok");
@@ -524,7 +546,8 @@ async fn run(args: Args) -> Result<(), String> {
 
     let client = build_http_client()?;
     let auth = ipc::AuthState::default();
-    let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<ipc::IpcEvent>();
+    let (ipc_tx, ipc_rx) = mpsc::unbounded_channel::<ipc::IpcEvent>();
+    let mut ipc_rx = door.guard(ipc_rx);
     let ipc_server = ipc::IpcServer::start(listener, ipc_tx.clone(), auth.clone());
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<update::UpdateMsg>();
     let updater = update::Updater::new(
@@ -547,6 +570,9 @@ async fn run(args: Args) -> Result<(), String> {
         viewer: None,
         slot: SlotState::Idle,
         settings: None,
+        inbox: None,
+        door: door.clone(),
+        close_soon: false,
         grace_deadline: None,
         spawn_deadline: None,
         fetch_deadline: None,
@@ -554,6 +580,8 @@ async fn run(args: Args) -> Result<(), String> {
         pending_fetch_epoch: None,
         pending_fallback: None,
         last_named_open: String::new(),
+        last_named_mail: None,
+        late_open: None,
         main_wanted: false,
         drafts: Vec::new(),
         queued_open: None,
@@ -588,8 +616,10 @@ async fn run(args: Args) -> Result<(), String> {
 
     if let Some(link) = &args.mailto {
         daemon.compose(link).await;
-    } else if args.show {
+    } else if args.gmail {
         daemon.open_account("").await;
+    } else if args.show {
+        daemon.open_inbox().await;
     }
     if args.settings {
         daemon.open_settings().await;
@@ -654,18 +684,25 @@ impl Daemon {
     /// soon as a poll confirms it. Switching accounts navigates the open
     /// viewer.
     async fn open_account(&mut self, email: &str) {
+        self.open_mail(email, None).await;
+    }
+
+    /// The same, at the message with this id if Gmail gave one.
+    async fn open_mail(&mut self, email: &str, message: Option<String>) {
         self.queued_open = None;
         self.last_named_open = email.to_string();
+        self.last_named_mail = message;
         let url = if email.is_empty() {
             None
         } else {
             match self.session.resolve_open_index(email) {
                 Ok(index) => {
-                    println!("[daemon] open_allowed index={index}");
+                    let mail = self.last_named_mail.as_deref().and_then(|id| message_url(index, id));
+                    println!("[daemon] open_allowed index={index} mail={}", mail.is_some());
                     if self._mock_server.is_some() {
                         None
                     } else {
-                        Some(mail_url_for(index))
+                        Some(mail.unwrap_or_else(|| mail_url_for(index)))
                     }
                 }
                 Err(reason) => {
@@ -681,6 +718,9 @@ impl Daemon {
             }
         };
         self.main_wanted = true;
+        if matches!(self.slot, SlotState::Spawning { mode: ViewerMode::View, .. }) && url.is_some() {
+            self.late_open = url.clone();
+        }
         self.dispatch_slot_event(SlotEvent::OpenRequest {
             account_id: SESSION_PROFILE_ID.to_string(),
             url,
@@ -749,7 +789,8 @@ impl Daemon {
             self.queued_open = None;
             println!("[daemon] queued_open_expired");
         } else if self.session.resolve_open_index(&email).is_ok() {
-            self.open_account(&email).await;
+            let message = self.last_named_mail.take();
+            self.open_mail(&email, message).await;
         }
     }
 
@@ -758,6 +799,7 @@ impl Daemon {
             return;
         }
         self.dirty = false;
+        self.push_inbox().await;
         {
             let Ok(mut ui) = self.ui_state.lock() else {
                 return;
@@ -814,8 +856,12 @@ impl Daemon {
             }
             SlotState::Grace { .. } => {
                 if self.grace_deadline.is_none() {
-                    self.grace_deadline =
-                        Some(now + wait_secs(self.config.grace_secs));
+                    let wait = if std::mem::take(&mut self.close_soon) {
+                        CLOSE_SOON
+                    } else {
+                        wait_secs(self.config.grace_secs)
+                    };
+                    self.grace_deadline = Some(now + wait);
                 }
                 self.spawn_deadline = None;
                 self.fetch_deadline = None;
@@ -933,6 +979,7 @@ impl Daemon {
             self.sync_deadlines(Instant::now());
             self.mark_dirty();
             if matches!(self.slot, SlotState::Idle) {
+                self.late_open = None;
                 // The viewer they waited for did not start; that was reported.
                 self.drafts.clear();
                 if let Some(id) = self.pending_fallback.take() {
@@ -1024,13 +1071,14 @@ impl Daemon {
 
         // A starting viewer waits only a few seconds for its HelloAck; a poll on
         // a slow network would hold up this loop for longer.
-        if !matches!(self.slot, SlotState::Spawning { .. }) && !self.settings_starting() {
+        if !matches!(self.slot, SlotState::Spawning { .. }) && !self.settings_starting() && !self.inbox_starting() {
             self.poll_session().await;
         }
         self.resume_queued_open().await;
         self.updater.tick();
         self.update_ui().await;
         self.tick_settings().await;
+        self.tick_inbox().await;
     }
 
     /// One poll round of the shared session: u/0 decides the session state
@@ -1144,7 +1192,7 @@ impl Daemon {
                 let account = (self.session.accounts.len() > 1).then_some(email.as_str());
                 let (title, body) =
                     new_mail_text(self.config.notification_preview, account, count, &mails);
-                let notified = notify::notify_new_mail(&email, &title, &body, self.cmd_tx.clone());
+                let notified = notify::notify_new_mail(&title, &body, self.cmd_tx.clone());
                 println!("[daemon] account=u/{index} new_mail={count} notified={notified}");
                 self.mark_dirty();
             }
@@ -1203,8 +1251,10 @@ impl Daemon {
         match ev {
             ipc::IpcEvent::ClientShow { account_id } => {
                 // A second start may name an account email (--account).
-                let email = account_id.unwrap_or_default();
-                self.open_account(&email).await;
+                match account_id {
+                    Some(email) => self.open_account(&email).await,
+                    None => self.open_inbox().await,
+                }
             }
             ipc::IpcEvent::UpdateRequest => self.request_update().await,
             ipc::IpcEvent::SettingsRequest => self.open_settings().await,
@@ -1217,6 +1267,15 @@ impl Daemon {
             }
             ipc::IpcEvent::ViewerDisconnected { conn_id } if self.is_settings_conn(conn_id) => {
                 self.settings_disconnected();
+            }
+            ipc::IpcEvent::ViewerHello { conn_id, mode: ViewerMode::Inbox, out, .. } => {
+                self.inbox_hello(conn_id, out).await;
+            }
+            ipc::IpcEvent::ViewerMessage { conn_id, msg } if self.is_inbox_conn(conn_id) => {
+                self.handle_inbox_message(msg).await;
+            }
+            ipc::IpcEvent::ViewerDisconnected { conn_id } if self.is_inbox_conn(conn_id) => {
+                self.inbox_disconnected();
             }
             ipc::IpcEvent::ViewerHello {
                 conn_id,
@@ -1253,7 +1312,8 @@ impl Daemon {
                     .await;
                 if mode == ViewerMode::View {
                     if std::mem::take(&mut self.main_wanted) {
-                        self.send_to_viewer(IpcMessage::Show { account_id: None, url: None }).await;
+                        let url = self.late_open.take();
+                        self.send_to_viewer(IpcMessage::Show { account_id: None, url }).await;
                     }
                     self.send_drafts().await;
                 }
@@ -1391,6 +1451,7 @@ impl Daemon {
             TrayCommand::Quit => {
                 self.request_quit().await;
             }
+            TrayCommand::Inbox => self.open_inbox().await,
             TrayCommand::Open(email) => {
                 self.open_account(&email).await;
             }
@@ -1422,6 +1483,7 @@ impl Daemon {
     async fn shutdown_all(&mut self) {
         self.stop_viewer().await;
         self.stop_settings().await;
+        self.stop_inbox().await;
         if let Some(server) = self.ipc_server.take() {
             server.stop(&self.paths.socket_path).await;
         }
@@ -1487,7 +1549,8 @@ mod tests {
         // Start at login on Windows, the desktop entry, the viewer, a user.
         let plain = run("");
         assert!(!plain.show && !plain.settings && !plain.update && !plain.mock);
-        assert!(run("--show").show);
+        assert!(run("--show").show && !run("--show").gmail);
+        assert!(run("--gmail").gmail);
         assert!(run("--update").update);
         assert!(run("--settings").settings);
         assert!(run("--mock").mock);

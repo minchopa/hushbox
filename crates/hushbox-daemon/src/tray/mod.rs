@@ -5,6 +5,8 @@ pub type TrayCommandSender = tokio::sync::mpsc::UnboundedSender<TrayCommand>;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
+    /// Shows the list window.
+    Inbox,
     /// Opens the account with this email (its /mail/u/N/ in the one
     /// viewer). An empty or unknown email opens Gmail as it is.
     Open(String),
@@ -17,6 +19,9 @@ pub enum TrayCommand {
     Settings,
     Quit,
 }
+
+/// Label of the item that shows the list window.
+pub const INBOX_LABEL: &str = "받은편지함";
 
 /// Label of the item that opens the settings window.
 pub const SETTINGS_LABEL: &str = "설정";
