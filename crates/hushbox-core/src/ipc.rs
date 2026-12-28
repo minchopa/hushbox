@@ -107,6 +107,8 @@ pub enum IpcMessage {
     },
     SettingsCheckUpdate,
     SettingsInstallUpdate,
+    /// Show one sample notification. It carries no text on purpose.
+    SettingsTestNotification,
     /// Daemon to settings window: the values as they are now.
     SettingsState {
         state: SettingsState,
@@ -157,6 +159,7 @@ impl fmt::Debug for IpcMessage {
             IpcMessage::SettingsChange { change } => write!(f, "SettingsChange {{ {change:?} }}"),
             IpcMessage::SettingsCheckUpdate => write!(f, "SettingsCheckUpdate"),
             IpcMessage::SettingsInstallUpdate => write!(f, "SettingsInstallUpdate"),
+            IpcMessage::SettingsTestNotification => write!(f, "SettingsTestNotification"),
             IpcMessage::SettingsState { .. } => write!(f, "SettingsState"),
         }
     }

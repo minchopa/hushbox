@@ -1,5 +1,6 @@
 use hushbox_core::config::wait_secs;
 use hushbox_core::atom::{parse_atom, AtomFeed};
+use hushbox_core::preview::MailPreview;
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
 use hushbox_core::ipc::FeedResult;
@@ -44,7 +45,7 @@ impl PollState {
 pub enum PollAction {
     None,
     Baseline { count: usize },
-    NewMail { count: usize, preview_count: usize },
+    NewMail { count: usize, mails: Vec<MailPreview> },
     NeedLogin,
     RequestFallback,
     Offline,
@@ -78,14 +79,7 @@ impl MailAccount {
         match self.tracker.observe(&feed.entries) {
             MailNotification::Baseline { count } => PollAction::Baseline { count },
             MailNotification::None => PollAction::None,
-            MailNotification::New(titles) => PollAction::NewMail {
-                count: titles.len(),
-                preview_count: titles.len().min(3),
-            },
-            MailNotification::NewAtLeast { count, .. } => PollAction::NewMail {
-                count,
-                preview_count: 3,
-            },
+            MailNotification::New { count, mails } => PollAction::NewMail { count, mails },
         }
     }
 }
@@ -512,6 +506,10 @@ mod tests {
         format!(r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for {email}</title>{entries}</feed>"#)
     }
 
+    fn new_mail(id: u32) -> PollAction {
+        PollAction::NewMail { count: 1, mails: vec![MailPreview::new("", &format!("M{id}"), "")] }
+    }
+
     const A: &str = "a@example.invalid";
     const B: &str = "b@example.invalid";
     const C: &str = "c@example.invalid";
@@ -554,7 +552,7 @@ mod tests {
         assert_eq!(rt.accounts.len(), 2);
         assert_eq!(rt.account_by_email(B).unwrap().index, 1);
         let acts = round(&mut rt, &[Some(feed(A, &[1])), Some(feed(B, &[7, 8])), None], now);
-        assert_eq!(acts, vec![PollAction::None, PollAction::NewMail { count: 1, preview_count: 1 }]);
+        assert_eq!(acts, vec![PollAction::None, new_mail(8)]);
         assert_eq!(rt.account_by_email(B).unwrap().unread, 2);
     }
 
@@ -658,7 +656,7 @@ mod tests {
         assert_eq!(rt.fallback_failures, 0);
         assert_eq!(
             rt.on_fallback_success(&feed(A, &[1, 2])),
-            PollAction::NewMail { count: 1, preview_count: 1 }
+            new_mail(2)
         );
     }
 

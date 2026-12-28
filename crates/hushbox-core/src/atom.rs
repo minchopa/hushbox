@@ -4,6 +4,8 @@ use serde::Serialize;
 pub struct AtomEntry {
     pub id: String,
     pub title: String,
+    /// Name of the sender, or the address if there is no name.
+    pub author: Option<String>,
     pub link: Option<String>,
     pub modified: Option<String>,
     pub summary: Option<String>,
@@ -51,6 +53,7 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
         } else if local_name_is(name, "entry") {
             let mut id = None;
             let mut title = None;
+            let mut author = None;
             let mut link = None;
             let mut modified = None;
             let mut summary = None;
@@ -60,6 +63,15 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
                     id = e.text().map(|s| s.trim().to_string());
                 } else if local_name_is(n, "title") && title.is_none() {
                     title = e.text().map(|s| s.trim().to_string());
+                } else if local_name_is(n, "author") && author.is_none() {
+                    let part = |name| {
+                        e.children()
+                            .find(|c| local_name_is(c.tag_name().name(), name))
+                            .and_then(|c| c.text())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    };
+                    author = part("name").or_else(|| part("email"));
                 } else if local_name_is(n, "link") && link.is_none() {
                     let rel = e.attribute("rel").unwrap_or("alternate");
                     if local_name_is(rel, "alternate") {
@@ -75,6 +87,7 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
                 entries.push(AtomEntry {
                     id,
                     title: title.unwrap_or_default(),
+                    author,
                     link,
                     modified,
                     summary,
@@ -105,10 +118,12 @@ mod tests {
     <link rel="alternate" type="text/html" href="https://mail.google.com/mail?account_id=1&amp;message_id=2" />
     <modified>2026-12-17T01:00:00Z</modified>
     <id>tag:gmail.google.com,2004:2</id>
+    <author><name>Kim</name><email>kim@example.invalid</email></author>
   </entry>
   <entry>
     <title>Second</title>
     <id>tag:gmail.google.com,2004:3</id>
+    <author><name></name><email>lee@example.invalid</email></author>
   </entry>
 </feed>"##;
 
@@ -124,6 +139,8 @@ mod tests {
             Some("https://mail.google.com/mail?account_id=1&message_id=2")
         );
         assert!(feed.entries[1].link.is_none());
+        assert_eq!(feed.entries[0].author.as_deref(), Some("Kim"));
+        assert_eq!(feed.entries[1].author.as_deref(), Some("lee@example.invalid"));
     }
 
     #[test]

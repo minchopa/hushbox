@@ -1,3 +1,4 @@
+use crate::preview::PreviewMode;
 use crate::settings::SettingChange;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -49,6 +50,9 @@ pub struct Config {
     /// Desktop notifications for new mail, sign-in and updates.
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// How much of a new mail its notification shows.
+    #[serde(default)]
+    pub notification_preview: PreviewMode,
     /// Per-account profiles of versions before the shared session. Read
     /// once for the migration, then dropped from the file.
     #[serde(default, skip_serializing)]
@@ -62,6 +66,7 @@ impl Default for Config {
             grace_secs: DEFAULT_GRACE_SECS,
             update_check: true,
             notifications: true,
+            notification_preview: PreviewMode::default(),
             accounts: Vec::new(),
         }
     }
@@ -99,6 +104,7 @@ impl Config {
         match change {
             SettingChange::UpdateCheck(on) => self.update_check = on,
             SettingChange::Notifications(on) => self.notifications = on,
+            SettingChange::NotificationPreview(mode) => self.notification_preview = mode,
             SettingChange::GraceSecs(secs) => self.grace_secs = secs,
             SettingChange::Autostart(_) => {}
         }
@@ -181,6 +187,7 @@ mod tests {
             grace_secs: 120,
             update_check: false,
             notifications: false,
+            notification_preview: PreviewMode::Hidden,
             accounts: vec![AccountConfig {
                 id: "acct-1".into(),
                 name: "Personal".into(),
@@ -205,6 +212,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_preview_setting_still_works() {
+        let old = "poll_secs = 60\ngrace_secs = 180\nupdate_check = true\nnotifications = true\n";
+        assert_eq!(toml::from_str::<Config>(old).unwrap().notification_preview, PreviewMode::Full);
+        let set = |v: &str| toml::from_str::<Config>(&format!("{old}notification_preview = \"{v}\"\n"));
+        assert_eq!(set("hidden").unwrap().notification_preview, PreviewMode::Hidden);
+        // Never guess: a typing mistake must not show what should be hidden.
+        assert!(set("hiden").is_err());
+    }
+
+    #[test]
     fn change_file_changes_one_value_and_keeps_the_rest() {
         let dir = std::env::temp_dir().join(format!("hbx-cfg-change-{}", std::process::id()));
         let path = dir.join("config.toml");
@@ -219,9 +236,11 @@ mod tests {
         fs::write(&path, "poll_secs = 90\ngrace_secs = 45\n").unwrap();
         Config::change_file(&path, SettingChange::Notifications(false)).unwrap();
         Config::change_file(&path, SettingChange::GraceSecs(600)).unwrap();
+        let notification_preview = PreviewMode::Subject;
+        Config::change_file(&path, SettingChange::NotificationPreview(notification_preview)).unwrap();
         assert_eq!(
             Config::load(&path).unwrap(),
-            Config { poll_secs: 90, grace_secs: 600, notifications: false, ..Config::default() }
+            Config { poll_secs: 90, grace_secs: 600, notifications: false, notification_preview, ..Config::default() }
         );
         // Refused, and the file stays as it is.
         assert!(Config::change_file(&path, SettingChange::GraceSecs(0)).is_err());

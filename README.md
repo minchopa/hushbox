@@ -113,11 +113,13 @@ hushbox-daemon --settings
 |---|---|---|
 | Daily update check | `update_check` in `config.toml` | on |
 | Notifications for new mail, sign-in and updates | `notifications` in `config.toml` | on |
+| What a new-mail notification shows: `full` (sender, subject and the start of the text), `subject` (sender and subject) or `hidden` (only that mail arrived) | `notification_preview` in `config.toml` | `full` |
 | Grace period before a hidden window's memory is freed | `grace_secs` in `config.toml` | 180 seconds |
 | Start at login | Windows: the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Linux: `~/.config/autostart/hushbox.desktop` | off |
 
 - Every change is saved and applied at once. A value edited in `config.toml` by hand still needs a restart of the daemon. Saving from the window rewrites the file without its comments.
 - The notifications switch does not cover the "download finished" notice and the notices that a window or a mail link could not be opened.
+- 「알림 미리보기(테스트)」 shows one notification made from an invented mail, in the chosen style.
 - `poll_secs` (how often mail is checked, 60 seconds by default) can only be set in the file.
 - Accounts are not managed here: add and remove them in Gmail's own account menu.
 

@@ -19,6 +19,7 @@ use hushbox_core::cookie::{CookieEntry, SecretString};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
+use hushbox_core::preview::new_mail_text;
 use hushbox_core::settings::MAX_GRACE_SECS;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
 use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
@@ -1139,8 +1140,11 @@ impl Daemon {
                 println!("[daemon] account=u/{index} baseline_entries={count}");
                 self.mark_dirty();
             }
-            PollAction::NewMail { count, .. } => {
-                let notified = notify::notify_new_mail(&email, &email, count, self.cmd_tx.clone());
+            PollAction::NewMail { count, mails } => {
+                let account = (self.session.accounts.len() > 1).then_some(email.as_str());
+                let (title, body) =
+                    new_mail_text(self.config.notification_preview, account, count, &mails);
+                let notified = notify::notify_new_mail(&email, &title, &body, self.cmd_tx.clone());
                 println!("[daemon] account=u/{index} new_mail={count} notified={notified}");
                 self.mark_dirty();
             }

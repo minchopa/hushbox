@@ -8,6 +8,7 @@
     "allow-settings-load",
     "allow-settings-change",
     "allow-settings-check-update",
-    "allow-settings-install-update"
+    "allow-settings-install-update",
+    "allow-settings-test-notification"
   ]
 }

@@ -1,4 +1,5 @@
 use crate::atom::AtomEntry;
+use crate::preview::{MailPreview, MAX_PREVIEWS};
 
 /// Tracks seen Atom entry ids per account. The first poll establishes a
 /// baseline and never notifies. Later polls notify only unseen ids; more than
@@ -15,8 +16,8 @@ pub struct NewMailTracker {
 pub enum Notification {
     Baseline { count: usize },
     None,
-    New(Vec<String>),
-    NewAtLeast { count: usize, preview: Vec<String> },
+    /// `mails`: the newest of them, at most `MAX_PREVIEWS`.
+    New { count: usize, mails: Vec<MailPreview> },
 }
 
 impl NewMailTracker {
@@ -66,21 +67,20 @@ impl NewMailTracker {
                     trim_seen(seen);
                     return Notification::None;
                 }
-                let titles: Vec<String> = entries
+                let count = new_ids.len();
+                let mails = entries
                     .iter()
                     .filter(|e| new_ids.contains(&e.id))
-                    .map(|e| e.title.clone())
+                    .take(MAX_PREVIEWS)
+                    .map(MailPreview::from)
                     .collect();
                 if new_ids.len() > self.max_reported {
                     *seen = ids;
-                    return Notification::NewAtLeast {
-                        count: new_ids.len(),
-                        preview: titles.into_iter().take(3).collect(),
-                    };
+                    return Notification::New { count, mails };
                 }
-                seen.extend(new_ids.iter().cloned());
+                seen.extend(new_ids);
                 trim_seen(seen);
-                Notification::New(titles)
+                Notification::New { count, mails }
             }
         }
     }
@@ -101,10 +101,16 @@ mod tests {
         AtomEntry {
             id: id.into(),
             title: title.into(),
+            author: None,
             link: None,
             modified: None,
             summary: None,
         }
+    }
+
+    fn new_mail(titles: &[&str]) -> Notification {
+        let mails = titles.iter().map(|t| MailPreview::new("", t, "")).collect();
+        Notification::New { count: titles.len(), mails }
     }
 
     #[test]
@@ -119,7 +125,7 @@ mod tests {
         assert_eq!(t.observe(&[a.clone()]), Notification::None);
         assert_eq!(
             t.observe(&[b.clone(), a.clone()]),
-            Notification::New(vec!["B".to_string()])
+            new_mail(&["B"])
         );
         assert_eq!(t.observe(&[b, a]), Notification::None);
     }
@@ -137,7 +143,7 @@ mod tests {
         let feed: Vec<_> = (9..29).rev().map(dated).collect();
         assert_eq!(t.observe(&feed), Notification::None);
         let feed: Vec<_> = (10..29).chain([31]).rev().map(dated).collect();
-        assert_eq!(t.observe(&feed), Notification::New(vec!["T31".to_string()]));
+        assert_eq!(t.observe(&feed), new_mail(&["T31"]));
     }
 
     #[test]
@@ -146,9 +152,10 @@ mod tests {
         assert_eq!(t.observe(&[]), Notification::Baseline { count: 0 });
         let many: Vec<_> = (0..25).map(|i| entry(&format!("id-{i}"), &format!("T{i}"))).collect();
         match t.observe(&many) {
-            Notification::NewAtLeast { count, preview } => {
+            Notification::New { count, mails } => {
                 assert_eq!(count, 25);
-                assert_eq!(preview.len(), 3);
+                assert_eq!(mails.len(), MAX_PREVIEWS);
+                assert_eq!(mails[0].subject, "T0");
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -540,6 +540,7 @@ fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
                 | M::SettingsChange { .. }
                 | M::SettingsCheckUpdate
                 | M::SettingsInstallUpdate
+                | M::SettingsTestNotification
         ),
     }
 }
@@ -695,6 +696,7 @@ mod tests {
             IpcMessage::SettingsChange { change: SettingChange::Autostart(true) },
             IpcMessage::SettingsCheckUpdate,
             IpcMessage::SettingsInstallUpdate,
+            IpcMessage::SettingsTestNotification,
         ]
     }
 

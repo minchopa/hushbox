@@ -7,6 +7,7 @@ use crate::autostart::Autostart;
 use crate::{notify, slot, viewer, Daemon};
 use hushbox_core::config::{wait_secs, Config};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
+use hushbox_core::preview::{new_mail_text, MailPreview};
 use hushbox_core::settings::{
     AutostartState, SettingChange, SettingsState, SETTINGS_PROFILE_ID,
 };
@@ -64,6 +65,7 @@ pub struct SettingsWindow {
     /// Read when the page loads or changes it, not on every tick.
     autostart: AutostartState,
     error: Option<String>,
+    test_sent: Option<bool>,
     last_sent: Option<SettingsState>,
 }
 
@@ -105,6 +107,7 @@ impl Daemon {
                     phase: Phase::Starting { since: Instant::now() },
                     autostart: AutostartState::Off,
                     error: None,
+                    test_sent: None,
                     last_sent: None,
                 });
             }
@@ -161,6 +164,7 @@ impl Daemon {
             return;
         }
         let mut error = None;
+        let mut test_sent = None;
         match msg {
             IpcMessage::SettingsLoad => {}
             IpcMessage::SettingsChange { change } => {
@@ -174,12 +178,20 @@ impl Daemon {
                     self.request_update().await;
                 }
             }
+            IpcMessage::SettingsTestNotification => {
+                let mode = self.config.notification_preview;
+                let (title, body) = new_mail_text(mode, None, 1, &[MailPreview::sample()]);
+                let sent = notify::notify_test(&title, &body);
+                println!("[daemon] test_notification sent={sent}");
+                test_sent = Some(sent);
+            }
             _ => return,
         }
         let autostart = self.autostart().state();
         if let Some(window) = self.settings.as_mut() {
             window.autostart = autostart;
             window.error = error;
+            window.test_sent = test_sent;
             // Answer even if nothing changed: the page waits for it.
             window.last_sent = None;
         }
@@ -208,7 +220,8 @@ impl Daemon {
                 self.grace_deadline = None;
                 self.sync_deadlines(Instant::now());
             }
-            SettingChange::Autostart(_) => {}
+            // Read when the next notification is made.
+            SettingChange::NotificationPreview(_) | SettingChange::Autostart(_) => {}
         }
         self.mark_dirty();
         Ok(())
@@ -219,10 +232,12 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").into(),
             update_check: self.config.update_check,
             notifications: self.config.notifications,
+            notification_preview: self.config.notification_preview,
             grace_secs: self.config.grace_secs,
             autostart: window.autostart,
             update: self.updater.view(),
             error: window.error.clone(),
+            test_sent: window.test_sent,
         }
     }
 

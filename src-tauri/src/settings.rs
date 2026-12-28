@@ -54,6 +54,11 @@ async fn settings_install_update(link: State<'_, Link>) -> Result<(), String> {
     (link.send)(IpcMessage::SettingsInstallUpdate)
 }
 
+#[tauri::command]
+async fn settings_test_notification(link: State<'_, Link>) -> Result<(), String> {
+    (link.send)(IpcMessage::SettingsTestNotification)
+}
+
 fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>, send: Send) -> tauri::Builder<R> {
     builder
         .manage(Link { send, state: Mutex::new(None) })
@@ -63,6 +68,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>, send: Send) -> t
             settings_change,
             settings_check_update,
             settings_install_update,
+            settings_test_notification,
         ])
 }
 
@@ -105,7 +111,7 @@ pub fn run() -> Result<(), String> {
         .setup(move |app| {
             let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
                 .title("Hushbox 설정")
-                .inner_size(560.0, 640.0)
+                .inner_size(560.0, 780.0)
                 .min_inner_size(380.0, 360.0)
                 .data_directory(profile)
                 .on_navigation(is_settings_page)
@@ -148,12 +154,13 @@ mod tests {
     use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
 
-    const COMMANDS: [&str; 5] = [
+    const COMMANDS: [&str; 6] = [
         "settings_state",
         "settings_load",
         "settings_change",
         "settings_check_update",
         "settings_install_update",
+        "settings_test_notification",
     ];
     const LOCAL: &str = if cfg!(windows) {
         "http://tauri.localhost/settings.html"
@@ -224,6 +231,7 @@ mod tests {
                 IpcMessage::SettingsChange { change: SettingChange::Autostart(true) },
                 IpcMessage::SettingsCheckUpdate,
                 IpcMessage::SettingsInstallUpdate,
+                IpcMessage::SettingsTestNotification,
             ]
         );
         // No core or plugin command either, for any window.

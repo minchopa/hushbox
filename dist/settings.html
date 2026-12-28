@@ -57,6 +57,24 @@
         </div>
         <div class="row">
           <div>
+            <label for="notification_preview">알림에 보일 내용</label>
+            <p id="notification_preview-help" class="help">보낸 사람까지 가리려면 '내용 숨김'을 고르세요.</p>
+          </div>
+          <select id="notification_preview" aria-describedby="notification_preview-help">
+            <option value="full">제목 + 내용 미리보기</option>
+            <option value="subject">제목만 표시</option>
+            <option value="hidden">내용 숨김</option>
+          </select>
+        </div>
+        <div class="row">
+          <div>
+            <p id="test-label" class="label">알림 시험</p>
+            <p id="test-status" class="help" role="status"></p>
+          </div>
+          <button id="test-notification" type="button" aria-describedby="test-label test-status">알림 미리보기(테스트)</button>
+        </div>
+        <div class="row">
+          <div>
             <label for="grace_secs">닫은 창의 메모리 비우기</label>
             <p id="grace_secs-help" class="help">창을 닫거나 최소화하고 이 시간이 지나면 메모리를 비웁니다. 화면에 보이는 창은 닫지 않습니다.</p>
           </div>

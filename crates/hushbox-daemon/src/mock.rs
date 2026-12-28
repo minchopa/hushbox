@@ -17,6 +17,9 @@ pub struct MockFeedServer {
     stop: Arc<AtomicBool>,
 }
 
+/// A mail text as a hostile sender would write it.
+const MOCK_SUMMARY: &str = "&lt;script&gt;alert(1)&lt;/script&gt;&lt;b&gt;Mock&lt;/b&gt; text &amp;amp; more\u{202e}";
+
 struct MockState {
     accounts: Vec<String>,
     counts: HashMap<String, usize>,
@@ -171,7 +174,7 @@ fn handle_conn(mut stream: TcpStream, port: u16, state: &Arc<Mutex<MockState>>) 
     let mut entries_xml = String::new();
     for i in 1..=entries {
         entries_xml.push_str(&format!(
-            "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"http://127.0.0.1:{port}/mock/{account}/msg/{i}\"/><modified>2026-12-17T00:00:00Z</modified><summary>mock</summary></entry>"
+            "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"http://127.0.0.1:{port}/mock/{account}/msg/{i}\"/><modified>2026-12-17T00:00:00Z</modified><author><name>Mock &lt;i&gt;sender&lt;/i&gt;</name></author><summary>{MOCK_SUMMARY}</summary></entry>"
         ));
     }
     let xml = format!(

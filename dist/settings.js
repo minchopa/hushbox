@@ -9,6 +9,8 @@ const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
 
 let state = null;
 let pending = null; // The change that waits for the daemon's answer.
+let testing = false; // A test notification waits for the daemon's answer.
+let testResult = null;
 let recheck = 0;
 
 function duration(secs) {
@@ -97,6 +99,19 @@ function renderGrace() {
   select.value = state.grace_secs;
 }
 
+function renderNotifications() {
+  const on = state.notifications;
+  $("notifications").checked = on;
+  $("notification_preview").value = state.notification_preview;
+  $("notification_preview").disabled = !on;
+  $("test-notification").disabled = !on;
+  let text = "가짜 메일로 만든 알림을 한 번 띄웁니다.";
+  if (!on) text = "알림을 켜면 시험할 수 있습니다.";
+  else if (testResult === true) text = "알림을 보냈습니다. 보이지 않으면 컴퓨터의 알림 설정을 확인하세요.";
+  else if (testResult === false) text = "알림을 띄우지 못했습니다. 컴퓨터의 알림 설정을 확인하세요.";
+  setText("test-status", text);
+}
+
 const AUTOSTART_HELP = {
   on: "컴퓨터에 로그인하면 창 없이 트레이에서 시작합니다.",
   off: "컴퓨터에 로그인하면 창 없이 트레이에서 시작합니다.",
@@ -106,7 +121,7 @@ const AUTOSTART_HELP = {
 function render() {
   setText("version", state.version);
   $("update_check").checked = state.update_check;
-  $("notifications").checked = state.notifications;
+  renderNotifications();
   $("autostart").checked = state.autostart === "on";
   $("autostart-row").hidden = state.autostart === "unsupported";
   setText("autostart-help", AUTOSTART_HELP[state.autostart] ?? "");
@@ -129,6 +144,10 @@ async function refresh() {
   const latest = await invoke("settings_state");
   if (!latest) return;
   state = latest;
+  if (testing && state.test_sent !== null) {
+    testing = false;
+    testResult = state.test_sent;
+  }
   render();
   if (state.error) {
     showError(`저장하지 못했습니다. (${state.error})`);
@@ -146,6 +165,7 @@ function send(command, args) {
 
 function change(key, value) {
   pending = { key, value };
+  testResult = null;
   setText("saved", "저장하는 중입니다.");
   showError(null);
   send("settings_change", { change: { key, value } });
@@ -155,6 +175,11 @@ for (const key of ["update_check", "notifications", "autostart"]) {
   $(key).addEventListener("change", (e) => change(key, e.target.checked));
 }
 $("grace_secs").addEventListener("change", (e) => change("grace_secs", Number(e.target.value)));
+$("notification_preview").addEventListener("change", (e) => change("notification_preview", e.target.value));
+$("test-notification").addEventListener("click", () => {
+  testing = true;
+  send("settings_test_notification");
+});
 $("update-action").addEventListener("click", (e) => send(e.target.dataset.command));
 
 window.addEventListener("hushbox-state", () => refresh().catch((e) => showError(String(e))));

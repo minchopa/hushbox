@@ -7,6 +7,7 @@ pub mod mailto;
 pub mod navigation;
 pub mod newmail;
 pub mod paths;
+pub mod preview;
 pub mod service;
 pub mod settings;
 pub mod sign_in;

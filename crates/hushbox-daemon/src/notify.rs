@@ -13,6 +13,16 @@ fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// The body as the desktop wants it. Many Linux notification servers read a
+/// little HTML in it; Windows takes plain text.
+fn body_text(text: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if notify_rust::get_capabilities().is_ok_and(|c| c.iter().any(|c| c == "body-markup")) {
+        return hushbox_core::preview::escape_markup(text);
+    }
+    text.to_string()
+}
+
 /// Toast sender ID. Without a registered ID, notify-rust falls back to
 /// PowerShell's ID, so the toast is labelled "Windows PowerShell" and shows
 /// the PowerShell icon. The viewer uses the same ID.
@@ -89,10 +99,11 @@ pub fn register_app_id(data_dir: &std::path::Path) {
     unsafe { RegCloseKey(key) };
 }
 
+/// `title` and `body` are made by `new_mail_text`. A click opens the account.
 pub fn notify_new_mail(
     account_id: &str,
-    account_name: &str,
-    count: usize,
+    title: &str,
+    body: &str,
     cmd_tx: TrayCommandSender,
 ) -> bool {
     if !enabled() {
@@ -101,16 +112,10 @@ pub fn notify_new_mail(
     if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return true;
     }
-    let summary = format!("Hushbox · {}", account_name);
-    let body = if count > 20 {
-        "새 메일 20건 이상".to_string()
-    } else {
-        format!("새 메일 {count}건")
-    };
     let mut notification = new_notification();
     notification
-        .summary(&summary)
-        .body(&body)
+        .summary(title)
+        .body(&body_text(body))
         .action("default", "열기");
     match notification.show() {
         Ok(handle) => {
@@ -127,6 +132,28 @@ pub fn notify_new_mail(
         }
         Err(_) => false,
     }
+}
+
+/// The sample from the settings screen, made from an invented mail. Returns
+/// whether the desktop took it. A new one replaces the one before (Linux).
+pub fn notify_test(title: &str, body: &str) -> bool {
+    if !enabled() {
+        return false;
+    }
+    if std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
+        return true;
+    }
+    let mut notification = new_notification();
+    notification.summary(title).body(&body_text(body));
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::AtomicU32;
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        notification.id(LAST.load(Ordering::Relaxed));
+        notification.show().map(|handle| LAST.store(handle.id(), Ordering::Relaxed)).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    notification.show().is_ok()
 }
 
 pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayCommandSender) -> bool {
@@ -239,7 +266,8 @@ mod tests {
     fn switch_silences_notifications() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_enabled(false);
-        assert!(!notify_new_mail("a", "a", 1, tx.clone()));
+        assert!(!notify_new_mail("a", "a", "b", tx.clone()));
+        assert!(!notify_test("a", "b"));
         assert!(!notify_need_login("", "Gmail", tx.clone()));
         assert!(!notify_update_available("9.9.9", false, tx));
         notify_update_failed("9.9.9", "x", false);

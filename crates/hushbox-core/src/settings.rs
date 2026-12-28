@@ -1,6 +1,7 @@
 //! What the settings screen shows and changes. The daemon owns the values;
 //! the viewer only passes these types between its local page and the daemon.
 
+use crate::preview::PreviewMode;
 use serde::{Deserialize, Serialize};
 
 /// Profile id of the settings window. It never shares a WebView profile (and
@@ -18,6 +19,7 @@ pub const MAX_GRACE_SECS: u64 = 24 * 60 * 60;
 pub enum SettingChange {
     UpdateCheck(bool),
     Notifications(bool),
+    NotificationPreview(PreviewMode),
     GraceSecs(u64),
     Autostart(bool),
 }
@@ -78,11 +80,15 @@ pub struct SettingsState {
     pub version: String,
     pub update_check: bool,
     pub notifications: bool,
+    pub notification_preview: PreviewMode,
     pub grace_secs: u64,
     pub autostart: AutostartState,
     pub update: UpdateView,
     /// Why the last change was not saved.
     pub error: Option<String>,
+    /// Set only in the answer to a test notification: whether the desktop
+    /// took it. It cannot tell whether the user saw it.
+    pub test_sent: Option<bool>,
 }
 
 #[cfg(test)]
@@ -100,7 +106,12 @@ mod tests {
             parse(r#"{"key":"grace_secs","value":60}"#).unwrap(),
             SettingChange::GraceSecs(60)
         );
+        assert_eq!(
+            parse(r#"{"key":"notification_preview","value":"subject"}"#).unwrap(),
+            SettingChange::NotificationPreview(PreviewMode::Subject)
+        );
         for bad in [
+            r#"{"key":"notification_preview","value":"everything"}"#,
             r#"{"key":"grace_secs","value":-1}"#,
             r#"{"key":"grace_secs","value":"60"}"#,
             r#"{"key":"poll_secs","value":1}"#,

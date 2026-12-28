@@ -47,6 +47,7 @@
 - 트레이 메뉴(왼쪽 클릭 이벤트가 없어도 모두 조작 가능): 로그인된 계정마다 `이메일 (안 읽은 수)` 항목(클릭 시 그 계정의 `/mail/u/<N>/`로 열거나 전환), 계정이 없거나 세션을 확인하지 못한 상태(재로그인 필요, 오프라인 등)면 `Gmail 열기`, `지금 확인`, 업데이트가 있으면 그 항목(11절), `설정`(12절), 상태 줄(`절전 중`/`열람 중`/`메일 확인 중`/`여는 중`/`정리 중`/`재로그인 필요`), `종료`. `계정 추가`·`삭제`는 없다. 계정 추가와 제거는 Gmail 자체 계정 메뉴(「다른 계정 추가」, 「로그아웃」)에서 한다. 트레이의 `삭제`는 뺐다. Google 다중 로그인에서는 한 계정만 로그아웃하는 공식 경로가 없고(「로그아웃」은 모든 계정을 로그아웃한다), 트레이에서만 지우면 다음 폴링에서 그 계정이 다시 나타나기 때문이다.
 - 아이콘은 바이너리에 내장한 픽스맵 4종(평상시/안 읽음/재로그인 필요/오프라인)이다. 테마 아이콘에 기대지 않는다.
 - GNOME에 StatusNotifierWatcher가 없으면(확장 꺼짐) 데몬은 트레이 없이 계속 돈다. 이때는 런처 재실행이 창을 연다.
+- 새 메일 알림의 글은 `hushbox-core/src/preview.rs`가 폴링으로 이미 받은 Atom 피드에서 만든다. 추가 요청은 없다. 보낸 사람 40자, 제목 80자, 내용 120자에서 자르고, 한 번에 메일 3통까지 적는다. 내용은 태그와 제어 문자를 뺀 한 줄 글자다. Linux에서 알림 서버가 `body-markup`을 지원하면 본문을 이스케이프한다.
 - 알림 클릭은 viewer를 열고 해당 계정의 `/mail/u/<N>/`로 이동한다. Windows에서는 데몬이 시작할 때 AUMID를 등록한다. 토스트 클릭 수신은 실기 검증이 필요하다.
 - 데몬 메모리가 M0에서 25MB를 넘으면 순서대로 줄인다: `reqwest`→`ureq`, tokio 제거 후 `ksni` blocking API, 스레드 수 축소.
 
@@ -72,6 +73,7 @@ viewer → daemon
 설정 창 → daemon                   // settings 모드로 인증된 연결만
   WindowHidden | WindowShown
   SettingsLoad | SettingsChange{change} | SettingsCheckUpdate | SettingsInstallUpdate
+  SettingsTestNotification           // 가짜 메일로 만든 알림 하나. 인자 없음
 daemon → 설정 창
   SettingsState{state}               // 모든 요청의 답이자 값이 바뀔 때의 알림
   Show | Shutdown
@@ -288,7 +290,7 @@ IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windo
 - 데몬 종료와 업데이트 교체 전에 설정 창을 먼저 끝낸다. 업데이트 때 창이 보였으면 새 데몬이 `--settings`로 다시 연다.
 
 ### 권한
-- 설정 명령 5개는 `src-tauri/build.rs`의 앱 권한 목록에 올리고 `capabilities/settings.json`에서 `settings` 창의 내장 페이지에만 준다. 목록에 올리지 않으면 내장 페이지를 연 모든 창이 부를 수 있다.
+- 설정 명령 6개는 `src-tauri/build.rs`의 앱 권한 목록에 올리고 `capabilities/settings.json`에서 `settings` 창의 내장 페이지에만 준다. 목록에 올리지 않으면 내장 페이지를 연 모든 창이 부를 수 있다.
 - 설정 창은 `settings.html` 밖으로 이동하지 못하고 새 창과 내려받기도 막는다.
 - 데몬은 설정 창의 토큰을 Gmail viewer의 토큰과 따로 둔다. 설정 메시지는 `settings`로 인증된 연결에서만 받는다. Gmail viewer가 보내면 연결을 끊는다.
 
