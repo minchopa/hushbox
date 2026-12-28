@@ -354,6 +354,11 @@ impl SessionRuntime {
             .title
             .as_deref()
             .and_then(hushbox_core::service::feed_title_email)?;
+        // Another account has this place now. Until a feed confirms the one
+        // that had it, its mails are not shown: it may be signed out.
+        for other in self.accounts.iter_mut().filter(|a| a.index == index && !a.seen && a.email != email) {
+            other.mails = Vec::new();
+        }
         match self.accounts.iter_mut().find(|a| a.email == email) {
             Some(account) => {
                 if account.seen {
@@ -602,6 +607,16 @@ mod tests {
         round(&mut rt, &[Some(feed(B, &[7])), None], now);
         assert_eq!(shown(&rt), [(B.to_string(), 1)]);
         assert_eq!(rt.accounts[0].mails[0].account, B);
+    }
+
+    #[test]
+    fn an_account_that_lost_its_place_shows_no_mails() {
+        let mut rt = rt();
+        let now = Instant::now();
+        round(&mut rt, &[Some(feed(A, &[1])), None], now);
+        // B signed in instead; the network fails before the round ends.
+        rt.apply_session_response(200, None, &feed(B, &[7]), &[], now).unwrap();
+        assert_eq!(shown(&rt), [(A.to_string(), 0), (B.to_string(), 1)]);
     }
 
     #[test]

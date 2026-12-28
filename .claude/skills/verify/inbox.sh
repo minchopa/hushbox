@@ -37,7 +37,11 @@ true_in() { # milliseconds, expression: waits for it and prints the time taken
   echo "  took $((($(date +%s%N) - start) / 1000000)) ms (limit $1)"
 }
 active="$LIST.some(w=>w.has_focus()&&!w.minimized)"
-seen() { for _ in $(seq 60); do grep -aq -- "$1" "$T/log" && return 0; sleep 0.25; done; return 1; }
+seen() { # waits for the text in the log, then empties the log
+  for _ in $(seq 60); do
+    grep -aq -- "$1" "$T/log" && { cat "$T/log" >> "$T/log.all"; : > "$T/log"; return 0; }; sleep 0.25
+  done; return 1
+}
 of_run() { for f in /proc/[0-9]*; do grep -qsz "^HBX_T=$T\$" "$f/environ" && grep -qsE 'hushbox-viewer|WebKit' "$f/comm" && echo "${f#/proc/}"; done; }
 memory() { # MB of the daemon (RSS: it hides its PSS) and of all window processes (PSS)
   local kb p; kb=$(awk '/VmRSS/{print $2}' "/proc/$pid/status")
@@ -47,10 +51,20 @@ memory() { # MB of the daemon (RSS: it hides its PSS) and of all window processe
 below() { local m; m=$(memory); echo "  $m MB (limit $1)"; [ "$m" -le "$1" ]; }
 start() { : > "$T/log"; "$bin" --mock "$@" >> "$T/log" 2>&1 & pid=$!; }
 again() { "$bin" --mock "$@" > /dev/null 2>&1; }
+close_gmail() { # clicks the button; its place is counted from the right edge
+  js "$GMAIL.forEach(w=>w.minimize())" > /dev/null; sleep 0.5 # they cover the list
+  js "$LIST[0].activate(global.display.get_current_time_roundtrip())" > /dev/null; sleep 1
+  local at='imports.gi.GLib.get_monotonic_time()' step
+  js "global.hbx??=imports.gi.Clutter.get_default_backend().get_default_seat().create_virtual_device(0);1" > /dev/null
+  for step in "notify_absolute_motion($at,r.x+r.width-292,r.y+24)" "notify_button($at,1,1)" "notify_button($at,1,0)"; do
+    js "(()=>{const r=$LIST[0].get_frame_rect();global.hbx.$step})()" > /dev/null; sleep 0.3
+  done
+  check "the button \"Gmail 닫기\" answers" seen inbox_close_gmail
+}
 bin=$root/target/$HBX_PART/hushbox-daemon
 
 echo "== $HBX_PART"
-start --show
+if [ "$HBX_PART" = debug ]; then start --show --grace-secs 4; else start --show; fi
 check "the list opens" true_in 3000 "$active"
 check "new mail comes in" seen new_mail=1; sleep 3
 if [ "$HBX_PART" = release ]; then
@@ -66,19 +80,29 @@ if [ "$HBX_PART" = release ]; then
   again; check "so does a second start" true_in 1000 "$active"
   kill -9 "$(of_run | head -1)"; check "the daemon notices a killed list" seen inbox_closed
   again; check "and opens a new one" true_in 3000 "$active"
-  check "no mail or account in the log" sh -c "! grep -aqE 'Mock|example.invalid' '$T/log'"
+  check "no mail or account in the log" sh -c "! grep -aqE 'Mock|example.invalid' '$T/log' '$T/log.all'"
   kill -9 "$pid"; wait "$pid" 2> /dev/null; pid=; sleep 1
   check "a killed daemon leaves no window" test -z "$(of_run)"
 else
   again --gmail; check "Gmail opens beside it" seen 'spawning->visible'; sleep 4
   echo "  with Gmail: $(memory) MB"
-  js "$GMAIL[0].minimize()" > /dev/null; sleep 13
-  check "a minimized Gmail stays" true_in 500 "$GMAIL.length==1"
+  again 'mailto:b@example.invalid'; check "a draft opens too" true_in 5000 "$GMAIL.length==2"
+  js "$GMAIL.forEach(w=>w.minimize())" > /dev/null; sleep 7
+  check "minimized windows stay" true_in 500 "$GMAIL.length==2&&$GMAIL.every(w=>w.minimized)"
+  again --gmail; check "asking for Gmail brings it back" true_in 2000 "$GMAIL.length==2&&$GMAIL.some(w=>!w.minimized)"
+  close_gmail
+  check "\"Gmail 닫기\" hides Gmail and brings the draft up" true_in 2000 "$GMAIL.length==1&&!$GMAIL[0].minimized"
+  sleep 7; check "the draft is not closed" true_in 500 "$GMAIL.length==1"
+  check "and no wait has started" sh -c "! grep -aq 'visible->grace' '$T/log'"
   js "$GMAIL[0].delete(global.get_current_time())" > /dev/null
-  check "a closed Gmail ends after the wait" seen 'stopping->idle'
+  check "Gmail ends after the draft is closed" seen 'stopping->idle'
+  again --gmail; check "Gmail opens again" seen 'spawning->visible'; sleep 2
+  close_gmail; check "\"Gmail 닫기\" alone ends it after the wait" seen 'stopping->idle'
   check "the list is still there" true_in 500 "$LIST.length==1"
   check "the memory is free again (debug build)" below 75
   again --settings; check "the settings open" seen settings_open; sleep 2
+  js "$GMAIL[0].minimize()" > /dev/null; sleep 1; again --settings
+  check "asking again brings them back" true_in 2000 "$GMAIL.length==1&&!$GMAIL[0].minimized"
   kill -TERM "$pid"; check "the daemon ends cleanly" wait "$pid"; pid=
   check "nothing is left" test -z "$(of_run)"
 fi

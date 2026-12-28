@@ -235,16 +235,20 @@ impl Ui {
 
     fn present(&self) {
         self.window.present();
-        // A Wayland compositor may refuse to raise or restore a window without
-        // a click in the app itself. A window that is shown anew comes up.
-        let window = self.window.clone();
-        glib::timeout_add_local_once(Duration::from_millis(100), move || {
-            if !window.is_active() {
-                window.hide();
-                window.deiconify();
-                window.show();
-                window.present();
-            }
-        });
+        insist(&self.window);
     }
+}
+
+/// A Wayland compositor may refuse to raise or restore a window without a click
+/// in the app itself. A window that is shown anew comes up.
+pub fn insist(window: &impl IsA<gtk::Window>) {
+    let window: gtk::Window = window.clone().upcast();
+    glib::timeout_add_local_once(Duration::from_millis(100), move || {
+        if window.is_visible() && !window.is_active() {
+            window.hide();
+            window.deiconify();
+            window.show();
+            window.present();
+        }
+    });
 }

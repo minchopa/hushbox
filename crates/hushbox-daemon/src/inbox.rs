@@ -5,7 +5,7 @@
 
 use crate::ipc::IpcEvent;
 use crate::poller::PollState;
-use crate::slot::{self, SlotEvent, SlotState};
+use crate::slot::{self, SlotState};
 use crate::tray::TrayCommand;
 use crate::{viewer, Daemon};
 use hushbox_core::inbox::{newest, InboxState, InboxStatus, INBOX_PROFILE_ID};
@@ -137,9 +137,9 @@ impl Daemon {
             IpcMessage::InboxCloseGmail => {
                 if matches!(self.slot, SlotState::Visible { .. }) {
                     println!("[daemon] inbox_close_gmail");
-                    self.close_soon = true;
+                    // The wait starts when the viewer reports that no window
+                    // is left; an open draft keeps it running.
                     self.send_to_viewer(IpcMessage::Hide).await;
-                    self.dispatch_slot_event(SlotEvent::Hidden).await;
                 }
             }
             IpcMessage::InboxRefresh => {

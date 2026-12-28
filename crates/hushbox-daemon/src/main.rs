@@ -40,8 +40,6 @@ use tray::{AccountUi, SharedUiState, TrayCommand, TrayCommandSender, TrayHandle,
 const QUEUED_OPEN_SECS: u64 = 30;
 /// Most drafts that wait for a starting viewer.
 const MAX_WAITING_DRAFTS: usize = 10;
-/// Wait after "Gmail 닫기" in the list window: time for Gmail to save a draft.
-const CLOSE_SOON: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default)]
 struct Args {
@@ -390,8 +388,6 @@ struct Daemon {
     settings: Option<settings::SettingsWindow>,
     inbox: Option<inbox::InboxWindow>,
     door: inbox::Door,
-    /// Gmail was closed from the list window: free it without the full wait.
-    close_soon: bool,
     grace_deadline: Option<Instant>,
     spawn_deadline: Option<Instant>,
     fetch_deadline: Option<Instant>,
@@ -572,7 +568,6 @@ async fn run(args: Args) -> Result<(), String> {
         settings: None,
         inbox: None,
         door: door.clone(),
-        close_soon: false,
         grace_deadline: None,
         spawn_deadline: None,
         fetch_deadline: None,
@@ -856,12 +851,8 @@ impl Daemon {
             }
             SlotState::Grace { .. } => {
                 if self.grace_deadline.is_none() {
-                    let wait = if std::mem::take(&mut self.close_soon) {
-                        CLOSE_SOON
-                    } else {
-                        wait_secs(self.config.grace_secs)
-                    };
-                    self.grace_deadline = Some(now + wait);
+                    self.grace_deadline =
+                        Some(now + wait_secs(self.config.grace_secs));
                 }
                 self.spawn_deadline = None;
                 self.fetch_deadline = None;

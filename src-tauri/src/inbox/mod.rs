@@ -7,6 +7,8 @@
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as window;
+#[cfg(target_os = "linux")]
+pub use linux::insist;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

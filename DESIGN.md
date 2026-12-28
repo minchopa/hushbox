@@ -87,7 +87,7 @@ daemon → viewer
   Show{url?}                         // url은 viewer가 허용 목록으로 다시 검증
   SyncCookies
   FetchFeed
-  Hide                               // 창을 닫은 것처럼 숨기고 초안 창도 닫는다
+  Hide                               // 창을 닫은 것처럼 숨긴다. 초안 창은 두고 앞으로 가져온다
   Shutdown{deadline_ms}
 client(두 번째 실행) → daemon
   Show{account_id?}
@@ -115,7 +115,7 @@ client(두 번째 실행) → daemon
 | `Idle` | 폴백 필요 | `Fetching(a)`: viewer `fetch` 실행 |
 | `Spawning(a)` | `Hello` 정상 | `Visible(a)` |
 | `Spawning(a)` | 15초 내 `Hello` 없음 / 조기 종료 | kill → `Idle`, 오류 알림 1회 |
-| `Visible(a)` | `WindowHidden` | `Grace(a)`: 유예 타이머 시작(기본 10초, 설정 가능. 받은편지함의 「Gmail 닫기」는 3초) |
+| `Visible(a)` | `WindowHidden` | `Grace(a)`: 유예 타이머 시작(기본 10초, 설정 가능) |
 | `Visible(a)` / `Grace(a)` | 열기 요청(어느 계정이든) | `Show{url: /mail/u/<N>/}` 전송 → `Visible(a)`, 타이머 취소. 슬롯의 `a`는 늘 공유 프로필 `main`이다 |
 | `Grace(a)` | 유예 만료 | `Stopping(a)` |
 | `Stopping(a, next?)` | 진입 시 | `Shutdown{5000}` 전송. viewer는 `CookieSync` 후 exit |
@@ -324,7 +324,14 @@ IMAP 옵션, 라벨별 알림, 페이지 내 찾기, 쿠키 키링 저장, Windo
 ### 목록
 - 폴링으로 받은 Atom 피드에서 만든다. 추가 요청은 없다. 피드에는 받은편지함의 읽지 않은 메일만 최대 20통이 들어 있다. 그래서 읽은 메일은 다음 폴링에서 목록에서 빠진다.
 - 데몬 메모리에만 두고 파일에 쓰지 않는다. 계정마다 최대 20통, 창에는 모든 계정을 합쳐 최신 100통이다. 글은 알림과 같은 규칙으로 한 줄 글자로 바꾼다.
-- 계정이 로그아웃되면 그 계정의 목록을, 세션이 끊기거나 쿠키가 비면 전체 목록을 지운다. 네트워크 오류에는 지우지 않는다.
+- 계정이 로그아웃되면 그 계정의 목록을, 세션이 끊기거나 쿠키가 비면 전체 목록을 지운다. 다른 계정이 그 번호를 차지하면 다시 확인될 때까지 비운다. 네트워크 오류에는 지우지 않는다.
+
+### 최소화한 창 다시 부르기
+- Wayland는 다른 앱의 요청으로 창을 앞으로 가져오는 것을 거절할 수 있다. 0.1초 뒤에도 앞에 없으면 창을 숨겼다가 다시 보인다. 페이지는 그대로다. 받은편지함, Gmail, 초안, 설정 창이 모두 같다(`inbox/linux.rs`의 `insist`).
+
+### 「Gmail 닫기」
+- 데몬은 `Hide`만 보내고, 숨겨졌다는 viewer의 `WindowHidden`을 받은 뒤 유예 타이머를 시작한다.
+- 초안 창에는 아직 저장되지 않은 글이 있을 수 있다. 닫지 않고 앞으로 가져온다. 초안 창을 닫아야 메모리를 비운다.
 
 ### 메일 열기
 - 창은 계정과 메시지 id만 보낸다. 주소는 데몬이 만든다: `https://mail.google.com/mail/u/<N>/#all/<id>`. 피드의 링크는 호스트와 경로를 확인한 뒤 16진수 id만 꺼내 쓴다. 링크에 든 이메일 주소가 실행 인자로 남지 않는다.

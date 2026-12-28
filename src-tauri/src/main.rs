@@ -983,10 +983,26 @@ fn spawn_feed_fetch(ctx: &Arc<ViewerCtx>, window: &WebviewWindow, exit_after: bo
 }
 
 fn show_main(ctx: &ViewerCtx, window: &WebviewWindow) {
+    bring_up(window);
+    report_window_state(ctx, false);
+}
+
+/// Shows a window in front of the others, also a minimized one.
+fn bring_up(window: &WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    let was_open = window.is_visible().unwrap_or(false);
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
-    report_window_state(ctx, false);
+    #[cfg(target_os = "linux")]
+    if was_open {
+        let this = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(window) = this.gtk_window() {
+                inbox::insist(&window);
+            }
+        });
+    }
 }
 
 /// Opens a Gmail draft in a window of its own, so the main window keeps its
@@ -1002,8 +1018,7 @@ fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool)
     if ctx.draft_windows.load(Ordering::SeqCst) >= MAX_DRAFT_WINDOWS {
         // Show that something is there instead of doing nothing.
         if let Some((_, window)) = app.webview_windows().iter().find(|(label, _)| *label != MAIN_WINDOW) {
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+            bring_up(window);
         }
         return;
     }
@@ -1165,12 +1180,14 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
         }
         IpcMessage::Hide => {
             let Some(window) = ctx.window() else { return };
+            hide_window(&window, ctx);
+            // A draft may hold text that Gmail has not saved. It stays and
+            // comes to the front, so the user sees what keeps Gmail running.
             for (label, draft) in window.app_handle().webview_windows() {
                 if label != MAIN_WINDOW {
-                    let _ = draft.close();
+                    bring_up(&draft);
                 }
             }
-            hide_window(&window, ctx);
         }
         // This runs on the IPC reader thread: never block it on a cookie
         // read, or later messages (Show, Shutdown) are never handled.

@@ -79,9 +79,7 @@ fn is_settings_page(url: &Url) -> bool {
 }
 
 fn show(window: &WebviewWindow, ctx: &ViewerCtx) {
-    let _ = window.show();
-    let _ = window.unminimize();
-    let _ = window.set_focus();
+    crate::bring_up(window);
     report_window_state(ctx, false);
 }
 
