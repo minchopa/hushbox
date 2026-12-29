@@ -99,7 +99,7 @@ struct Ui {
     /// The control under the pointer and, in a list, its row.
     hover: Cell<(HWND, usize)>,
     /// The mail on which the mouse button went down.
-    pressed: Cell<Option<usize>>,
+    pressed: RefCell<Option<InboxMail>>,
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +309,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             mails: RefCell::default(),
             accounts: RefCell::default(),
             hover: Cell::new((null_mut(), 0)),
-            pressed: Cell::new(None),
+            pressed: RefCell::default(),
         });
         UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
         ui.first_place();
@@ -339,7 +339,9 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
                 WM_MOUSEMOVE => ui.point_at(msg.hwnd, msg.lParam),
                 WM_MOUSELEAVE => ui.point_at(null_mut(), 0),
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if msg.hwnd == ui.list || msg.hwnd == ui.nav => {
-                    ui.pressed.set(row(ui.list).filter(|_| msg.message == WM_LBUTTONDOWN));
+                    let pressed = row(ui.list).filter(|_| msg.message == WM_LBUTTONDOWN);
+                    let mail = pressed.and_then(|index| ui.mails.borrow().get(index).cloned());
+                    ui.pressed.replace(mail);
                     // The control would take the last row for the room below it.
                     if row(ui.list).or(row(ui.nav)).is_none() {
                         SetFocus(msg.hwnd);
@@ -355,7 +357,11 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             }
             if msg.message == WM_LBUTTONUP {
                 let pressed = ui.pressed.take();
-                if pressed.is_some() && pressed == row(ui.list) && !ui.has_preview() {
+                // The list may have changed while the button was down.
+                let index = row(ui.list).filter(|index| pressed.is_some() && ui.mails.borrow().get(*index) == pressed.as_ref());
+                if let Some(index) = index.filter(|_| !ui.has_preview()) {
+                    SendMessageW(ui.list, LB_SETCURSEL, index, 0);
+                    ui.selected();
                     ui.open();
                 }
             }
