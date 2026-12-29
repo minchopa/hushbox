@@ -31,6 +31,10 @@ Install
 Check "installing again ends the running daemon" ((Daemons) -eq 0)
 Start-Process "$app\hushbox-daemon.exe" -ArgumentList '--mock'
 Start-Sleep 3
+$p = Start-Process "$app\hushbox-daemon.exe" -ArgumentList '--quit' -Wait -PassThru
+Check "--quit ends the running daemon" ($p.ExitCode -eq 0 -and (Daemons) -eq 0)
+Start-Process "$app\hushbox-daemon.exe" -ArgumentList '--mock'
+Start-Sleep 3
 Set-ItemProperty $run Hushbox "`"$app\hushbox-daemon.exe`""
 
 Start-Process "$app\unins000.exe" -ArgumentList $quiet -Wait
@@ -41,3 +45,5 @@ Check "no program is left" (-not (Test-Path $app))
 Check "no menu entry is left" (-not (Test-Path $menu))
 Check "no mail handler is left" (-not (Test-Path "HKCU:\Software\Classes\$handler") -and -not (Test-Path "HKCU:\$capabilities"))
 Check "no start at login is left" ($null -eq (Get-ItemProperty $run).Hushbox)
+Check "no notification name is left" (-not (Test-Path HKCU:\Software\Classes\AppUserModelId\Hushbox.Daemon))
+Check "a silent removal keeps sign-in and settings" (Test-Path "$env:APPDATA\hushbox")

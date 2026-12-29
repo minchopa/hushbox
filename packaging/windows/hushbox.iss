@@ -1,4 +1,4 @@
-; Installer for the current user, without administrator rights. The folder is
+﻿; Installer for the current user, without administrator rights. The folder is
 ; one the updater can write to, so an installed Hushbox updates itself.
 ; ISCC /DVersion=1.2.3 packaging\windows\hushbox.iss  ->  target\release\hushbox-setup.exe
 
@@ -38,6 +38,12 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 #endif
 
+[CustomMessages]
+en.DeleteData=Also delete the Google sign-in and the settings that Hushbox keeps on this computer?%n%nChoose No to keep them for a later installation.
+#if FileExists(CompilerPath + "Languages\Korean.isl")
+ko.DeleteData=이 컴퓨터에 저장한 Google 로그인 정보와 Hushbox 설정도 지울까요?%n%n다시 설치할 때 쓰려면 [아니요]를 누르세요.
+#endif
+
 [Files]
 Source: "..\..\target\release\hushbox-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\hushbox-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -61,6 +67,8 @@ Root: HKCU; Subkey: "Software\Clients\Mail\Hushbox\Capabilities"; ValueType: str
 Root: HKCU; Subkey: "Software\Clients\Mail\Hushbox\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Light desktop app for Gmail"
 Root: HKCU; Subkey: "Software\Clients\Mail\Hushbox\Capabilities\URLAssociations"; ValueType: string; ValueName: "mailto"; ValueData: "Hushbox.Url.mailto"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Hushbox"; ValueData: "Software\Clients\Mail\Hushbox\Capabilities"; Flags: uninsdeletevalue
+; The name and icon of the notifications, written by the program itself.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Hushbox.Daemon"; ValueType: none; Flags: dontcreatekey uninsdeletekey
 ; "Start at login" is set by the program itself; only remove it.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Hushbox"; Flags: dontcreatekey uninsdeletevalue
 
@@ -68,14 +76,25 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\hushbox-daemon.exe"; Parameters: "--show"; Description: "{cm:LaunchProgram,Hushbox}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Left by an update that was interrupted. Sign-in and settings in %APPDATA%\hushbox stay.
+; Left by an update that was interrupted.
 Type: filesandordirs; Name: "{app}\.hushbox-update"
 
 [Code]
+var
+  DeleteData: Boolean;
+
 procedure StopHushbox();
 var
   Code: Integer;
+  Daemon: String;
 begin
+  { Asked first, so that it closes its windows and removes its tray icon. A
+    daemon before --quit refuses the option and is ended below. }
+  Daemon := ExpandConstant('{app}\hushbox-daemon.exe');
+  if FileExists(Daemon) then
+    if Exec(Daemon, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      if Code = 0 then
+        Sleep(2000);
   { The viewer ends together with the daemon. }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM hushbox-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(1000);
@@ -108,5 +127,18 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
+    { Asked before anything is removed, "Yes" first. A silent removal, as by a
+      script or a package manager, has nobody to ask and keeps everything. }
+    DeleteData := False;
+    if not UninstallSilent() then
+      DeleteData := MsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO) = IDYES;
     StopHushbox();
+  end;
+  { Once the programs have ended and let go of their files. }
+  if (CurUninstallStep = usPostUninstall) and DeleteData then
+  begin
+    DelTree(ExpandConstant('{userappdata}\hushbox'), True, True, True);
+    DelTree(ExpandConstant('{localappdata}\dev.hushbox.viewer'), True, True, True);
+  end;
 end;

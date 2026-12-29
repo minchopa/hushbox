@@ -58,13 +58,15 @@ struct Args {
     after_update: Option<Version>,
     /// Only pass an update request to the running daemon.
     update: bool,
+    /// Only end the running daemon.
+    quit: bool,
     /// Open the settings window, in the running daemon if there is one.
     settings: bool,
     /// A `mailto:` link: open a draft instead of the inbox.
     mailto: Option<String>,
 }
 
-const USAGE: &str = "usage: hushbox-daemon [--show] [--gmail] [--account EMAIL] [--settings] [--update] [--version] [--mock] [--mock-nocookies] [--grace-secs N] [mailto:LINK]";
+const USAGE: &str = "usage: hushbox-daemon [--show] [--gmail] [--account EMAIL] [--settings] [--update] [--quit] [--version] [--mock] [--mock-nocookies] [--grace-secs N] [mailto:LINK]";
 
 #[derive(Debug)]
 enum Command {
@@ -99,6 +101,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--grace-secs" => grace = Some(value()?),
             "--update" => args.update = true,
+            "--quit" => args.quit = true,
             "--settings" => args.settings = true,
             "--after-update" => {
                 let version = Version::parse(&value()?);
@@ -115,7 +118,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Command, String> 
     // The link comes from another program. Next to it stand only the options of
     // our own launchers, so a badly quoted link cannot add one that acts.
     if args.mailto.is_some()
-        && (args.update || args.settings || args.show_account.is_some() || args.after_update.is_some())
+        && (args.update || args.quit || args.settings || args.show_account.is_some() || args.after_update.is_some())
     {
         return Err("a mailto link cannot be combined with this option".into());
     }
@@ -430,6 +433,13 @@ struct Daemon {
 
 async fn run(args: Args) -> Result<(), String> {
     let mut paths = AppPaths::from_env()?;
+    if args.quit {
+        // With a limit: the installer waits for this process.
+        let asked = tokio::time::timeout(Duration::from_secs(6), ipc::stop_running(&paths.socket_path));
+        let stopped = asked.await.map_err(|_| "the running daemon did not answer".to_string())??;
+        println!("[daemon] quit_done was_running={stopped}");
+        return Ok(());
+    }
     if args.update {
         ipc::send_request(&paths.socket_path, IpcMessage::UpdateRequest).await?;
         println!("[daemon] update_request_sent");
@@ -1103,6 +1113,8 @@ impl Daemon {
         self.update_ui().await;
         self.tick_settings().await;
         self.tick_inbox().await;
+        // Last: a successful install ends this daemon.
+        self.apply_waiting_update().await;
     }
 
     /// Asks Windows which proxy leads to Gmail. Other systems have nothing to
@@ -1299,6 +1311,10 @@ impl Daemon {
             }
             ipc::IpcEvent::UpdateRequest => self.request_update().await,
             ipc::IpcEvent::SettingsRequest => self.open_settings().await,
+            ipc::IpcEvent::StopRequest => {
+                println!("[daemon] quit_requested source=command_line");
+                self.request_quit().await;
+            }
             ipc::IpcEvent::ComposeRequest { mailto } => self.compose(&mailto).await,
             ipc::IpcEvent::ViewerHello { conn_id, mode: ViewerMode::Settings, out, .. } => {
                 self.settings_hello(conn_id, out).await;
@@ -1594,6 +1610,7 @@ mod tests {
         assert!(run("--show").show && !run("--show").gmail);
         assert!(run("--gmail").gmail);
         assert!(run("--update").update);
+        assert!(run("--quit").quit);
         assert!(run("--settings").settings);
         assert!(run("--mock").mock);
         assert!(run("--mock-nocookies").mock_nocookies);
@@ -1618,6 +1635,7 @@ mod tests {
         for line in [
             "mailto:a --update",
             "mailto:a --settings",
+            "mailto:a --quit",
             "--account a@example.invalid mailto:a",
             "--after-update 0.3.0 mailto:a",
             "mailto:a mailto:b",

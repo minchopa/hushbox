@@ -44,6 +44,19 @@ impl SlotState {
         }
     }
 
+    /// The user has Gmail or a draft in front of them, or has asked for it.
+    /// The viewer reports its windows hidden only when no draft is left, so
+    /// `Visible` covers drafts. A hidden window in its grace period and a
+    /// viewer that only fetches the feed are not in use.
+    pub fn gmail_in_use(&self) -> bool {
+        matches!(
+            self,
+            SlotState::Visible { .. }
+                | SlotState::Spawning { mode: ViewerMode::View, .. }
+                | SlotState::Stopping { next: Some(_), .. }
+        )
+    }
+
     /// Short state name for the log.
     pub fn label(&self) -> &'static str {
         match self {

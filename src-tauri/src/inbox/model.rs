@@ -27,10 +27,72 @@ impl Panes {
     }
 }
 
-/// Names a mail. Gmail's id may be missing.
-type Key = (String, String);
+/// A key of the window, as both toolkits can name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// A letter in lower case, a digit or '/', the last two typed without Shift.
+    Char(char),
+    Down,
+    Escape,
+    F5,
+}
 
-fn key(mail: &InboxMail) -> Key {
+/// What a key does. The arrows in the list, Enter and Tab belong to the
+/// toolkit and are not listed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Next,
+    Previous,
+    Open,
+    Reply,
+    Search,
+    /// Empties the search and goes back to the list.
+    ClearSearch,
+    /// From the search to the list, keeping the words.
+    FocusList,
+    /// 0: all accounts; n: the n-th account.
+    Account(usize),
+    Refresh,
+    Minimize,
+}
+
+/// `in_search`: the keyboard is in the search field, where letters are typed.
+/// `searching`: the list is narrowed to some words.
+pub fn shortcut(key: Key, control: bool, alt: bool, in_search: bool, searching: bool) -> Option<Shortcut> {
+    use Shortcut as S;
+    // AltGr arrives as Ctrl+Alt and types a character; Alt belongs to the system.
+    if alt {
+        return None;
+    }
+    if control {
+        return match key {
+            // Ctrl+Q only puts the window away too: quitting would take the
+            // notifications and any open draft with it.
+            Key::Char('w' | 'q') => Some(S::Minimize),
+            Key::Char('r') => Some(S::Refresh),
+            Key::Char('f') => Some(S::Search),
+            _ => None,
+        };
+    }
+    match key {
+        Key::F5 => Some(S::Refresh),
+        Key::Escape if in_search || searching => Some(S::ClearSearch),
+        Key::Escape => Some(S::Minimize),
+        Key::Down => in_search.then_some(S::FocusList),
+        Key::Char(_) if in_search => None,
+        Key::Char('j') => Some(S::Next),
+        Key::Char('k') => Some(S::Previous),
+        Key::Char('o') => Some(S::Open),
+        Key::Char('r') => Some(S::Reply),
+        Key::Char('/') => Some(S::Search),
+        Key::Char(digit) => digit.to_digit(10).map(|n| S::Account(n as usize)),
+    }
+}
+
+/// Names a mail. Gmail's id may be missing.
+type MailKey = (String, String);
+
+fn key(mail: &InboxMail) -> MailKey {
     let id = if mail.id.is_empty() { format!("{} {} {}", mail.time, mail.sender, mail.subject) } else { mail.id.clone() };
     (mail.account.clone(), id)
 }
@@ -48,9 +110,9 @@ pub struct Model {
     /// None: all accounts.
     account: Option<String>,
     query: String,
-    selected: Option<Key>,
+    selected: Option<MailKey>,
     /// Mails that came in since the user last left the window.
-    fresh: Vec<Key>,
+    fresh: Vec<MailKey>,
     shown: Vec<InboxMail>,
 }
 
@@ -119,6 +181,16 @@ impl Model {
 
     pub fn selected(&self) -> Option<&InboxMail> {
         self.shown.get(self.selected_index()?)
+    }
+
+    /// The row one step down or up from the selected one, stopping at the ends.
+    pub fn neighbour(&self, down: bool) -> Option<usize> {
+        let last = self.shown.len().checked_sub(1)?;
+        Some(match self.selected_index() {
+            Some(at) if down => (at + 1).min(last),
+            Some(at) => at.saturating_sub(1),
+            None => 0,
+        })
     }
 
     pub fn is_fresh(&self, mail: &InboxMail) -> bool {
@@ -314,5 +386,59 @@ mod tests {
     #[test]
     fn badges_are_short() {
         assert_eq!([0, 7, 999, 1000].map(badge), [None, Some("7".into()), Some("999".into()), Some("999+".into())]);
+    }
+
+    #[test]
+    fn letters_work_in_the_list_and_are_typed_in_the_search() {
+        use Shortcut as S;
+        let plain = |key, in_search| shortcut(key, false, false, in_search, false);
+        let letters = [('j', S::Next), ('k', S::Previous), ('o', S::Open), ('r', S::Reply), ('/', S::Search)];
+        for (letter, does) in letters {
+            assert_eq!(plain(Key::Char(letter), false), Some(does));
+            assert_eq!(plain(Key::Char(letter), true), None, "{letter} is typed");
+        }
+        assert_eq!(plain(Key::Char('0'), false), Some(S::Account(0)));
+        assert_eq!(plain(Key::Char('9'), false), Some(S::Account(9)));
+        assert_eq!(plain(Key::Char('1'), true), None);
+        assert_eq!(plain(Key::Char('x'), false), None);
+        assert_eq!(plain(Key::Down, true), Some(S::FocusList));
+        assert_eq!(plain(Key::Down, false), None, "the list moves by itself");
+        assert_eq!(plain(Key::F5, true), Some(S::Refresh));
+    }
+
+    #[test]
+    fn escape_empties_the_search_before_it_puts_the_window_away() {
+        let escape = |in_search, searching| shortcut(Key::Escape, false, false, in_search, searching);
+        assert_eq!(escape(true, true), Some(Shortcut::ClearSearch));
+        assert_eq!(escape(true, false), Some(Shortcut::ClearSearch));
+        assert_eq!(escape(false, true), Some(Shortcut::ClearSearch));
+        assert_eq!(escape(false, false), Some(Shortcut::Minimize));
+    }
+
+    #[test]
+    fn control_shortcuts_never_quit_and_altgr_is_left_alone() {
+        use Shortcut as S;
+        let control = |letter| shortcut(Key::Char(letter), true, false, false, false);
+        assert_eq!(control('w'), Some(S::Minimize));
+        assert_eq!(control('q'), Some(S::Minimize));
+        assert_eq!(control('r'), Some(S::Refresh));
+        assert_eq!(control('f'), Some(S::Search));
+        assert_eq!(control('j'), None);
+        for key in [Key::Char('q'), Key::Char('w'), Key::Char('r'), Key::Char('j'), Key::Escape] {
+            assert_eq!(shortcut(key, true, true, false, false), None, "AltGr {key:?}");
+            assert_eq!(shortcut(key, false, true, false, false), None, "Alt {key:?}");
+        }
+    }
+
+    #[test]
+    fn next_and_previous_stop_at_the_ends() {
+        let mut model = Model::default();
+        assert_eq!(model.neighbour(true), None);
+        model.update(state(vec![mail("a", "1", "one"), mail("a", "2", "two")]));
+        assert_eq!(model.neighbour(true), Some(1));
+        assert_eq!(model.neighbour(false), Some(0));
+        model.select(1);
+        assert_eq!(model.neighbour(true), Some(1));
+        assert_eq!(model.neighbour(false), Some(0));
     }
 }

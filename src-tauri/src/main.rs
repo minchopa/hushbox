@@ -471,6 +471,12 @@ fn run_viewer(
             {
                 builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
             }
+            // Ctrl with +, - or the wheel, as in a browser. Linux has its own
+            // keys in `install_key_handler`.
+            #[cfg(windows)]
+            {
+                builder = builder.zoom_hotkeys_enabled(true);
+            }
             let ctx_page = ctx.clone();
             let ctx_new = ctx.clone();
             let ctx_nav = ctx.clone();
@@ -1035,6 +1041,10 @@ fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool)
     #[cfg(target_os = "linux")]
     {
         builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
+    }
+    #[cfg(windows)]
+    {
+        builder = builder.zoom_hotkeys_enabled(true);
     }
     let handed_over = Arc::new(AtomicBool::new(false));
     let sign_in_first = {

@@ -91,6 +91,10 @@ pub enum IpcMessage {
     /// `hushbox-daemon --settings`: open the settings window, as the tray item
     /// does. It carries no data either.
     SettingsRequest,
+    /// `hushbox-daemon --quit`: end the running daemon as the tray item
+    /// 「종료」 does. The installer asks this before it replaces the files. It
+    /// is not `QuitRequest`, which only a viewer with a token may send.
+    StopRequest,
     /// `hushbox-daemon mailto:...`: open a draft for this link. The daemon
     /// checks the link again; it never sends mail.
     ComposeRequest {
@@ -180,6 +184,7 @@ impl fmt::Debug for IpcMessage {
             IpcMessage::QuitRequest => write!(f, "QuitRequest"),
             IpcMessage::UpdateRequest => write!(f, "UpdateRequest"),
             IpcMessage::SettingsRequest => write!(f, "SettingsRequest"),
+            IpcMessage::StopRequest => write!(f, "StopRequest"),
             // Addresses and text of a mail: never shown.
             IpcMessage::ComposeRequest { .. } => write!(f, "ComposeRequest"),
             IpcMessage::Compose { .. } => write!(f, "Compose"),

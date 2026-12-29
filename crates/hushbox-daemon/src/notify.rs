@@ -18,10 +18,47 @@ fn enabled() -> bool {
 /// little HTML in it; Windows takes plain text.
 fn body_text(text: &str) -> String {
     #[cfg(target_os = "linux")]
-    if notify_rust::get_capabilities().is_ok_and(|c| c.iter().any(|c| c == "body-markup")) {
+    if reads_markup() {
         return hushbox_core::preview::escape_markup(text);
     }
     text.to_string()
+}
+
+/// Asked once, so a new mail does not wait for another D-Bus round trip. A
+/// question that got no answer is asked again the next time.
+#[cfg(target_os = "linux")]
+fn reads_markup() -> bool {
+    static MARKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&markup) = MARKUP.get() {
+        return markup;
+    }
+    notify_rust::get_capabilities().is_ok_and(|c| {
+        let markup = c.iter().any(|c| c == "body-markup");
+        *MARKUP.get_or_init(|| markup)
+    })
+}
+
+/// Whether this answer to a toast is a click on it. Windows reports a click on
+/// the body as `Default` and one on the button by the button's key; Linux
+/// sends the key "default" for both.
+fn is_click(response: &notify_rust::NotificationResponse) -> bool {
+    use notify_rust::NotificationResponse as R;
+    match response {
+        R::Default => true,
+        R::Action(key) => key == "default",
+        _ => false,
+    }
+}
+
+/// Runs `act` when the notification is clicked. The wait has its own thread.
+fn on_click(handle: notify_rust::NotificationHandle, act: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let _ = handle.wait_for_response(move |response: &notify_rust::NotificationResponse| {
+            if is_click(response) {
+                act();
+            }
+        });
+    });
 }
 
 /// Toast sender ID. Without a registered ID, notify-rust falls back to
@@ -115,13 +152,9 @@ pub fn notify_new_mail(title: &str, body: &str, cmd_tx: TrayCommandSender) -> bo
         .action("default", "열기");
     match notification.show() {
         Ok(handle) => {
-            std::thread::spawn(move || {
-                handle.wait_for_action(move |action| {
-                    if action == "default" {
-                        println!("[daemon] notification_click kind=new_mail");
-                        let _ = cmd_tx.send(TrayCommand::Inbox);
-                    }
-                });
+            on_click(handle, move || {
+                println!("[daemon] notification_click kind=new_mail");
+                let _ = cmd_tx.send(TrayCommand::Inbox);
             });
             true
         }
@@ -167,13 +200,9 @@ pub fn notify_need_login(account_id: &str, account_name: &str, cmd_tx: TrayComma
     match notification.show() {
         Ok(handle) => {
             let account_id = account_id.to_string();
-            std::thread::spawn(move || {
-                handle.wait_for_action(move |action| {
-                    if action == "default" {
-                        println!("[daemon] notification_click kind=need_login");
-                        let _ = cmd_tx.send(TrayCommand::Open(account_id.clone()));
-                    }
-                });
+            on_click(handle, move || {
+                println!("[daemon] notification_click kind=need_login");
+                let _ = cmd_tx.send(TrayCommand::Open(account_id));
             });
             true
         }
@@ -201,16 +230,24 @@ pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandS
         .body(body)
         .action("default", action);
     if let Ok(handle) = notification.show() {
-        std::thread::spawn(move || {
-            handle.wait_for_action(move |action| {
-                if action == "default" {
-                    println!("[daemon] notification_click kind=update");
-                    let _ = cmd_tx.send(command.clone());
-                }
-            });
+        on_click(handle, move || {
+            println!("[daemon] notification_click kind=update");
+            let _ = cmd_tx.send(command);
         });
     }
     true
+}
+
+/// The answer to "install" while Gmail is open. A click does nothing.
+pub fn notify_update_waiting(version: &str) {
+    if !enabled() || std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
+        return;
+    }
+    let mut notification = new_notification();
+    notification
+        .summary(&format!("Hushbox {version} 내려받음"))
+        .body("Gmail 창을 닫으면 설치합니다.");
+    let _ = notification.show();
 }
 
 /// A click opens the download page, so there is a way on without the updater.
@@ -225,13 +262,9 @@ pub fn notify_update_failed(version: &str, reason: &str, cmd_tx: TrayCommandSend
         .body(&body)
         .action("default", "열기");
     if let Ok(handle) = notification.show() {
-        std::thread::spawn(move || {
-            handle.wait_for_action(move |action| {
-                if action == "default" {
-                    println!("[daemon] notification_click kind=update_failed");
-                    let _ = cmd_tx.send(TrayCommand::ReleasePage);
-                }
-            });
+        on_click(handle, move || {
+            println!("[daemon] notification_click kind=update_failed");
+            let _ = cmd_tx.send(TrayCommand::ReleasePage);
         });
     }
 }
@@ -265,6 +298,16 @@ mod tests {
     /// With the switch off every function returns before it reaches the
     /// desktop, so this test shows nothing.
     #[test]
+    fn a_click_on_the_body_or_the_button_counts() {
+        use notify_rust::{CloseReason, NotificationResponse as R};
+        assert!(is_click(&R::Default));
+        assert!(is_click(&R::Action("default".into())));
+        assert!(!is_click(&R::Action("__closed".into())));
+        assert!(!is_click(&R::Closed(CloseReason::Dismissed)));
+        assert!(!is_click(&R::Closed(CloseReason::Expired)));
+    }
+
+    #[test]
     fn switch_silences_notifications() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_enabled(false);
@@ -272,6 +315,7 @@ mod tests {
         assert!(!notify_test("a", "b"));
         assert!(!notify_need_login("", "Gmail", tx.clone()));
         assert!(!notify_update_available("9.9.9", false, tx));
+        notify_update_waiting("9.9.9");
         notify_update_failed("9.9.9", "x", tokio::sync::mpsc::unbounded_channel().0);
         set_enabled(true);
         assert!(enabled());

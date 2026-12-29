@@ -1,10 +1,10 @@
-use super::{Badge, SharedUiState, TrayCommand, TrayCommandSender, UiState, INBOX_LABEL, SETTINGS_LABEL};
+use super::{opens_inbox, Badge, LeftButton, SharedUiState, TrayCommand, TrayCommandSender, UiState, INBOX_LABEL, SETTINGS_LABEL};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetSystemMetrics, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     SM_CXSMICON,
@@ -23,6 +23,15 @@ pub fn run_tray_thread(
         }
     })));
 
+    // A left click shows the inbox window; the menu is on the right button.
+    let click_tx = cmd_tx.clone();
+    let second_click = AtomicBool::new(false);
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if left_button(&event).is_some_and(|button| opens_inbox(button, &second_click)) {
+            let _ = click_tx.send(TrayCommand::Inbox);
+        }
+    }));
+
     let initial = state.lock().map(|s| s.clone()).unwrap_or_default();
     let menu = match build_menu(&initial) {
         Ok(menu) => menu,
@@ -33,7 +42,8 @@ pub fn run_tray_thread(
     };
     let tray: TrayIcon = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Hushbox")
+        .with_menu_on_left_click(false)
+        .with_tooltip(initial.tooltip())
         .with_icon(make_icon(initial.badge()))
         .build()
     {
@@ -47,7 +57,7 @@ pub fn run_tray_thread(
 
     let mut last_sig = signature(&initial);
     let mut last_badge = initial.badge();
-    let mut last_status = initial.status.clone();
+    let mut last_tooltip = initial.tooltip();
     while !stop.load(Ordering::Relaxed) {
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
@@ -68,18 +78,27 @@ pub fn run_tray_thread(
             last_badge = snap.badge();
             let _ = tray.set_icon(Some(make_icon(last_badge)));
         }
-        if snap.status != last_status {
-            last_status = snap.status.clone();
-            let tip = if snap.status.is_empty() {
-                "Hushbox".to_string()
-            } else {
-                format!("Hushbox · {}", snap.status)
-            };
-            let _ = tray.set_tooltip(Some(tip));
+        let tooltip = snap.tooltip();
+        if tooltip != last_tooltip {
+            let _ = tray.set_tooltip(Some(&tooltip));
+            last_tooltip = tooltip;
         }
         thread::sleep(Duration::from_millis(100));
     }
     drop(tray);
+}
+
+/// The part of a tray event that `opens_inbox` looks at; None for the other
+/// buttons and for movements.
+fn left_button(event: &TrayIconEvent) -> Option<LeftButton> {
+    match event {
+        TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => Some(LeftButton::DoubleClick),
+        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+            Some(LeftButton::Up)
+        }
+        TrayIconEvent::Click { button: MouseButton::Left, .. } => Some(LeftButton::Down),
+        _ => None,
+    }
 }
 
 /// Command of the menu item with this id.

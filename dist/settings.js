@@ -53,6 +53,8 @@ function describeUpdate({ status, last_check, last_failed, check_message, check_
         text: `${status.version} 내려받는 중입니다. ${status.percent}%`,
         ...install, label: "설치 중", disabled: true, percent: status.percent,
       };
+    case "waiting":
+      return { text: `${status.version} 내려받았습니다. Gmail 창을 닫으면 설치합니다.`, ...install, label: "설치 대기 중", disabled: true };
     case "installing":
       return { text: `${status.version} 설치하는 중입니다. 곧 다시 시작합니다.`, ...install, label: "설치 중", disabled: true };
     case "failed":

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Windows: clicking the body of a notification now does what its button does. Before, only the button worked.
+- Windows: a left click on the tray icon opens the inbox window; the menu is on the right button. The tooltip tells how many unread mails there are.
+- An update no longer closes Gmail or a draft you are using. It is downloaded and checked, and installed after you close the window.
+- Inbox window keys: `J`/`K`, `O`, `R`, `/`, `0`-`9` for the accounts, and `Esc` to clear the search or minimize. `Ctrl+Q` there now minimizes the window instead of quitting Hushbox.
+- Typing AltGr characters in the inbox window no longer triggers shortcuts.
+- Windows: Gmail can be zoomed with `Ctrl` and `+`, `-`, `0` or the mouse wheel.
+- Windows: the uninstaller asks whether to delete your sign-in and settings, and removes the notification registration. Setup and uninstall first ask Hushbox to quit (`hushbox-daemon --quit`, new) before ending it by force.
+- Windows: the inbox window keeps the keyboard where it was when you come back, a right click in the preview gives it the keyboard, unrelated system setting changes no longer reload its colours, and old Windows 10 builds no longer call the unnamed dark-menu functions.
+- A new mail that arrives after a newer one is now announced. With fewer than 20 unread mails, marking an older mail unread can announce it once.
+- A feed answer over 1 MiB is refused.
+
 ## 0.9.0
 
 - A calmer look for the inbox window and the settings window, with the greys, sizes and spaces of Astryx, Meta's open design system. The list and the mail share one sheet on the ground of the window.

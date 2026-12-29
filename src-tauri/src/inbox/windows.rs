@@ -7,7 +7,7 @@
 use super::canvas::{Canvas, Font, Hit, Passage, Pen, Side};
 use super::icon::Icon;
 use super::mark::{word, Bar};
-use super::model::{short_name, Panes};
+use super::model::{short_name, shortcut, Key, Panes, Shortcut};
 use super::*;
 use crate::ipc_client::IpcClient;
 use hushbox_core::inbox::{InboxMail, InboxState, LocalTime};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::SystemInformation::{GetTickCount64, OSVERSIONINFOW};
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
@@ -32,9 +32,11 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, SystemParametersInfoForDpi,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContext;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LBUTTON, VK_SHIFT,
+    GetCapture, GetFocus, GetKeyState, IsWindowEnabled, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
+    TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5,
+    VK_LBUTTON, VK_MENU, VK_NUMPAD0, VK_NUMPAD9, VK_RBUTTON, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -114,6 +116,8 @@ struct Ui {
     scrolls: [Scroll; 2],
     /// Turns of the wheel that did not make a whole row yet.
     wheel: Cell<i32>,
+    /// The control that had the keyboard when the user left the window.
+    last_focus: Cell<HWND>,
 }
 
 /// The text in the preview.
@@ -331,6 +335,11 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         if list.is_null() || nav.is_null() || search.is_null() || text.is_null() {
             return Err(error("controls"));
         }
+        // Letters are shortcuts everywhere but in the search field. With Korean
+        // input on, an input method would take them first.
+        for control in buttons.into_iter().chain([window, nav, list, text]) {
+            ImmAssociateContext(control, null_mut());
+        }
         SetWindowSubclass(search, Some(search_proc), 1, 0);
         SetWindowSubclass(text, Some(text_proc), 1, 0);
         let fonts = Rc::new(fonts(&canvas, window).map_err(|e| format!("DirectWrite: {e}"))?);
@@ -357,6 +366,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             words: RefCell::default(),
             scrolls: Default::default(),
             wheel: Cell::new(0),
+            last_focus: Cell::new(null_mut()),
         });
         UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
         ui.first_place();
@@ -483,7 +493,7 @@ unsafe extern "system" fn text_proc(
             return result;
         }
         // As in an input field: the Tab key marks everything.
-        WM_SETFOCUS if GetKeyState(VK_LBUTTON.into()) >= 0 => ui.mark_all(),
+        WM_SETFOCUS if GetKeyState(VK_LBUTTON.into()) >= 0 && GetKeyState(VK_RBUTTON.into()) >= 0 => ui.mark_all(),
         WM_SETFOCUS => {}
         WM_KILLFOCUS => ui.mark(0, 0),
         WM_SETCURSOR => {
@@ -494,6 +504,9 @@ unsafe extern "system" fn text_proc(
             SetFocus(field);
             SetCapture(field);
             ui.mark_to(lparam, GetKeyState(VK_SHIFT.into()) >= 0);
+        }
+        WM_RBUTTONDOWN => {
+            SetFocus(field);
         }
         WM_MOUSEMOVE if GetCapture() == field => ui.mark_to(lparam, false),
         WM_LBUTTONUP => {
@@ -517,7 +530,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DESTROY => PostQuitMessage(0),
         WM_SIZE => ui.layout(),
-        WM_SETFOCUS => ui.focus(),
+        WM_SETFOCUS => ui.return_focus(),
         WM_GETMINMAXINFO => {
             let info = &mut *(lparam as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT { x: ui.scale(MIN_SIZE.0), y: ui.scale(MIN_SIZE.1) };
@@ -536,6 +549,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             );
             ui.layout();
         }
+        WM_SETTINGCHANGE if !changes_look(wparam, lparam) => return DefWindowProcW(window, msg, wparam, lparam),
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             ui.load_look();
             ui.load_fonts();
@@ -559,6 +573,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         // The user has seen what was new.
         WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => {
+            let focus = GetFocus();
+            if IsChild(window, focus) != 0 {
+                ui.last_focus.set(focus);
+            }
             if ui.model.borrow_mut().seen() {
                 InvalidateRect(ui.list);
             }
@@ -592,6 +610,23 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     0
 }
 
+/// The key with this virtual code, if a shortcut may use it.
+fn key_named(key: u16, shift: bool) -> Option<Key> {
+    Some(match key {
+        VK_ESCAPE => Key::Escape,
+        VK_DOWN => Key::Down,
+        VK_F5 => Key::F5,
+        // The codes of the letters are those of their capitals.
+        0x41..=0x5a => Key::Char(char::from(key as u8).to_ascii_lowercase()),
+        _ if shift => return None,
+        0x30..=0x39 => Key::Char(char::from(key as u8)),
+        VK_NUMPAD0..=VK_NUMPAD9 => Key::Char(char::from(b'0' + (key - VK_NUMPAD0) as u8)),
+        // Where '/' is depends on the keyboard layout.
+        _ if unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_CHAR) } == u32::from('/') => Key::Char('/'),
+        _ => return None,
+    })
+}
+
 fn point(lparam: LPARAM) -> POINT {
     POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) }
 }
@@ -609,9 +644,41 @@ fn mix(from: u32, to: u32, part: u8) -> u32 {
     one(16) | one(8) | one(0)
 }
 
+/// Whether a `WM_SETTINGCHANGE` is about colours or fonts. Windows sends it
+/// for many other settings too, such as the environment variables.
+unsafe fn changes_look(wparam: WPARAM, lparam: LPARAM) -> bool {
+    if wparam == SPI_SETHIGHCONTRAST as usize || wparam == SPI_SETNONCLIENTMETRICS as usize {
+        return true;
+    }
+    let name = lparam as *const u16;
+    // SAFETY: a non-null `lparam` is a NUL-terminated name; the comparison
+    // stops at the first difference, so it does not read past the NUL.
+    !name.is_null()
+        && ["ImmersiveColorSet", "WindowsThemeElement", "WindowMetrics"].iter().any(|known| {
+            known.encode_utf16().chain([0]).enumerate().all(|(at, unit)| unsafe { *name.add(at) } == unit)
+        })
+}
+
+/// The build number of Windows; 0 if it cannot be read.
+fn windows_build() -> u32 {
+    // SAFETY: `RtlGetVersion` fills the structure, which says its size.
+    unsafe {
+        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        let Some(get) = GetProcAddress(ntdll, b"RtlGetVersion\0".as_ptr()) else { return 0 };
+        let get: unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32 = std::mem::transmute(get);
+        let mut info: OSVERSIONINFOW = std::mem::zeroed();
+        info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+        if get(&mut info) == 0 { info.dwBuildNumber } else { 0 }
+    }
+}
+
 /// Lets the menus follow the dark mode of the apps. Windows has no public name
 /// for this. Without it they stay light, and nothing else changes.
 fn allow_dark_menus() {
+    // Before Windows 10 version 1809 these numbers name something else.
+    if windows_build() < 17763 {
+        return;
+    }
     // SAFETY: both functions are in every Windows since 10 version 1809, and
     // the first one takes one number.
     unsafe {
@@ -1218,6 +1285,19 @@ impl Ui {
         }
     }
 
+    /// The window has the keyboard again: it goes back to where it was, if
+    /// that is still on screen.
+    fn return_focus(&self) {
+        let before = self.last_focus.get();
+        unsafe {
+            if !before.is_null() && IsWindowVisible(before) != 0 && IsWindowEnabled(before) != 0 {
+                SetFocus(before);
+                return;
+            }
+        }
+        self.focus();
+    }
+
     fn present(&self) {
         unsafe {
             ShowWindow(self.window, if IsIconic(self.window) != 0 { SW_RESTORE } else { SW_SHOW });
@@ -1340,28 +1420,49 @@ impl Ui {
 
     /// Whether the key was one of ours.
     fn key(&self, key: WPARAM) -> bool {
-        let control = unsafe { GetKeyState(VK_CONTROL.into()) } < 0;
+        let down = |vk: u16| unsafe { GetKeyState(vk.into()) } < 0;
+        let (control, alt, shift) = (down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT));
         let focus = unsafe { GetFocus() };
-        let searching = focus == self.search;
-        match (control, key as u8) {
-            (true, b'C') if focus == self.text => self.copy(),
-            (true, b'A') if focus == self.text => self.mark_all(),
-            (true, b'W') => unsafe {
-                ShowWindow(self.window, SW_MINIMIZE);
-            },
-            (true, b'R') => self.refresh(),
-            (false, _) if key == VK_F5 as usize => self.refresh(),
-            (true, b'Q') => self.send(IpcMessage::QuitRequest),
-            (true, b'F') => unsafe {
+        let Some(key) = key_named(key as u16, shift) else { return false };
+        if control && !alt && focus == self.text {
+            match key {
+                Key::Char('c') => return { self.copy(); true },
+                Key::Char('a') => return { self.mark_all(); true },
+                _ => {}
+            }
+        }
+        let searching = self.model.borrow().searching();
+        let Some(does) = shortcut(key, control, alt, focus == self.search, searching) else { return false };
+        match does {
+            Shortcut::Next | Shortcut::Previous => {
+                let index = self.model.borrow().neighbour(does == Shortcut::Next);
+                if let Some(index) = index {
+                    unsafe { SendMessageW(self.list, LB_SETCURSEL, index, 0) };
+                    self.selected();
+                }
+            }
+            Shortcut::Open => self.open(),
+            Shortcut::Reply => self.reply(),
+            Shortcut::Search => unsafe {
                 SetFocus(self.search);
                 SendMessageW(self.search, EM_SETSEL, 0, -1);
             },
-            (false, _) if searching && key == VK_ESCAPE as usize => {
+            Shortcut::ClearSearch => {
                 self.clear_search(self.search);
                 self.focus();
             }
-            (false, _) if searching && key == VK_DOWN as usize => self.focus(),
-            _ => return false,
+            Shortcut::FocusList => self.focus(),
+            Shortcut::Account(0) => self.set_account(None),
+            Shortcut::Account(n) => {
+                let account = self.accounts.borrow().get(n - 1).map(|(name, _)| name.clone());
+                if let Some(account) = account {
+                    self.set_account(Some(account));
+                }
+            }
+            Shortcut::Refresh => self.refresh(),
+            Shortcut::Minimize => unsafe {
+                ShowWindow(self.window, SW_MINIMIZE);
+            },
         }
         true
     }

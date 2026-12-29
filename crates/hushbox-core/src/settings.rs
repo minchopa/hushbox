@@ -59,6 +59,8 @@ pub enum UpdateStatus {
     /// `manual`: only the release page can be offered.
     Available { version: String, manual: bool },
     Downloading { version: String, percent: u8 },
+    /// Downloaded and verified; installs once Gmail is closed.
+    Waiting { version: String },
     Installing { version: String },
     /// `message` is for the user, `reason` the updater's own words.
     Failed { version: String, message: String, reason: String, rolled_back: bool },

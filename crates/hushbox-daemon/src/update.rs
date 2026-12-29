@@ -155,6 +155,9 @@ impl Updater {
             UpdateState::Verifying { version } | UpdateState::Applying { version } => {
                 UpdateStatus::Installing { version: version.tag() }
             }
+            UpdateState::Waiting { version } => {
+                UpdateStatus::Waiting { version: version.tag() }
+            }
             _ if !self.enabled => UpdateStatus::Off,
             UpdateState::Available { version, manual } => {
                 UpdateStatus::Available { version: version.tag(), manual: *manual }
@@ -193,9 +196,16 @@ impl Updater {
     pub fn open_release_page(&self) {
         use UpdateState as S;
         open_page(&match self.machine.state() {
-            S::Available { version, .. } | S::Failed { version, .. } => release_page_url(*version),
+            S::Available { version, .. } | S::Waiting { version } | S::Failed { version, .. } => {
+                release_page_url(*version)
+            }
             _ => latest_release_page_url(),
         });
+    }
+
+    /// A verified update waits for the Gmail window to close.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.machine.state(), UpdateState::Waiting { .. })
     }
 
     /// The check button of the settings screen. It never installs anything.
@@ -457,12 +467,25 @@ impl Daemon {
             UpdateMsg::Staged(result) => {
                 self.updater.download = None;
                 self.updater.machine.handle(match result {
+                    // An install closes every window: not while one is in use.
+                    Ok(()) if self.slot.gmail_in_use() => UpdateEvent::Deferred,
                     Ok(()) => UpdateEvent::Verified,
                     Err(reason) => UpdateEvent::Failed { reason, rolled_back: false },
                 })
             }
         };
         self.run_update_action(action).await;
+    }
+
+    /// Installs the update that waited, once the viewer of the closed Gmail
+    /// window has ended.
+    pub async fn apply_waiting_update(&mut self) {
+        // A queued open is Gmail on its way.
+        let unused = self.slot == crate::SlotState::Idle && self.queued_open.is_none();
+        if !self.quitting && self.updater.is_waiting() && unused {
+            let action = self.updater.machine.handle(UpdateEvent::Free);
+            self.run_update_action(action).await;
+        }
     }
 
     async fn run_update_action(&mut self, action: UpdateAction) {
@@ -494,6 +517,10 @@ impl Daemon {
                 }
             }
             UpdateAction::StartDownload(version) => self.updater.start_download(version),
+            UpdateAction::NotifyWaiting(version) => {
+                println!("[daemon] update_waiting version={version} until=gmail_closed");
+                notify::notify_update_waiting(&version.to_string());
+            }
             UpdateAction::OpenReleasePage(version) => open_page(&release_page_url(version)),
             UpdateAction::NotifyFailed { version, reason, rolled_back } => {
                 println!(

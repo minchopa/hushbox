@@ -1,4 +1,5 @@
 use hushbox_update::state::UpdateState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type TrayCommandSender = tokio::sync::mpsc::UnboundedSender<TrayCommand>;
@@ -28,6 +29,34 @@ pub const INBOX_LABEL: &str = "받은편지함";
 /// Label of the item that opens the settings window.
 pub const SETTINGS_LABEL: &str = "설정";
 
+/// What the left button did on the Windows tray icon.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftButton {
+    Down,
+    Up,
+    DoubleClick,
+}
+
+/// Whether this is the click that opens the inbox window: the release of the
+/// left button. A double click releases it twice, and the second release is
+/// passed over.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn opens_inbox(button: LeftButton, second_click: &AtomicBool) -> bool {
+    match button {
+        // A new press: a second release that never came is forgotten.
+        LeftButton::Down => {
+            second_click.store(false, Ordering::Relaxed);
+            false
+        }
+        LeftButton::DoubleClick => {
+            second_click.store(true, Ordering::Relaxed);
+            false
+        }
+        LeftButton::Up => !second_click.swap(false, Ordering::Relaxed),
+    }
+}
+
 /// The updater's menu item; `None` shows no item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UpdateUi {
@@ -36,6 +65,8 @@ pub enum UpdateUi {
     Install(String),
     OpenPage(String),
     Busy(String),
+    /// Installs once the Gmail window is closed.
+    Waiting(String),
     Retry(String),
 }
 
@@ -47,6 +78,7 @@ impl From<&UpdateState> for UpdateUi {
             UpdateState::Available { version, manual: true } => Self::OpenPage(version.tag()),
             UpdateState::Downloading { percent, .. } => Self::Busy(format!("다운로드 {percent}%")),
             UpdateState::Verifying { .. } => Self::Busy("확인".into()),
+            UpdateState::Waiting { version } => Self::Waiting(version.tag()),
             UpdateState::Applying { .. } => Self::Busy("교체".into()),
             UpdateState::Failed { version, .. } => Self::Retry(version.tag()),
         }
@@ -67,6 +99,7 @@ impl UpdateUi {
                 Some(TrayCommand::UpdateOpenPage),
             ),
             Self::Busy(step) => (format!("업데이트 중… ({step})"), None),
+            Self::Waiting(tag) => (format!("Gmail 창을 닫으면 설치합니다 ({tag})"), None),
             Self::Retry(tag) => (
                 format!("업데이트 실패 — 다시 시도 ({tag})"),
                 Some(TrayCommand::UpdateApply),
@@ -129,6 +162,20 @@ impl UiState {
     /// Shows a plain "Gmail 열기" item: named accounts cannot open right now.
     pub fn needs_plain_open(&self) -> bool {
         self.accounts.is_empty() || !self.session_ok
+    }
+
+    /// The text over the Windows tray icon. A sign-in that is needed comes
+    /// first, then the number of unread mails of all accounts.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn tooltip(&self) -> String {
+        let unread: usize = self.accounts.iter().map(|a| a.unread).sum();
+        if !self.need_login && unread > 0 {
+            format!("Hushbox — 안 읽은 메일 {unread}통")
+        } else if self.status.is_empty() {
+            "Hushbox".to_string()
+        } else {
+            format!("Hushbox · {}", self.status)
+        }
     }
 
     pub fn badge(&self) -> Badge {
@@ -288,11 +335,41 @@ mod tests {
         assert_eq!(label, "업데이트 중… (다운로드 42%)");
         assert!(cmd.is_none());
         assert!(item(UpdateState::Verifying { version }).unwrap().1.is_none());
+        let (label, cmd) = item(UpdateState::Waiting { version }).unwrap();
+        assert_eq!(label, "Gmail 창을 닫으면 설치합니다 (v0.2.0)");
+        assert!(cmd.is_none());
         assert!(item(UpdateState::Applying { version }).unwrap().1.is_none());
         let failed = UpdateState::Failed { version, reason: "x".into(), rolled_back: true };
         let (label, cmd) = item(failed).unwrap();
         assert_eq!(label, "업데이트 실패 — 다시 시도 (v0.2.0)");
         assert!(matches!(cmd, Some(TrayCommand::UpdateApply)));
+    }
+
+    #[test]
+    fn one_click_or_double_click_opens_the_inbox_once() {
+        use LeftButton::{DoubleClick, Down, Up};
+        let flag = AtomicBool::new(false);
+        let opened = |events: &[LeftButton]| events.iter().filter(|e| opens_inbox(**e, &flag)).count();
+        assert_eq!(opened(&[Down, Up]), 1);
+        assert_eq!(opened(&[Down, Up, DoubleClick, Up]), 1);
+        // The second release got lost; the next click still counts.
+        assert_eq!(opened(&[Down, Up, DoubleClick, Down, Up]), 2);
+    }
+
+    #[test]
+    fn tooltip_tells_the_unread_count() {
+        let mut ui = UiState::default();
+        assert_eq!(ui.tooltip(), "Hushbox");
+        ui.status = "새 메일 확인됨".into();
+        assert_eq!(ui.tooltip(), "Hushbox · 새 메일 확인됨");
+        ui.accounts = vec![
+            AccountUi { email: "a@example.invalid".into(), unread: 2 },
+            AccountUi { email: "b@example.invalid".into(), unread: 3 },
+        ];
+        assert_eq!(ui.tooltip(), "Hushbox — 안 읽은 메일 5통");
+        ui.need_login = true;
+        ui.status = "재로그인 필요".into();
+        assert_eq!(ui.tooltip(), "Hushbox · 재로그인 필요");
     }
 
     #[test]

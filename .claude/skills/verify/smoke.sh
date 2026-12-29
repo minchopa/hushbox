@@ -100,6 +100,11 @@ sleep 0.5
 check "first daemon still runs" alive
 kill -9 "$pid"; wait "$pid" 2>/dev/null
 check "restarts over the socket a killed daemon left" start
+check "--quit ends the running daemon" sh -c "'$bin' --quit | grep -q was_running=true"
+check "the daemon ends with success" wait "$pid"
+pid=
+check "--quit without a daemon is no error" sh -c "'$bin' --quit | grep -q was_running=false"
+check "starts again after --quit" start
 kill -TERM "$pid"
 check "SIGTERM ends it cleanly" wait "$pid"
 pid=

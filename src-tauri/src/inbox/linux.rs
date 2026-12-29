@@ -1,5 +1,5 @@
 use super::icon::Icon;
-use super::model::{short_name, Panes};
+use super::model::{short_name, Panes, shortcut, Key, Shortcut};
 use super::*;
 use crate::ipc_client::IpcClient;
 use gtk::gdk::ModifierType;
@@ -638,10 +638,13 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         Propagation::Stop
     });
     window.connect_key_press_event(|_, event| {
-        let control = event.state().contains(ModifierType::CONTROL_MASK);
+        let state = event.state();
+        let (control, alt) = (state.contains(ModifierType::CONTROL_MASK), state.contains(ModifierType::MOD1_MASK));
         let key = event.keyval().name().map(|k| k.to_ascii_lowercase()).unwrap_or_default();
         let mut used = false;
-        with_ui(|ui| used = ui.key(control, &key));
+        if let Some(key) = key_named(&key) {
+            with_ui(|ui| used = ui.key(key, control, alt));
+        }
         if used { Propagation::Stop } else { Propagation::Proceed }
     });
     Ui {
@@ -682,6 +685,25 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         rows: RefCell::default(),
         accounts: RefCell::default(),
     }
+}
+
+/// The key with this name, in lower case, if a shortcut may use it.
+fn key_named(name: &str) -> Option<Key> {
+    Some(match name {
+        "escape" => Key::Escape,
+        "down" => Key::Down,
+        "f5" => Key::F5,
+        "slash" | "kp_divide" => Key::Char('/'),
+        _ => {
+            let name = name.strip_prefix("kp_").unwrap_or(name);
+            let mut letters = name.chars();
+            let letter = letters.next().filter(char::is_ascii_alphanumeric)?;
+            if letters.next().is_some() {
+                return None;
+            }
+            Key::Char(letter)
+        }
+    })
 }
 
 fn nav_row(sign: Icon, name: &str, help: Option<&str>, count: usize) -> gtk::ListBoxRow {
@@ -741,20 +763,43 @@ impl Ui {
     }
 
     /// Whether the key was one of ours.
-    fn key(&self, control: bool, key: &str) -> bool {
-        match (control, key) {
-            (true, "w") => self.window.iconify(),
-            (true, "r") | (false, "f5") => self.refresh(),
-            (true, "q") => self.send(IpcMessage::QuitRequest),
-            (true, "f") => self.search.grab_focus(),
-            (false, "escape") if self.search.has_focus() => {
+    fn key(&self, key: Key, control: bool, alt: bool) -> bool {
+        let searching = self.model.borrow().searching();
+        let Some(does) = shortcut(key, control, alt, self.search.has_focus(), searching) else { return false };
+        match does {
+            Shortcut::Next | Shortcut::Previous => {
+                let index = self.model.borrow().neighbour(does == Shortcut::Next);
+                if let Some(row) = index.and_then(|index| self.list.row_at_index(index as i32)) {
+                    self.list.select_row(Some(&row));
+                    row.grab_focus();
+                    let at = row.allocation();
+                    self.scroll.vadjustment().clamp_page(at.y().into(), (at.y() + at.height()).into());
+                }
+            }
+            Shortcut::Open => self.open(),
+            Shortcut::Reply => self.reply(),
+            Shortcut::Search => self.search.grab_focus(),
+            Shortcut::ClearSearch => {
                 self.search.set_text("");
                 self.focus_list();
             }
-            (false, "down") if self.search.has_focus() => self.focus_list(),
-            _ => return false,
+            Shortcut::FocusList => self.focus_list(),
+            Shortcut::Account(0) => self.set_account(None),
+            Shortcut::Account(n) => {
+                let account = self.accounts.borrow().get(n - 1).map(|(name, _)| name.clone());
+                if let Some(account) = account {
+                    self.set_account(Some(account));
+                }
+            }
+            Shortcut::Refresh => self.refresh(),
+            Shortcut::Minimize => self.window.iconify(),
         }
         true
+    }
+
+    fn set_account(&self, account: Option<String>) {
+        self.model.borrow_mut().set_account(account);
+        self.render();
     }
 
     fn focus_list(&self) {

@@ -7,7 +7,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 ## Features
 
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
-- Light inbox window: accounts, a searchable list of their unread mails and a preview of the selected one, drawn with native controls instead of a WebView. A smaller window shows two panes or only the list. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. 「Gmail에서 열기」 opens the mail in Gmail, 「답장」 a draft to its sender.
+- Light inbox window: accounts, a searchable list of their unread mails and a preview of the selected one, drawn with native controls instead of a WebView. A smaller window shows two panes or only the list. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. 「Gmail에서 열기」 opens the mail in Gmail, 「답장」 a draft to its sender. Keys: `J`/`K` move, `Enter` or `O` opens, `R` replies, `/` searches, `1`-`9` pick an account and `0` all of them, `Esc` clears the search or minimizes.
 - System tray that shows the inbox window, lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.
@@ -76,7 +76,8 @@ Download a file from the [releases page](https://github.com/minchopa/hushbox/rel
 
 - The Windows files have no code-signing certificate, so Windows SmartScreen may warn about an unknown publisher.
 - Linux needs WebKitGTK 4.1 and, on GNOME, the AppIndicator extension for the tray icon. The package installs WebKitGTK itself.
-- To remove Hushbox: the Windows settings, `./install.sh --uninstall`, or `sudo apt remove hushbox`. Your sign-in and settings stay; delete the folders under [Files and runtime paths](#files-and-runtime-paths) to remove them too.
+- To remove Hushbox: the Windows settings, `./install.sh --uninstall`, or `sudo apt remove hushbox`. On Windows the uninstaller asks whether to delete your sign-in and settings too (a silent uninstall keeps them). On Linux they stay; delete the folders under [Files and runtime paths](#files-and-runtime-paths) to remove them.
+- To end a running Hushbox from a script: `hushbox-daemon --quit`.
 
 You can also unpack the archive and put `hushbox-daemon` and `hushbox-viewer` into any folder that belongs to you. The two programs must stay in the same folder. In a folder you can write to, Hushbox can update itself; elsewhere (for example `/usr/bin`) it only shows the release page.
 
@@ -94,7 +95,7 @@ A mail link then opens a draft in the first signed-in account. Hushbox passes on
 
 ## Updates
 
-The daemon asks GitHub once a day whether there is a newer release (one request to `api.github.com`, without any account data; GitHub sees your IP address and the Hushbox version). When there is one, you get a notification and a tray item. Nothing is downloaded or installed until you click it. Without a tray, run:
+The daemon asks GitHub once a day whether there is a newer release (one request to `api.github.com`, without any account data; GitHub sees your IP address and the Hushbox version). When there is one, you get a notification and a tray item. Nothing is downloaded or installed until you click it. Installing restarts Hushbox, so while Gmail or a draft is open the verified download waits and is installed after you close it. Without a tray, run:
 
 ```bash
 hushbox-daemon --update

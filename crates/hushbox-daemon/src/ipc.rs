@@ -104,6 +104,7 @@ pub enum IpcEvent {
     },
     UpdateRequest,
     SettingsRequest,
+    StopRequest,
     ComposeRequest {
         mailto: String,
     },
@@ -314,6 +315,31 @@ pub async fn send_request(path: &Path, request: IpcMessage) -> Result<(), String
     write_frame_async(&mut stream, &request)
         .await
         .map_err(|e| format!("send: {e}"))
+}
+
+/// Asks the running daemon to quit and waits until its endpoint is closed.
+/// `Ok(false)`: no daemon was running.
+pub async fn stop_running(path: &Path) -> Result<bool, String> {
+    if send_request(path, IpcMessage::StopRequest).await.is_err() {
+        return Ok(false);
+    }
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !is_served(path).await {
+            return Ok(true);
+        }
+    }
+    Err("the running daemon did not quit".into())
+}
+
+async fn is_served(path: &Path) -> bool {
+    #[cfg(unix)]
+    return probe_existing(path).await.is_ok();
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        win::connect().await.is_ok()
+    }
 }
 
 /// The running accept loop. An update has to stop it, because a new daemon
@@ -587,6 +613,9 @@ async fn handle_conn<S>(
         }
         IpcMessage::ComposeRequest { mailto } => {
             let _ = events.send(IpcEvent::ComposeRequest { mailto });
+        }
+        IpcMessage::StopRequest => {
+            let _ = events.send(IpcEvent::StopRequest);
         }
         IpcMessage::Hello {
             proto,
@@ -885,6 +914,26 @@ mod tests {
                 }
                 other => panic!("unexpected {other:?}"),
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn quit_waits_until_the_daemon_is_gone() {
+            let dir = test_dir("stop");
+            let path = dir.join("d.sock");
+            assert_eq!(stop_running(&path).await, Ok(false));
+            assert!(!path.exists());
+
+            let listener = bind_listener_waiting(&path, Duration::ZERO).await.unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let server = IpcServer::start(listener, tx, AuthState::default());
+            let socket = path.clone();
+            let daemon = tokio::spawn(async move {
+                assert!(matches!(rx.recv().await, Some(IpcEvent::StopRequest)));
+                server.stop(&socket).await;
+            });
+            assert_eq!(stop_running(&path).await, Ok(true));
+            daemon.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
 

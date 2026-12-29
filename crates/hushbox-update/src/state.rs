@@ -8,6 +8,9 @@ pub enum UpdateState {
     Available { version: Version, manual: bool },
     Downloading { version: Version, percent: u8 },
     Verifying { version: Version },
+    /// Verified, but Gmail or a draft is open: the files are swapped once it
+    /// is closed.
+    Waiting { version: Version },
     Applying { version: Version },
     Failed { version: Version, reason: String, rolled_back: bool },
 }
@@ -26,6 +29,10 @@ pub enum UpdateEvent {
     Downloaded,
     /// Both files report the right version.
     Verified,
+    /// As `Verified`, but a window is in use that an install would close.
+    Deferred,
+    /// That window is gone.
+    Free,
     Failed { reason: String, rolled_back: bool },
     /// The new daemon is up.
     Committed,
@@ -39,6 +46,7 @@ pub enum UpdateAction {
     StartDownload(Version),
     OpenReleasePage(Version),
     Apply(Version),
+    NotifyWaiting(Version),
     NotifyFailed { version: Version, reason: String, rolled_back: bool },
     /// Quit at once.
     Quit,
@@ -70,12 +78,13 @@ impl UpdateMachine {
         &self.state
     }
 
-    /// A download or an install is running.
+    /// A download or an install is running, or waits for a window. The staged
+    /// files must be left alone meanwhile.
     pub fn is_busy(&self) -> bool {
         use UpdateState as S;
         matches!(
             self.state,
-            S::Downloading { .. } | S::Verifying { .. } | S::Applying { .. }
+            S::Downloading { .. } | S::Verifying { .. } | S::Waiting { .. } | S::Applying { .. }
         )
     }
 
@@ -126,6 +135,14 @@ impl UpdateMachine {
                 self.state = S::Applying { version };
                 A::Apply(version)
             }
+            (S::Verifying { version }, E::Deferred) => {
+                self.state = S::Waiting { version };
+                A::NotifyWaiting(version)
+            }
+            (S::Waiting { version }, E::Free) => {
+                self.state = S::Applying { version };
+                A::Apply(version)
+            }
             (S::Applying { .. }, E::Committed) => {
                 self.state = S::Idle;
                 A::HandOver { stop_new: self.quit_pending }
@@ -147,14 +164,23 @@ impl UpdateMachine {
                 self.quit_pending = true;
                 A::None
             }
-            (S::Downloading { .. } | S::Verifying { .. }, E::Quit) => {
+            (S::Downloading { .. } | S::Verifying { .. } | S::Waiting { .. }, E::Quit) => {
                 self.state = S::Idle;
                 A::CancelAndQuit
             }
             (_, E::Quit) => A::Quit,
 
             // Late events of a cancelled run.
-            (_, E::Progress(_) | E::Downloaded | E::Verified | E::Failed { .. } | E::Committed) => A::None,
+            (
+                _,
+                E::Progress(_)
+                | E::Downloaded
+                | E::Verified
+                | E::Deferred
+                | E::Free
+                | E::Failed { .. }
+                | E::Committed,
+            ) => A::None,
         }
     }
 }
@@ -199,6 +225,31 @@ mod tests {
         [verifying(), vec![E::Verified]].concat()
     }
 
+    fn waiting() -> Vec<E> {
+        [verifying(), vec![E::Deferred]].concat()
+    }
+
+    #[test]
+    fn an_install_waits_for_the_window_in_use() {
+        let mut m = machine(&verifying());
+        assert_eq!(m.handle(E::Deferred), A::NotifyWaiting(V2));
+        assert_eq!(m.state(), &S::Waiting { version: V2 });
+        assert_eq!(m.handle(E::Free), A::Apply(V2));
+        assert_eq!(m.state(), &S::Applying { version: V2 });
+        assert_eq!(m.handle(E::Committed), A::HandOver { stop_new: false });
+        // A closed window means nothing when no install waits for it.
+        for run in [vec![], vec![found(V2)], downloading(), verifying(), applying()] {
+            let mut m = machine(&run);
+            let before = m.state().clone();
+            assert_eq!(m.handle(E::Free), A::None);
+            assert_eq!(m.state(), &before);
+        }
+        // A swap that fails after the wait can be tried again.
+        let mut m = machine(&[waiting(), vec![E::Free]].concat());
+        assert!(matches!(m.handle(failed()), A::NotifyFailed { .. }));
+        assert_eq!(m.handle(CLICK), A::StartDownload(V2));
+    }
+
     #[test]
     fn full_successful_run() {
         let mut m = UpdateMachine::default();
@@ -238,7 +289,7 @@ mod tests {
 
     #[test]
     fn clicks_and_checks_during_a_run_are_ignored() {
-        for run in [downloading(), verifying(), applying()] {
+        for run in [downloading(), verifying(), waiting(), applying()] {
             let mut m = machine(&run);
             let before = m.state().clone();
             assert!(m.is_busy());
@@ -286,12 +337,12 @@ mod tests {
     fn quit_requests() {
         assert_eq!(machine(&[]).handle(E::Quit), A::Quit);
         assert_eq!(machine(&[found(V2)]).handle(E::Quit), A::Quit);
-        for run in [downloading(), verifying()] {
+        for run in [downloading(), verifying(), waiting()] {
             let mut m = machine(&run);
             assert_eq!(m.handle(E::Quit), A::CancelAndQuit);
             assert_eq!(m.state(), &S::Idle);
             // Events of the cancelled task change nothing.
-            for late in [E::Progress(9), E::Downloaded, E::Verified, failed(), E::Committed] {
+            for late in [E::Progress(9), E::Downloaded, E::Verified, E::Deferred, E::Free, failed(), E::Committed] {
                 assert_eq!(m.handle(late), A::None);
                 assert_eq!(m.state(), &S::Idle);
             }

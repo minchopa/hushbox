@@ -508,13 +508,32 @@ pub async fn fetch_http_feed(
         .iter()
         .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
         .collect();
-    let body = resp.text().await.map_err(|e| format!("body: {e}"))?;
+    let body = read_body(resp).await?;
     Ok(HttpFeedResponse {
         status,
         location,
         body,
         set_cookies,
     })
+}
+
+/// A feed of 20 messages is a few tens of KB. A far bigger answer is not one,
+/// and is not held in memory.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+async fn read_body(mut resp: reqwest::Response) -> Result<String, String> {
+    let too_big = || "body: larger than 1 MiB".to_string();
+    if resp.content_length().is_some_and(|len| len > MAX_BODY_BYTES as u64) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("body: {e}"))? {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 pub fn build_http_client(proxies: &SystemProxies) -> Result<reqwest::Client, String> {
@@ -529,6 +548,33 @@ pub fn build_http_client(proxies: &SystemProxies) -> Result<reqwest::Client, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The answer of a server that sends `length` bytes, with or without
+    /// saying how many in advance.
+    async fn fetch_body(length: usize, announced: bool) -> Result<HttpFeedResponse, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/feed/atom", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let header = if announced { format!("Content-Length: {length}\r\n") } else { String::new() };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n{header}Connection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![b'a'; length]);
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        fetch_http_feed(&client, &url, "").await
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_refused() {
+        for announced in [true, false] {
+            let fits = fetch_body(MAX_BODY_BYTES, announced).await.unwrap();
+            assert_eq!(fits.body.len(), MAX_BODY_BYTES);
+            let error = fetch_body(MAX_BODY_BYTES + 1, announced).await.unwrap_err();
+            assert_eq!(error, "body: larger than 1 MiB");
+        }
+    }
 
     fn rt() -> SessionRuntime {
         SessionRuntime::new(60, None)
