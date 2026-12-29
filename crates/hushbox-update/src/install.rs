@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const STAGING_DIR: &str = ".hushbox-update";
-const RENAME_TRIES: u32 = 5;
+/// Windows virus scanners hold a new file for seconds, not moments.
+const PATIENT_TRIES: u32 = 50;
+const PATIENT_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binary {
@@ -103,7 +105,8 @@ pub struct SystemProbe {
 
 impl Default for SystemProbe {
     fn default() -> Self {
-        Self { timeout: Duration::from_secs(10) }
+        // A scanner may look at the whole file before its first start.
+        Self { timeout: Duration::from_secs(60) }
     }
 }
 
@@ -124,11 +127,11 @@ impl Probe for SystemProbe {
             let mut child = loop {
                 match command.spawn() {
                     Ok(child) => break child,
-                    // Another thread forked while the file was still open for
-                    // writing: that copy closes within moments.
-                    Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    // On Unix another thread forked while the file was still
+                    // open for writing: that copy closes within moments.
+                    Err(e) if is_held(&e) && tries < PATIENT_TRIES => {
                         tries += 1;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(PATIENT_DELAY).await;
                     }
                     Err(e) => return Err(format!("start: {e}")),
                 }
@@ -169,9 +172,12 @@ pub trait FileOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)
     }
-    /// Virus scanners and indexers hold files open for moments.
+    /// Virus scanners and indexers hold files open for a while.
     fn retry_delay(&self) -> Duration {
-        Duration::from_millis(200)
+        PATIENT_DELAY
+    }
+    fn rename_tries(&self) -> u32 {
+        if cfg!(windows) { PATIENT_TRIES } else { 5 }
     }
 }
 
@@ -182,9 +188,35 @@ fn rename_with_retry(ops: &impl FileOps, from: &Path, to: &Path) -> io::Result<(
     let mut tries = 1;
     loop {
         match ops.rename(from, to) {
-            Err(_) if tries < RENAME_TRIES => {
+            // A scanner has taken the file away: it will not come back.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(_) if tries < ops.rename_tries() => {
                 tries += 1;
                 std::thread::sleep(ops.retry_delay());
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The file is there, but something else has it open or looks at it first.
+fn is_held(e: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    e.kind() == io::ErrorKind::ExecutableFileBusy
+        || cfg!(windows)
+            && matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
+}
+
+/// Repeats a step on files that a scanner may hold. For async callers.
+async fn patiently<T>(mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut tries = 1;
+    loop {
+        match step() {
+            Err(_) if cfg!(windows) && tries < PATIENT_TRIES => {
+                tries += 1;
+                tokio::time::sleep(PATIENT_DELAY).await;
             }
             result => return result,
         }
@@ -297,7 +329,7 @@ pub struct HandoverLimits {
 impl Default for HandoverLimits {
     fn default() -> Self {
         Self {
-            ready: Duration::from_secs(20),
+            ready: Duration::from_secs(60),
             claimed: Duration::from_secs(5),
             poll: Duration::from_millis(100),
         }
@@ -434,9 +466,9 @@ impl InstallDir {
             return Err("not a newer version".into());
         }
         let result = async {
-            self.prepare_staging()?;
+            patiently(|| self.prepare_staging()).await?;
             let target = TARGET.ok_or("no release binaries for this platform")?;
-            let client = endpoints.client(current)?;
+            let client = endpoints.client(current).await?;
             let sums = fetch_sums(&client, endpoints, key, version).await?;
             let wanted = Binary::SWAP_ORDER.map(|b| (b, b.asset_name(version, target)));
             // Both entries must exist before anything big is downloaded.
@@ -456,7 +488,10 @@ impl InstallDir {
                 .await
                 .map_err(|e| format!("{name}: {e}"))?;
                 set_executable(&part).map_err(|e| format!("{name}: {e}"))?;
-                fs::rename(&part, self.staged(*binary)).map_err(|e| format!("{name}: {e}"))?;
+                patiently(|| {
+                    fs::rename(&part, self.staged(*binary)).map_err(|e| format!("{name}: store: {e}"))
+                })
+                .await?;
             }
             report(StageEvent::Downloaded);
             for (binary, name) in &wanted {
@@ -471,7 +506,7 @@ impl InstallDir {
         }
         .await;
         if result.is_err() {
-            let _ = self.clear_staged();
+            let _ = patiently(|| self.clear_staged()).await;
         }
         result
     }
@@ -569,7 +604,7 @@ impl InstallDir {
                 return Err(untouched(format!("{} is not staged", binary.file_name())));
             }
         }
-        remove_dir(&self.old_dir())
+        remove_dir_patiently(&self.old_dir(), ops)
             .and_then(|()| private_dir(&self.old_dir()))
             .and_then(|()| self.reset_markers())
             .and_then(|()| self.write_journal(from, to, Phase::Swapping))
@@ -706,7 +741,17 @@ impl InstallDir {
         ops: &impl FileOps,
         mode: SwapMode,
     ) -> Result<L::Process, ApplyError> {
-        let mut process = match launcher.launch(&self.binary(Binary::Daemon), args) {
+        let mut tries = 1;
+        let launched = loop {
+            match launcher.launch(&self.binary(Binary::Daemon), args) {
+                Err(e) if is_held(&e) && tries < PATIENT_TRIES => {
+                    tries += 1;
+                    tokio::time::sleep(PATIENT_DELAY).await;
+                }
+                result => break result,
+            }
+        };
+        let mut process = match launched {
             Ok(p) => p,
             Err(e) => {
                 let reason = format!("start the new version: {e}");
@@ -755,8 +800,16 @@ impl InstallDir {
     /// the meantime; the caller must exit then.
     pub fn commit(&self, from: Version, me: Version) -> Result<(), String> {
         self.expect_handover(from, me)?;
-        fs::rename(self.pending_marker(), self.claimed_marker())
-            .map_err(|_| "the previous version has already taken over again")?;
+        // Only the previous version takes the marker away. While it is there, a
+        // failure means that something holds it for a moment.
+        let mut tries = 1;
+        while fs::rename(self.pending_marker(), self.claimed_marker()).is_err() {
+            if tries == PATIENT_TRIES || !self.pending_marker().exists() {
+                return Err("the previous version has already taken over again".into());
+            }
+            tries += 1;
+            std::thread::sleep(PATIENT_DELAY);
+        }
         self.write_journal(from, me, Phase::Committed)
     }
 
@@ -980,6 +1033,20 @@ fn remove_dir(dir: &Path) -> Result<(), String> {
         Ok(_) => {}
     }
     fs::remove_dir_all(dir).map_err(|e| format!("clear update directory: {e}"))
+}
+
+/// The same, waiting for a scanner that still holds one of the files.
+fn remove_dir_patiently(dir: &Path, ops: &impl FileOps) -> Result<(), String> {
+    let mut tries = 1;
+    loop {
+        match remove_dir(dir) {
+            Err(_) if cfg!(windows) && tries < ops.rename_tries() => {
+                tries += 1;
+                std::thread::sleep(ops.retry_delay());
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -1,6 +1,7 @@
 use hushbox_core::config::wait_secs;
 use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::inbox::{InboxMail, MAX_ACCOUNT_MAILS};
+use hushbox_update::proxy::SystemProxies;
 use hushbox_core::preview::MailPreview;
 use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
@@ -515,8 +516,9 @@ pub async fn fetch_http_feed(
     })
 }
 
-pub fn build_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+pub fn build_http_client(proxies: &SystemProxies) -> Result<reqwest::Client, String> {
+    proxies
+        .apply(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
@@ -781,7 +783,7 @@ mod tests {
         use crate::mock::MockFeedServer;
         use hushbox_core::cookie::{CookieEntry, SecretString};
         let server = MockFeedServer::start(&["acct-a", "acct-b"]).unwrap();
-        let client = build_http_client().unwrap();
+        let client = build_http_client(&SystemProxies::default()).unwrap();
         let mut rt = SessionRuntime::new(60, Some(server.session_base()));
         let resp = fetch_http_feed(&client, &rt.feed_url(0), "").await.unwrap();
         assert_eq!(resp.status, 401);

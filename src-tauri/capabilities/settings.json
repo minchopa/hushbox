@@ -9,6 +9,7 @@
     "allow-settings-change",
     "allow-settings-check-update",
     "allow-settings-install-update",
+    "allow-settings-open-release-page",
     "allow-settings-test-notification"
   ]
 }

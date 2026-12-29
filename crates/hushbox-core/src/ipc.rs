@@ -113,6 +113,8 @@ pub enum IpcMessage {
     },
     SettingsCheckUpdate,
     SettingsInstallUpdate,
+    /// Opens the download page in the browser. The daemon chooses the address.
+    SettingsOpenReleasePage,
     /// Show one sample notification. It carries no text on purpose.
     SettingsTestNotification,
     /// Daemon to settings window: the values as they are now.
@@ -181,6 +183,7 @@ impl fmt::Debug for IpcMessage {
             IpcMessage::SettingsChange { change } => write!(f, "SettingsChange {{ {change:?} }}"),
             IpcMessage::SettingsCheckUpdate => write!(f, "SettingsCheckUpdate"),
             IpcMessage::SettingsInstallUpdate => write!(f, "SettingsInstallUpdate"),
+            IpcMessage::SettingsOpenReleasePage => write!(f, "SettingsOpenReleasePage"),
             IpcMessage::SettingsTestNotification => write!(f, "SettingsTestNotification"),
             IpcMessage::SettingsState { .. } => write!(f, "SettingsState"),
             // An address and mail text: never shown.

@@ -24,9 +24,17 @@
         <div class="row">
           <div>
             <p id="update-status" role="status">상태를 불러오는 중입니다.</p>
+            <p id="update-reason" class="help" hidden></p>
             <progress id="update-progress" max="100" aria-label="내려받기 진행률" hidden></progress>
           </div>
           <button id="update-action" type="button" disabled>업데이트 확인</button>
+        </div>
+        <div class="row" id="update-manual" hidden>
+          <div>
+            <p id="update-manual-label">직접 설치</p>
+            <p class="help">릴리스 페이지에서 새 버전을 받아 설치하세요. 설정과 로그인은 그대로 남습니다.</p>
+          </div>
+          <button id="update-page" type="button">릴리스 페이지 열기</button>
         </div>
         <div class="row">
           <div>

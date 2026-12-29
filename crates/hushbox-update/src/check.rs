@@ -131,8 +131,28 @@ fn yes() -> bool {
     true
 }
 
-/// One request. Never fails: every problem is an `Outcome`.
+/// Asks GitHub's API and, if that gives no answer, the website. Never fails:
+/// every problem is an `Outcome`.
 pub async fn check(
+    client: &Client,
+    endpoints: &Endpoints,
+    etag: Option<&str>,
+    now: u64,
+) -> Outcome {
+    let outcome = check_api(client, endpoints, etag, now).await;
+    if !matches!(outcome, Outcome::RateLimited { .. } | Outcome::Failed(_)) {
+        return outcome;
+    }
+    // The website leads to the newest release that is no draft or pre-release.
+    // Its body is not read.
+    let page = client.get(endpoints.latest_page_url()).send().await;
+    match page.ok().filter(|p| p.status().is_success()).and_then(|p| endpoints.version_of_page(p.url())) {
+        Some(version) => Outcome::Latest { version: Some(version), etag: None },
+        None => outcome,
+    }
+}
+
+async fn check_api(
     client: &Client,
     endpoints: &Endpoints,
     etag: Option<&str>,

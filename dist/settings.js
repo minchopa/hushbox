@@ -29,7 +29,7 @@ function time(unix) {
 }
 
 // Text, button and progress for each update status.
-function describeUpdate({ status, last_check, last_failed, check_after }) {
+function describeUpdate({ status, last_check, last_failed, check_message, check_reason, check_after }) {
   const wait = check_after * 1000 - Date.now();
   const check = { label: "업데이트 확인", command: "settings_check_update" };
   const install = { command: "settings_install_update", primary: true };
@@ -56,17 +56,21 @@ function describeUpdate({ status, last_check, last_failed, check_after }) {
     case "installing":
       return { text: `${status.version} 설치하는 중입니다. 곧 다시 시작합니다.`, ...install, label: "설치 중", disabled: true };
     case "failed":
-      return { text: `${status.version} 설치하지 못했습니다. (${status.reason})`, ...install, label: "다시 시도" };
+      return {
+        text: `${status.version} 설치하지 못했습니다. ${status.message}`,
+        reason: status.reason, manual: true, ...install, label: "다시 시도",
+      };
   }
   let text = "아직 확인하지 않았습니다.";
   if (last_failed) {
+    const why = check_message || "인터넷 연결을 살펴보고 잠시 뒤 다시 확인하세요.";
     text = wait > 60000
       ? `확인하지 못했습니다. ${time(check_after)} 이후에 다시 확인할 수 있습니다.`
-      : "확인하지 못했습니다. 인터넷 연결을 살펴보고 잠시 뒤 다시 확인하세요.";
+      : `확인하지 못했습니다. ${why}`;
   } else if (last_check > 0) {
     text = `최신 버전입니다. 마지막 확인: ${time(last_check)}`;
   }
-  return { text, ...check, disabled: wait > 0, wait };
+  return { text, ...check, disabled: wait > 0, wait, manual: last_failed, reason: last_failed && check_reason };
 }
 
 function setText(id, text) {
@@ -84,6 +88,9 @@ function renderUpdate() {
   button.dataset.command = view.command;
   $("update-progress").hidden = view.percent === undefined;
   $("update-progress").value = view.percent ?? 0;
+  $("update-reason").hidden = !view.reason;
+  setText("update-reason", view.reason ? `오류 내용: ${view.reason}` : "");
+  $("update-manual").hidden = !view.manual;
   clearTimeout(recheck);
   if (view.wait > 0) recheck = setTimeout(renderUpdate, Math.min(view.wait + 200, 60000));
 }
@@ -181,6 +188,8 @@ $("test-notification").addEventListener("click", () => {
   send("settings_test_notification");
 });
 $("update-action").addEventListener("click", (e) => send(e.target.dataset.command));
+
+$("update-page").addEventListener("click", () => send("settings_open_release_page"));
 
 window.addEventListener("hushbox-state", () => refresh().catch((e) => showError(String(e))));
 // Start at login can also be changed in Task Manager: read it again when the

@@ -4,7 +4,7 @@ use gtk::gdk::ModifierType;
 use gtk::glib::{self, Propagation};
 use gtk::pango::EllipsizeMode;
 use gtk::prelude::*;
-use hushbox_core::inbox::{InboxMail, InboxState, LocalTime};
+use hushbox_core::inbox::{empty_text, InboxMail, InboxState, LocalTime};
 use hushbox_core::ipc::IpcMessage;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,6 +19,8 @@ const CSS: &str = "
 .mail { padding: 8px 14px; }
 .sender, .subject { font-weight: 600; }
 .status { padding: 6px 14px; }
+.empty { padding: 24px; }
+.empty-title { font-size: 120%; font-weight: 600; }
 ";
 
 pub fn local_time(unix: i64) -> Option<LocalTime> {
@@ -40,6 +42,11 @@ struct Ui {
     status: gtk::Label,
     list: gtk::ListBox,
     close_gmail: gtk::Button,
+    /// In place of an empty list: a title, one line of help and a button.
+    empty: gtk::Box,
+    empty_title: gtk::Label,
+    empty_help: gtk::Label,
+    scroll: gtk::ScrolledWindow,
     /// The rows on screen, in order, and the day their times were made on.
     shown: RefCell<(Vec<InboxMail>, Option<u32>)>,
 }
@@ -69,6 +76,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
     let ui = Rc::new(build(&client));
     ui.window.show_all();
     ui.close_gmail.hide();
+    ui.empty.hide();
     UI.with(|slot| *slot.borrow_mut() = Some(ui));
     client.start_reader(
         |msg| match msg {
@@ -131,6 +139,25 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     content.pack_start(&status, false, false, 0);
     content.pack_start(&gtk::Separator::new(gtk::Orientation::Horizontal), false, false, 0);
     content.pack_start(&scroll, true, true, 0);
+    let centered = |class| {
+        let label = gtk::Label::new(None);
+        label.set_line_wrap(true);
+        label.set_justify(gtk::Justification::Center);
+        label.style_context().add_class(class);
+        label
+    };
+    let (empty_title, empty_help) = (centered("empty-title"), centered("dim-label"));
+    let empty_open = gtk::Button::with_label(OPEN_GMAIL);
+    empty_open.style_context().add_class("suggested-action");
+    empty_open.set_halign(gtk::Align::Center);
+    sends(&empty_open, IpcMessage::InboxOpenGmail);
+    let empty = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    empty.style_context().add_class("empty");
+    empty.set_valign(gtk::Align::Center);
+    empty.add(&empty_title);
+    empty.add(&empty_help);
+    empty.add(&empty_open);
+    content.pack_start(&empty, true, true, 0);
     window.add(&content);
 
     let (client_refresh, status_refresh) = (client.clone(), status.clone());
@@ -170,7 +197,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         }
         Propagation::Stop
     });
-    Ui { window, status, list, close_gmail, shown: RefCell::new((Vec::new(), None)) }
+    Ui { window, status, list, close_gmail, empty, empty_title, empty_help, scroll, shown: RefCell::new((Vec::new(), None)) }
 }
 
 fn label(text: &str, class: &str) -> gtk::Label {
@@ -206,6 +233,13 @@ impl Ui {
     fn update(&self, state: InboxState) {
         self.status.set_text(&status_text(&state));
         self.close_gmail.set_visible(state.gmail_open);
+        let empty = empty_text(&state);
+        if let Some((title, help)) = empty {
+            self.empty_title.set_text(title);
+            self.empty_help.set_text(help);
+        }
+        self.empty.set_visible(empty.is_some());
+        self.scroll.set_visible(empty.is_none());
         let today = local_time(super::now()).map(|t| t.day);
         let mut shown = self.shown.borrow_mut();
         if shown.0 == state.mails && shown.1 == today {

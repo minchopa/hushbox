@@ -104,7 +104,9 @@ This passes the request to the running daemon. If no update is known yet, it che
 
 The settings window shows the same state and has a button to check now and to install. To turn the check off, use the switch there. Hushbox then never contacts GitHub, and the check button and `--update` are off as well.
 
-A downloaded update is installed only if the signature of its checksum file matches the public key built into the program, both checksums match, and both files report the expected version. If the new version does not start within 20 seconds, the previous version is put back and keeps running. Builds from source that have no public key, and `target/` folders, never replace themselves.
+On Windows, Hushbox uses the proxy set in Windows, also one from a setup script. A proxy that asks for a password is not supported. If a check or an update fails, the settings window says why; 「릴리스 페이지 열기」 there opens the page where you can download the new version and install it by hand. Your sign-in and settings stay.
+
+A downloaded update is installed only if the signature of its checksum file matches the public key built into the program, both checksums match, and both files report the expected version. If the new version does not start within a minute, the previous version is put back and keeps running. Builds from source that have no public key, and `target/` folders, never replace themselves.
 
 ## Settings
 

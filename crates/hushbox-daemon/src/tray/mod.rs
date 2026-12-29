@@ -15,6 +15,8 @@ pub enum TrayCommand {
     UpdateApply,
     /// Same item in manual mode. The daemon decides again at the click.
     UpdateOpenPage,
+    /// Opens the download page in the browser.
+    ReleasePage,
     /// Opens the settings window.
     Settings,
     Quit,

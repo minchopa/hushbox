@@ -60,7 +60,8 @@ pub enum UpdateStatus {
     Available { version: String, manual: bool },
     Downloading { version: String, percent: u8 },
     Installing { version: String },
-    Failed { version: String, reason: String, rolled_back: bool },
+    /// `message` is for the user, `reason` the updater's own words.
+    Failed { version: String, message: String, reason: String, rolled_back: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,9 @@ pub struct UpdateView {
     pub last_check: u64,
     /// The last request brought no answer.
     pub last_failed: bool,
+    /// Why, for the user and in the updater's own words. Empty after a restart.
+    pub check_message: String,
+    pub check_reason: String,
     /// Unix seconds from which an explicit check is accepted.
     pub check_after: u64,
 }

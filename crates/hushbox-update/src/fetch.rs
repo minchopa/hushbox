@@ -1,6 +1,7 @@
 //! HTTP side of the updater: its own client (the mail poller's client forbids
 //! redirects and has short timeouts), pinned hosts and size limits.
 
+use crate::proxy::SystemProxies;
 use crate::sig::TrustedKey;
 use crate::sums::{Sha256Hash, Sums};
 use crate::version::Version;
@@ -77,6 +78,18 @@ impl Endpoints {
         format!("{}/repos/{REPOSITORY}/releases/latest", self.api_base)
     }
 
+    /// The same question to the website. It has no limit on how many requests an
+    /// address may send, which an office shares, and answers with a redirect.
+    pub fn latest_page_url(&self) -> String {
+        format!("{}/{REPOSITORY}/releases/latest", self.download_base)
+    }
+
+    /// The version in the address the page above leads to.
+    pub fn version_of_page(&self, url: &Url) -> Option<Version> {
+        let tag = url.as_str().strip_prefix(&format!("{}/{REPOSITORY}/releases/tag/", self.download_base))?;
+        Version::parse_tag(tag)
+    }
+
     pub fn asset_url(&self, version: Version, name: &str) -> String {
         format!(
             "{}/{REPOSITORY}/releases/download/{}/{name}",
@@ -101,7 +114,15 @@ impl Endpoints {
 
     /// A client for one check or one download; drop it afterwards. It sends
     /// no credentials, cookies or referer.
-    pub fn client(&self, current: Version) -> Result<Client, String> {
+    pub async fn client(&self, current: Version) -> Result<Client, String> {
+        let proxies = SystemProxies::default();
+        if self.https_only {
+            proxies.refresh(self.allowed_hosts.clone()).await;
+        }
+        self.client_with(current, &proxies)
+    }
+
+    pub fn client_with(&self, current: Version, proxies: &SystemProxies) -> Result<Client, String> {
         let endpoints = self.clone();
         let policy = Policy::custom(move |attempt| {
             // `previous` starts with the original URL.
@@ -113,17 +134,24 @@ impl Endpoints {
                 attempt.follow()
             }
         });
-        Client::builder()
+        proxies
+            .apply(Client::builder())
             .user_agent(format!("hushbox/{current}"))
             .https_only(self.https_only)
             .redirect(policy)
             .referer(false)
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
+            // A company proxy may scan a whole file before it passes it on.
+            .read_timeout(Duration::from_secs(120))
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|e| format!("update http client: {e}"))
     }
+}
+
+/// Page of the newest release, whatever its version is.
+pub fn latest_release_page_url() -> String {
+    format!("https://github.com/{REPOSITORY}/releases/latest")
 }
 
 /// Page the user is sent to in manual mode.
@@ -135,10 +163,17 @@ pub fn release_page_url(version: Version) -> String {
 pub(crate) fn http_error(e: reqwest::Error) -> String {
     use std::error::Error;
     let e = e.without_url();
-    match e.source() {
-        Some(source) => format!("{e}: {source}"),
-        None => e.to_string(),
+    let mut text = e.to_string();
+    let mut source = e.source();
+    // The real cause (proxy, certificate, time) is often the last one.
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.ends_with(&cause_text) {
+            text = format!("{text}: {cause_text}");
+        }
+        source = cause.source();
     }
+    text
 }
 
 /// Reads a body of at most `limit` bytes.
@@ -304,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn production_client_refuses_plain_http() {
-        let client = Endpoints::production().client(Version::new(0, 1, 0)).unwrap();
+        let client = Endpoints::production().client(Version::new(0, 1, 0)).await.unwrap();
         assert!(client.get("http://127.0.0.1:9/").send().await.is_err());
     }
 }

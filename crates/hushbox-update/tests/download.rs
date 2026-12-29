@@ -5,6 +5,8 @@ mod support;
 use hushbox_update::check::{check, CheckRecord, Outcome};
 use hushbox_update::fetch::{download, Endpoints, MAX_API_BYTES, MAX_BINARY_BYTES, MAX_SIG_BYTES, MAX_SUMS_BYTES};
 use hushbox_update::install::{Binary, StageEvent};
+use hushbox_update::proxy::SystemProxies;
+use hushbox_update::reason::explain;
 use hushbox_update::version::Version;
 use sha2::{Digest, Sha256};
 use support::*;
@@ -13,7 +15,7 @@ const NOW: u64 = 1_800_000_000;
 
 async fn ask(server: &Server, etag: Option<&str>) -> Outcome {
     let endpoints = server.endpoints();
-    check(&endpoints.client(OLD).unwrap(), &endpoints, etag, NOW).await
+    check(&endpoints.client(OLD).await.unwrap(), &endpoints, etag, NOW).await
 }
 
 /// What a daemon of version `OLD` would offer after this answer.
@@ -114,7 +116,7 @@ async fn check_errors() {
     assert_eq!(ask(&server, None).await, Outcome::Latest { version: None, etag: None });
     // Nobody listens.
     let endpoints = Endpoints::loopback("http://127.0.0.1:1").unwrap();
-    let outcome = check(&endpoints.client(OLD).unwrap(), &endpoints, None, NOW).await;
+    let outcome = check(&endpoints.client(OLD).await.unwrap(), &endpoints, None, NOW).await;
     assert!(matches!(outcome, Outcome::Failed(_)));
 }
 
@@ -311,7 +313,7 @@ async fn size_limits() {
     let body = vec![7u8; 5000];
     server.route("/f", Reply { no_length: true, ..Reply::ok(body.clone()) });
     let endpoints = server.endpoints();
-    let client = endpoints.client(OLD).unwrap();
+    let client = endpoints.client(OLD).await.unwrap();
     let url = format!("{}/f", server.base());
     let sha = Sha256::digest(&body).into();
     assert!(download(&client, &url, &dest, &sha, 4999, |_| ()).await.is_err());
@@ -336,4 +338,100 @@ async fn broken_transfers_are_rejected() {
     assert_rejected(&server, &release, "checksum mismatch").await;
     server.route(&path, Reply::status(503, ""));
     assert_rejected(&server, &release, "HTTP 503").await;
+}
+
+/// An office shares one address, and GitHub's API allows it 60 requests an
+/// hour. The website has no such limit.
+#[tokio::test]
+async fn website_answers_when_the_api_does_not() {
+    let server = Server::start();
+    let page = |tag: &str| {
+        let tag_page = format!("/minchopa/hushbox/releases/tag/{tag}");
+        server.route(&tag_page, Reply::ok("<html>"));
+        server.route("/minchopa/hushbox/releases/latest", Reply::redirect(tag_page));
+    };
+    let limited = || Reply::status(403, "").header("x-ratelimit-remaining", "0");
+    for api in [limited(), Reply::status(500, ""), Reply::ok("<html>blocked</html>")] {
+        server.route(LATEST, api);
+        page("v0.2.0");
+        assert_eq!(offered(&server).await, Some(NEW));
+        page("v0.1.0");
+        assert_eq!(offered(&server).await, None);
+    }
+    // Anything but a plain version page keeps the first answer.
+    server.route(LATEST, limited());
+    for tag in ["v0.2.0-rc1", "v0.2.0/../../evil", "latest"] {
+        page(tag);
+        assert!(matches!(ask(&server, None).await, Outcome::RateLimited { .. }), "{tag}");
+    }
+    server.route("/minchopa/hushbox/releases/latest", Reply::ok("<html>sign in to the network</html>"));
+    assert!(matches!(ask(&server, None).await, Outcome::RateLimited { .. }));
+    // A withdrawn or missing release is an answer: the website is not asked.
+    page("v0.2.0");
+    server.route(LATEST, Reply::status(404, "{}"));
+    assert_eq!(offered(&server).await, None);
+}
+
+/// Nobody listens at the address itself; only the proxy leads there.
+#[tokio::test]
+async fn requests_go_through_the_proxy_of_the_system() {
+    let proxy = Server::start();
+    let target = "http://127.0.0.1:1";
+    let endpoints = Endpoints::loopback(target).unwrap();
+    proxy.route(&format!("{target}{LATEST}"), release_json("v0.2.0", false, false));
+
+    let proxies = SystemProxies::default();
+    let route = |url: String| [("127.0.0.1".to_string(), url.parse().unwrap())].into();
+    proxies.set(route(proxy.base()));
+    let client = endpoints.client_with(OLD, &proxies).unwrap();
+    let outcome = check(&client, &endpoints, None, NOW).await;
+    assert!(matches!(outcome, Outcome::Latest { version: Some(NEW), .. }), "{outcome:?}");
+
+    // The proxy setting may change while a client is in use.
+    proxies.set(Default::default());
+    assert!(matches!(check(&client, &endpoints, None, NOW).await, Outcome::Failed(_)));
+}
+
+/// The sentences are chosen by the text of real errors.
+#[tokio::test]
+async fn failures_are_explained() {
+    let (server, release, t) = (Server::start(), Release::new(), TestInstall::new());
+    let install = |endpoints: Endpoints| {
+        let (key, install) = (release.key(), t.install.clone());
+        async move {
+            let error = install.stage(&endpoints, &key, OLD, NEW, &TextProbe, |_| ()).await.unwrap_err();
+            explain(&error)
+        }
+    };
+    assert!(install(Endpoints::loopback("http://127.0.0.1:1").unwrap()).await.contains("연결하지 못했습니다"));
+    assert!(install(server.endpoints()).await.contains("받지 못했습니다"));
+    let sums = asset_path(NEW, "SHA256SUMS");
+    server.route(&sums, Reply::redirect("http://blocked.example/why"));
+    assert!(install(server.endpoints()).await.contains("다른 곳"));
+    release.publish(&server, NEW);
+    server.route(&sums, Reply::ok("<html>blocked</html>"));
+    assert!(install(server.endpoints()).await.contains("공개된 파일과 달라"));
+    release.publish(&server, NEW);
+    server.route(&asset(Binary::Viewer, NEW), Reply::ok("<html>blocked</html>"));
+    assert!(install(server.endpoints()).await.contains("공개된 파일과 달라"));
+}
+
+/// A company proxy that wants a sign-in, for a real HTTPS address.
+#[tokio::test]
+async fn proxy_that_wants_a_password_is_explained() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 2048]);
+            let _ = stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let endpoints = Endpoints::production();
+    let proxies = SystemProxies::default();
+    proxies.set(["github.com", "api.github.com"].map(|h| (h.to_string(), address.parse().unwrap())).into());
+    let client = endpoints.client_with(OLD, &proxies).unwrap();
+    let Outcome::Failed(reason) = check(&client, &endpoints, None, NOW).await else { panic!("no answer expected") };
+    assert!(explain(&reason).contains("프록시가 로그인"), "{reason}");
 }

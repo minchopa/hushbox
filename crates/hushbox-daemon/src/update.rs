@@ -7,11 +7,12 @@ use crate::{ipc, notify, Daemon};
 use hushbox_core::ipc::ViewerMode;
 use hushbox_core::settings::{UpdateStatus, UpdateView};
 use hushbox_update::check::{check, CheckRecord, Outcome};
-use hushbox_update::fetch::{release_page_url, Endpoints};
+use hushbox_update::fetch::{latest_release_page_url, release_page_url, Endpoints};
 use hushbox_update::install::{
     ApplyError, HandoverLimits, InstallDir, Launcher, Recovery, StageEvent, SwapMode, SystemFiles,
     SystemLauncher, SystemProbe, UpdateLock,
 };
+use hushbox_update::reason::explain;
 use hushbox_update::sig::{TrustedKey, PRODUCTION_PUBKEY};
 use hushbox_update::state::{UpdateAction, UpdateEvent, UpdateMachine, UpdateState};
 use hushbox_update::version::Version;
@@ -28,7 +29,7 @@ const MIN_REQUEST_GAP_SECS: u64 = 60;
 /// How long a bind may be blocked by the other daemon of an update.
 pub const REBIND_WAIT: Duration = Duration::from_secs(5);
 /// How long a normal start waits for an update in progress.
-const RECOVERY_WAIT: Duration = Duration::from_secs(40);
+const RECOVERY_WAIT: Duration = Duration::from_secs(80);
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(2);
 const CLEAN_UP_TRIES: u32 = 30;
 
@@ -78,6 +79,8 @@ pub struct Updater {
     tx: mpsc::UnboundedSender<UpdateMsg>,
     first_check: Instant,
     checking: bool,
+    /// Why the last check brought no answer.
+    check_error: Option<String>,
     download: Option<JoinHandle<()>>,
     clean_up_tries: u32,
     next_clean_up: Instant,
@@ -125,6 +128,7 @@ impl Updater {
             tx,
             first_check: Instant::now() + FIRST_CHECK_DELAY,
             checking: false,
+            check_error: None,
             download: None,
             clean_up_tries: CLEAN_UP_TRIES,
             next_clean_up: Instant::now(),
@@ -157,6 +161,7 @@ impl Updater {
             }
             UpdateState::Failed { version, reason, rolled_back } => UpdateStatus::Failed {
                 version: version.tag(),
+                message: explain(reason).into(),
                 reason: reason.clone(),
                 rolled_back: *rolled_back,
             },
@@ -172,6 +177,8 @@ impl Updater {
             status,
             last_check: record.last_check,
             last_failed: record.failures > 0 || record.rate_limited,
+            check_message: self.check_error.as_deref().map_or("", explain).into(),
+            check_reason: self.check_error.clone().unwrap_or_default(),
             check_after,
         }
     }
@@ -179,6 +186,16 @@ impl Updater {
     /// An update is offered, or failed and can be tried again.
     pub fn has_offer(&self) -> bool {
         matches!(self.machine.state(), UpdateState::Available { .. } | UpdateState::Failed { .. })
+    }
+
+    /// The way on when the updater cannot do it: the page of the release in
+    /// question, or of the newest one.
+    pub fn open_release_page(&self) {
+        use UpdateState as S;
+        open_page(&match self.machine.state() {
+            S::Available { version, .. } | S::Failed { version, .. } => release_page_url(*version),
+            _ => latest_release_page_url(),
+        });
     }
 
     /// The check button of the settings screen. It never installs anything.
@@ -249,7 +266,7 @@ impl Updater {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             // The client lives for this one request.
-            let outcome = match endpoints.client(current) {
+            let outcome = match endpoints.client(current).await {
                 Ok(client) => check(&client, &endpoints, etag.as_deref(), unix_now()).await,
                 Err(e) => Outcome::Failed(e),
             };
@@ -259,6 +276,11 @@ impl Updater {
 
     fn on_checked(&mut self, outcome: Outcome) -> UpdateAction {
         self.checking = false;
+        self.check_error = match &outcome {
+            Outcome::Failed(reason) => Some(reason.clone()),
+            Outcome::RateLimited { .. } => Some("HTTP 429".into()),
+            _ => None,
+        };
         self.record.apply(&outcome, unix_now());
         self.save_record();
         let label = match &outcome {
@@ -477,7 +499,7 @@ impl Daemon {
                 println!(
                     "[daemon] update_failed version={version} rolled_back={rolled_back} reason={reason}"
                 );
-                notify::notify_update_failed(&version.to_string(), &reason, rolled_back);
+                notify::notify_update_failed(&version.to_string(), &reason, self.cmd_tx.clone());
             }
             _ => {}
         }
@@ -738,6 +760,36 @@ mod tests {
         again.tick();
         assert!(!again.checking);
         assert!(matches!(again.machine.state(), UpdateState::Available { .. }));
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    /// A failure reaches the settings screen in words the user understands,
+    /// with the exact reason beside it.
+    #[tokio::test]
+    async fn failures_are_explained() {
+        let mut s = setup("why", true, "");
+        // Nothing listens on port 9.
+        s.updater.endpoints = Endpoints::loopback("http://127.0.0.1:9").unwrap();
+        s.updater.check_now();
+        check_result(&mut s).await;
+        let view = s.updater.view();
+        assert!(view.last_failed && view.status == UpdateStatus::Idle);
+        assert!(view.check_message.contains("연결하지 못했습니다"), "{}", view.check_message);
+        assert!(view.check_reason.contains("error sending request"), "{}", view.check_reason);
+
+        let version = Version::parse_tag("v99.0.0").unwrap();
+        s.updater.on_checked(Outcome::Latest { version: Some(version), etag: None });
+        assert!(s.updater.view().check_message.is_empty());
+        s.updater.machine.handle(UpdateEvent::Click { manual: false });
+        let reason = "replace hushbox-daemon.exe: (os error 32)";
+        s.updater.machine.handle(UpdateEvent::Failed { reason: reason.into(), rolled_back: true });
+        match s.updater.view().status {
+            UpdateStatus::Failed { message, reason: shown, rolled_back: true, .. } => {
+                assert!(message.contains("V3"), "{message}");
+                assert_eq!(shown, reason);
+            }
+            other => panic!("{other:?}"),
+        }
         std::fs::remove_dir_all(&s.dir).unwrap();
     }
 

@@ -710,7 +710,7 @@ mod unix {
         assert!(run("#!/bin/sh\necho hushbox-daemon 0.2.0\nexit 3").await.is_err());
         assert!(run("not an executable").await.is_err());
         t.write(&file, b"#!/bin/sh\nexec sleep 60");
-        assert_eq!(SystemProbe::default().timeout, Duration::from_secs(10));
+        assert_eq!(SystemProbe::default().timeout, Duration::from_secs(60));
         let quick = SystemProbe { timeout: Duration::from_millis(300) };
         assert!(quick.version_line(&file).await.unwrap_err().contains("timed out"));
     }
@@ -771,4 +771,40 @@ fn swap_works_while_the_exe_runs() {
     assert!(cleans_up(&t, NEW));
     assert_eq!(std::fs::read(&daemon).unwrap(), program(Binary::Daemon, NEW));
     assert_ne!(before, program(Binary::Daemon, NEW));
+}
+
+/// A virus scanner opens new files so that nobody else can touch them, and lets
+/// go seconds later.
+#[cfg(windows)]
+#[tokio::test]
+async fn files_held_by_a_scanner_only_delay_the_update() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let hold = |path: std::path::PathBuf| {
+        let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(std::fs::rename(&path, path.with_extension("moved")).is_err(), "it is really held");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(file);
+        })
+    };
+    let t = TestInstall::new();
+    t.stage_new();
+    let lock = t.install.try_lock().unwrap().unwrap();
+    let held = [t.staging().join("new").join(Binary::Viewer.file_name()), t.install.binary(Binary::Daemon)].map(hold);
+    t.install.swap(&lock, OLD, NEW, &SystemFiles, SwapMode::NATIVE).unwrap();
+    assert!(t.is_pair(NEW));
+    held.map(|thread| thread.join().unwrap());
+
+    let marker = hold(t.staging().join("handover.pending"));
+    t.install.commit(OLD, NEW).unwrap();
+    marker.join().unwrap();
+
+    // The first start of a new program.
+    let program = t.dir.join("probe.exe");
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    std::fs::copy(system.join("cmd.exe"), &program).unwrap();
+    let scan = hold(program.clone());
+    let answer = SystemProbe { timeout: Duration::from_secs(5) }.version_line(&program).await;
+    assert!(!answer.is_err_and(|e| e.starts_with("start:")));
+    scan.join().unwrap();
 }

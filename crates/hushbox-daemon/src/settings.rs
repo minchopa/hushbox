@@ -153,6 +153,7 @@ impl Daemon {
                     self.request_update().await;
                 }
             }
+            IpcMessage::SettingsOpenReleasePage => self.updater.open_release_page(),
             IpcMessage::SettingsTestNotification => {
                 let mode = self.config.notification_preview;
                 let (title, body) = new_mail_text(mode, None, 1, &[MailPreview::sample()]);

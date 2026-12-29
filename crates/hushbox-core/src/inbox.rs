@@ -163,6 +163,22 @@ pub fn short_time(time: LocalTime, now: LocalTime) -> String {
     }
 }
 
+/// What an empty list says instead of nothing: a title and what to do.
+pub fn empty_text(state: &InboxState) -> Option<(&'static str, &'static str)> {
+    if !state.mails.is_empty() {
+        return None;
+    }
+    Some(match state.status {
+        _ if state.opening => ("Gmail을 여는 중입니다", "잠시만 기다리세요."),
+        InboxStatus::NeedLogin => ("Gmail에 로그인하세요", "로그인하면 새 메일이 여기에 나타납니다."),
+        InboxStatus::Checking => ("메일을 확인하는 중입니다", "처음이라면 Gmail을 열어 로그인하세요."),
+        InboxStatus::Offline => {
+            ("메일을 확인하지 못했습니다", "인터넷 연결을 살펴보세요. Gmail을 열어 볼 수도 있습니다.")
+        }
+        InboxStatus::Ok => ("읽지 않은 메일이 없습니다", "새 메일이 오면 여기에 나타납니다. 지난 메일은 Gmail에서 보세요."),
+    })
+}
+
 /// The line above the list. `synced`: the time of the last answer.
 pub fn status_line(state: &InboxState, synced: Option<String>) -> String {
     let what = match state.status {
@@ -170,7 +186,6 @@ pub fn status_line(state: &InboxState, synced: Option<String>) -> String {
         InboxStatus::NeedLogin => return "로그인이 필요합니다. 'Gmail 열기'를 누르세요".into(),
         InboxStatus::Checking => return "메일을 확인하는 중입니다".into(),
         InboxStatus::Offline => "연결할 수 없습니다".into(),
-        InboxStatus::Ok if state.mails.is_empty() => "읽지 않은 메일이 없습니다".into(),
         InboxStatus::Ok => format!("읽지 않은 메일 {}통", state.mails.len()),
     };
     match synced {
@@ -288,9 +303,11 @@ mod tests {
         let mut state = InboxState {
             status: InboxStatus::Ok, synced_at: 1, accounts: 1, mails: Vec::new(), opening: false, gmail_open: false,
         };
-        assert_eq!(status_line(&state, Some("09:05".into())), "읽지 않은 메일이 없습니다 · 09:05 확인");
+        assert!(empty_text(&state).unwrap().1.contains("새 메일이 오면"));
+        assert_eq!(status_line(&state, Some("09:05".into())), "읽지 않은 메일 0통 · 09:05 확인");
         state.status = InboxStatus::NeedLogin;
         assert!(status_line(&state, None).contains("로그인"));
+        assert!(empty_text(&state).unwrap().0.contains("로그인"));
         state.opening = true;
         assert!(status_line(&state, None).contains("여는 중"));
     }

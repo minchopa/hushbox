@@ -4,7 +4,7 @@
 
 use super::{mail_time, status_text, CLOSE_GMAIL, OPEN_GMAIL, REFRESH, REFRESHING, SETTINGS};
 use crate::ipc_client::IpcClient;
-use hushbox_core::inbox::{InboxMail, InboxState, LocalTime};
+use hushbox_core::inbox::{empty_text, InboxMail, InboxState, LocalTime};
 use hushbox_core::ipc::IpcMessage;
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
@@ -51,6 +51,8 @@ struct Ui {
     window: HWND,
     status: HWND,
     list: HWND,
+    /// In place of an empty list: a title and one line of help.
+    empty: [HWND; 2],
     /// Left to right: refresh, settings, close Gmail, open Gmail.
     buttons: [HWND; 4],
     fonts: Cell<(HFONT, HFONT)>,
@@ -192,6 +194,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             ],
             status: child("STATIC", "", WS_VISIBLE | 0x4000 /* SS_ENDELLIPSIS */ | 0x80 /* SS_NOPREFIX */, 0),
             list: child("LISTBOX", "", WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | list_style as u32, ID_LIST),
+            empty: [0, 1].map(|_| child("STATIC", "", 0x1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0)),
             fonts: Cell::new((null_mut(), null_mut())),
             mails: RefCell::new(Vec::new()),
             with_account: Cell::new(false),
@@ -217,7 +220,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         )?;
         ShowWindow(window, SW_SHOWNORMAL);
         SetForegroundWindow(window);
-        SetFocus(ui.list);
+        ui.focus();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -252,9 +255,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DESTROY => PostQuitMessage(0),
         WM_SIZE => ui.layout(),
-        WM_SETFOCUS => {
-            SetFocus(ui.list);
-        }
+        WM_SETFOCUS => ui.focus(),
         WM_GETMINMAXINFO => {
             let info = &mut *(lparam as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT { x: ui.scale(420), y: ui.scale(260) };
@@ -330,9 +331,10 @@ impl Ui {
             metrics.lfMessageFont.lfWeight = FW_SEMIBOLD as i32;
             let bold = CreateFontIndirectW(&metrics.lfMessageFont);
             let old = self.fonts.replace((normal, bold));
-            for control in self.buttons.iter().chain([&self.status, &self.list]) {
+            for control in self.buttons.iter().chain([&self.status, &self.list, &self.empty[1]]) {
                 SendMessageW(*control, WM_SETFONT, normal as usize, 1);
             }
+            SendMessageW(self.empty[0], WM_SETFONT, bold as usize, 1);
             DeleteObject(old.0);
             DeleteObject(old.1);
         }
@@ -358,6 +360,11 @@ impl Ui {
             place(self.status, gap, gap * 2 + height, area.right - gap * 2, line);
             let top = gap * 3 + height + line;
             place(self.list, 0, top, area.right, area.bottom - top);
+            let middle = (top + area.bottom) / 2 - line * 2;
+            let side = self.scale(24);
+            place(self.empty[0], side, middle, area.right - side * 2, line);
+            // Two lines: the sentence is longer than a narrow window.
+            place(self.empty[1], side, middle + line + gap, area.right - side * 2, line * 2);
             SendMessageW(self.list, LB_SETITEMHEIGHT, 0, self.row_height() as isize);
             InvalidateRect(self.list);
         }
@@ -368,11 +375,19 @@ impl Ui {
         self.gmail_open.set(state.gmail_open);
         self.with_account.set(state.accounts > 1);
         unsafe {
-            // A button that disappears must not keep the keyboard.
-            if !state.gmail_open && GetFocus() == self.buttons[2] {
-                SetFocus(self.list);
+            let empty = empty_text(&state);
+            for (control, text) in self.empty.iter().zip(empty.map_or(["", ""], |(title, help)| [title, help])) {
+                SetWindowTextW(*control, wide(text).as_ptr());
+                ShowWindow(*control, if empty.is_some() { SW_SHOW } else { SW_HIDE });
             }
+            // A control that disappears must not keep the keyboard.
+            let focus = GetFocus();
+            let moves = !state.gmail_open && focus == self.buttons[2] || empty.is_some() && focus == self.list;
             ShowWindow(self.buttons[2], if state.gmail_open { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.list, if empty.is_some() { SW_HIDE } else { SW_SHOW });
+            if moves {
+                self.focus();
+            }
             SendMessageW(self.list, LB_SETITEMHEIGHT, 0, self.row_height() as isize);
             if *self.mails.borrow() != state.mails {
                 // The same mail stays selected, whatever came in above it.
@@ -398,6 +413,14 @@ impl Ui {
             }
             // Also for the same mails: a time of today becomes a date.
             InvalidateRect(self.list);
+        }
+    }
+
+    /// The keyboard goes to the list or, if it is empty, to "Gmail 열기".
+    fn focus(&self) {
+        unsafe {
+            let list = GetWindowLongW(self.list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            SetFocus(if list { self.list } else { self.buttons[3] });
         }
     }
 

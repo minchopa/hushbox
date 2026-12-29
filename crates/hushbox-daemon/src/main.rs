@@ -23,6 +23,7 @@ use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
 use hushbox_core::preview::new_mail_text;
 use hushbox_core::settings::MAX_GRACE_SECS;
+use hushbox_update::proxy::SystemProxies;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
 use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
 use hushbox_update::install::InstallDir;
@@ -40,6 +41,8 @@ use tray::{AccountUi, SharedUiState, TrayCommand, TrayCommandSender, TrayHandle,
 const QUEUED_OPEN_SECS: u64 = 30;
 /// Most drafts that wait for a starting viewer.
 const MAX_WAITING_DRAFTS: usize = 10;
+/// How long a poll waits for the proxy setting of Windows.
+const PROXY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct Args {
@@ -383,6 +386,9 @@ struct Daemon {
     cmd_tx: TrayCommandSender,
     auth: ipc::AuthState,
     client: reqwest::Client,
+    proxies: SystemProxies,
+    /// Looks up the proxy of Windows; the next poll waits for it.
+    proxy_lookup: Option<tokio::task::JoinHandle<()>>,
     viewer: Option<viewer::ViewerProc>,
     slot: SlotState,
     settings: Option<settings::SettingsWindow>,
@@ -540,7 +546,8 @@ async fn run(args: Args) -> Result<(), String> {
         }
     };
 
-    let client = build_http_client()?;
+    let proxies = SystemProxies::default();
+    let client = build_http_client(&proxies)?;
     let auth = ipc::AuthState::default();
     let (ipc_tx, ipc_rx) = mpsc::unbounded_channel::<ipc::IpcEvent>();
     let mut ipc_rx = door.guard(ipc_rx);
@@ -563,6 +570,8 @@ async fn run(args: Args) -> Result<(), String> {
         cmd_tx,
         auth,
         client,
+        proxies,
+        proxy_lookup: None,
         viewer: None,
         slot: SlotState::Idle,
         settings: None,
@@ -609,6 +618,7 @@ async fn run(args: Args) -> Result<(), String> {
         println!("[daemon] update_commit from={from} to={}", update::current_version());
     }
 
+    daemon.look_up_proxy();
     if let Some(link) = &args.mailto {
         daemon.compose(link).await;
     } else if args.gmail {
@@ -1072,6 +1082,16 @@ impl Daemon {
         self.tick_inbox().await;
     }
 
+    /// Asks Windows which proxy leads to Gmail. Other systems have nothing to
+    /// look up.
+    fn look_up_proxy(&mut self) {
+        if cfg!(windows) && self.proxy_lookup.as_ref().is_none_or(|t| t.is_finished()) {
+            let proxies = self.proxies.clone();
+            self.proxy_lookup =
+                Some(tokio::spawn(async move { proxies.refresh(vec!["mail.google.com".into()]).await }));
+        }
+    }
+
     /// One poll round of the shared session: u/0 decides the session state
     /// (cookies, fallback, offline); u/1, u/2, ... are probed until Gmail
     /// has no more accounts. A complete round also drops accounts that were
@@ -1095,6 +1115,9 @@ impl Daemon {
             }
             return;
         }
+        if let Some(lookup) = self.proxy_lookup.take() {
+            let _ = tokio::time::timeout(PROXY_WAIT, lookup).await;
+        }
         let state_before = self.session.state.label();
         let accounts_before: Vec<String> =
             self.session.accounts.iter().map(|a| a.email.clone()).collect();
@@ -1106,7 +1129,11 @@ impl Daemon {
                 &resp.set_cookies,
                 now_std,
             ),
-            Err(_) => Err(self.session.on_network_error()),
+            Err(_) => {
+                // Another network may need another proxy.
+                self.look_up_proxy();
+                Err(self.session.on_network_error())
+            }
         };
         match first {
             Ok(action) => {
@@ -1453,6 +1480,7 @@ impl Daemon {
                 println!("[daemon] check_now");
             }
             TrayCommand::UpdateApply | TrayCommand::UpdateOpenPage => self.request_update().await,
+            TrayCommand::ReleasePage => self.updater.open_release_page(),
             TrayCommand::Settings => self.open_settings().await,
         }
         self.update_ui().await;

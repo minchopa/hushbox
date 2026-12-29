@@ -55,6 +55,11 @@ async fn settings_install_update(link: State<'_, Link>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn settings_open_release_page(link: State<'_, Link>) -> Result<(), String> {
+    (link.send)(IpcMessage::SettingsOpenReleasePage)
+}
+
+#[tauri::command]
 async fn settings_test_notification(link: State<'_, Link>) -> Result<(), String> {
     (link.send)(IpcMessage::SettingsTestNotification)
 }
@@ -68,6 +73,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>, send: Send) -> t
             settings_change,
             settings_check_update,
             settings_install_update,
+            settings_open_release_page,
             settings_test_notification,
         ])
 }
@@ -152,12 +158,13 @@ mod tests {
     use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
 
-    const COMMANDS: [&str; 6] = [
+    const COMMANDS: [&str; 7] = [
         "settings_state",
         "settings_load",
         "settings_change",
         "settings_check_update",
         "settings_install_update",
+        "settings_open_release_page",
         "settings_test_notification",
     ];
     const LOCAL: &str = if cfg!(windows) {
@@ -229,6 +236,7 @@ mod tests {
                 IpcMessage::SettingsChange { change: SettingChange::Autostart(true) },
                 IpcMessage::SettingsCheckUpdate,
                 IpcMessage::SettingsInstallUpdate,
+                IpcMessage::SettingsOpenReleasePage,
                 IpcMessage::SettingsTestNotification,
             ]
         );

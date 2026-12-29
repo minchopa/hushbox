@@ -1,3 +1,4 @@
+use hushbox_update::reason::explain;
 use crate::tray::{TrayCommand, TrayCommandSender};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -212,20 +213,27 @@ pub fn notify_update_available(version: &str, manual: bool, cmd_tx: TrayCommandS
     true
 }
 
-pub fn notify_update_failed(version: &str, reason: &str, rolled_back: bool) {
+/// A click opens the download page, so there is a way on without the updater.
+pub fn notify_update_failed(version: &str, reason: &str, cmd_tx: TrayCommandSender) {
     if !enabled() || std::env::var_os("HUSHBOX_NO_NOTIFY").is_some() {
         return;
     }
-    let body = if rolled_back {
-        format!("이전 버전으로 복구했습니다 ({reason})")
-    } else {
-        format!("설치하지 못했습니다 ({reason})")
-    };
+    let body = format!("{} 누르면 직접 내려받는 페이지를 엽니다.", explain(reason));
     let mut notification = new_notification();
     notification
         .summary(&format!("Hushbox {version} 업데이트 실패"))
-        .body(&body);
-    let _ = notification.show();
+        .body(&body)
+        .action("default", "열기");
+    if let Ok(handle) = notification.show() {
+        std::thread::spawn(move || {
+            handle.wait_for_action(move |action| {
+                if action == "default" {
+                    println!("[daemon] notification_click kind=update_failed");
+                    let _ = cmd_tx.send(TrayCommand::ReleasePage);
+                }
+            });
+        });
+    }
 }
 
 pub fn notify_viewer_error(cmd_tx: TrayCommandSender) {
@@ -264,7 +272,7 @@ mod tests {
         assert!(!notify_test("a", "b"));
         assert!(!notify_need_login("", "Gmail", tx.clone()));
         assert!(!notify_update_available("9.9.9", false, tx));
-        notify_update_failed("9.9.9", "x", false);
+        notify_update_failed("9.9.9", "x", tokio::sync::mpsc::unbounded_channel().0);
         set_enabled(true);
         assert!(enabled());
     }
