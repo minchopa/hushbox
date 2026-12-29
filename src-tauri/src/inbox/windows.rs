@@ -7,12 +7,14 @@
 use super::canvas::{Canvas, Font, Hit, Passage, Pen, Side};
 use super::icon::Icon;
 use super::mark::{word, Bar};
-use super::model::{short_name, shortcut, Key, Panes, Shortcut};
+use super::model::{account_name, mute_menu, shortcut, Key, Panes, Shortcut};
 use super::*;
 use crate::ipc_client::IpcClient;
-use hushbox_core::inbox::{InboxMail, InboxState, LocalTime};
+use hushbox_core::inbox::{InboxAccount, InboxMail, InboxState, LocalTime};
 use hushbox_core::ipc::IpcMessage;
+use hushbox_core::window_state;
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -106,7 +108,7 @@ struct Ui {
     status: RefCell<String>,
     /// The mails and accounts in the list controls.
     mails: RefCell<Vec<InboxMail>>,
-    accounts: RefCell<Vec<(String, usize)>>,
+    accounts: RefCell<Vec<InboxAccount>>,
     /// The control under the pointer and, in a list, its row.
     hover: Cell<(HWND, usize)>,
     /// The mail on which the mouse button went down.
@@ -118,6 +120,12 @@ struct Ui {
     wheel: Cell<i32>,
     /// The control that had the keyboard when the user left the window.
     last_focus: Cell<HWND>,
+    /// Where place and split are kept.
+    layout_file: PathBuf,
+    /// Width of the list, once the user has moved the split.
+    list_width: Cell<Option<i32>>,
+    /// While the split is dragged: the pointer minus the line.
+    drag: Cell<Option<i32>>,
 }
 
 /// The text in the preview.
@@ -250,7 +258,7 @@ fn post(window: usize, what: Incoming) {
     unsafe { PostMessageW(window as HWND, WM_INCOMING, 0, 0) };
 }
 
-pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
+pub fn run(client: Arc<IpcClient>, layout_file: PathBuf) -> Result<(), String> {
     let error = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
     // SAFETY: plain Win32 calls on this thread, which owns the window.
     unsafe {
@@ -343,6 +351,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         SetWindowSubclass(search, Some(search_proc), 1, 0);
         SetWindowSubclass(text, Some(text_proc), 1, 0);
         let fonts = Rc::new(fonts(&canvas, window).map_err(|e| format!("DirectWrite: {e}"))?);
+        let saved = window_state::load(&layout_file);
         let ui = Rc::new(Ui {
             client: client.clone(),
             window,
@@ -367,6 +376,9 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             scrolls: Default::default(),
             wheel: Cell::new(0),
             last_focus: Cell::new(null_mut()),
+            layout_file,
+            list_width: Cell::new(saved.inbox_list_width),
+            drag: Cell::new(None),
         });
         UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
         ui.first_place();
@@ -385,7 +397,14 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             },
             move || post(id, Incoming::Quit),
         )?;
-        ShowWindow(window, SW_SHOWNORMAL);
+        // Where it was, if that is still on a screen.
+        let restored = saved.inbox.is_some_and(|place| {
+            let show = if place.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+            crate::placement::apply(window, place, show)
+        });
+        if !restored {
+            ShowWindow(window, SW_SHOWNORMAL);
+        }
         SetForegroundWindow(window);
         ui.focus();
 
@@ -526,9 +545,27 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         // Gone from the screen, but still in the taskbar, and back at once.
         WM_CLOSE => {
+            ui.save_layout();
             ShowWindow(window, SW_MINIMIZE);
         }
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => {
+            ui.save_layout();
+            PostQuitMessage(0);
+        }
+        // The window was moved or sized.
+        WM_EXITSIZEMOVE => ui.save_layout(),
+        // The menu of a mail: a right click, or the menu key.
+        WM_CONTEXTMENU if wparam as HWND == ui.list => ui.mail_menu(lparam),
+        WM_SETCURSOR if wparam as HWND == window && (lparam & 0xffff) as u32 == HTCLIENT => {
+            let mut at: POINT = std::mem::zeroed();
+            GetCursorPos(&mut at);
+            ScreenToClient(window, &mut at);
+            if ui.drag.get().is_none() && !ui.on_split(at) {
+                return DefWindowProcW(window, msg, wparam, lparam);
+            }
+            SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+            return 1;
+        }
         WM_SIZE => ui.layout(),
         WM_SETFOCUS => ui.return_focus(),
         WM_GETMINMAXINFO => {
@@ -580,16 +617,33 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             if ui.model.borrow_mut().seen() {
                 InvalidateRect(ui.list);
             }
+            ui.save_layout();
             return DefWindowProcW(window, msg, wparam, lparam);
         }
         WM_COMMAND => ui.command(wparam & 0xffff, (wparam >> 16) as u32),
         WM_TIMER if wparam == FADE => ui.fade_bars(),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => ui.take_bar(point(lparam)),
-        WM_MOUSEMOVE => ui.pull_bar(point(lparam)),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let at = point(lparam);
+            if ui.on_split(at) {
+                ui.drag.set(Some(at.x - ui.places().middle));
+                SetCapture(window);
+            } else {
+                ui.take_bar(at);
+            }
+        }
+        WM_MOUSEMOVE => {
+            ui.pull_bar(point(lparam));
+            ui.pull_split(point(lparam));
+        }
         WM_LBUTTONUP => {
             ReleaseCapture();
         }
-        WM_CAPTURECHANGED => ui.leave_bar(),
+        WM_CAPTURECHANGED => {
+            ui.leave_bar();
+            if ui.drag.take().is_some() {
+                ui.save_layout();
+            }
+        }
         WM_INCOMING => {
             let incoming = std::mem::take(&mut *INCOMING.lock().unwrap_or_else(|e| e.into_inner()));
             for what in incoming {
@@ -786,14 +840,16 @@ impl Ui {
                 WS_EX_TOPMOST, class.as_ptr(), null(), style, 0, 0, 0, 0, self.window, null_mut(), module, null(),
             );
             self.tips.set(tips);
-            for (button, name) in [(RELOAD, REFRESH), (CLEAR, BUTTONS[CLEAR]), (MAIL_REPLY, REPLY_HELP)] {
+            let named = [(RELOAD, REFRESH), (CLEAR, BUTTONS[CLEAR]), (MAIL_REPLY, REPLY_HELP)];
+            let named = named.map(|(button, name)| (self.buttons[button], name));
+            for (control, name) in named.into_iter().chain([(self.search, SEARCH_HELP)]) {
                 let mut name = wide(name);
                 let tool = TTTOOLINFOW {
                     // Without the last field, which only newer controls know.
                     cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
                     uFlags: TTF_IDISHWND | TTF_SUBCLASS,
                     hwnd: self.window,
-                    uId: self.buttons[button] as usize,
+                    uId: control as usize,
                     lpszText: name.as_mut_ptr(),
                     ..std::mem::zeroed()
                 };
@@ -904,7 +960,7 @@ impl Ui {
         let mut area: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.window, &mut area) };
         let s = |size| self.scale(size);
-        let panes = Panes::new(area.right * 96 / self.dpi());
+        let panes = Panes::new(area.right * 96 / self.dpi(), self.list_width.get());
         let narrow = panes.sidebar == 0;
         let panel = if narrow {
             RECT { left: 0, top: 0, right: area.right, bottom: area.bottom }
@@ -930,6 +986,74 @@ impl Ui {
             },
             width: area.right,
             height: area.bottom,
+        }
+    }
+
+    /// Whether a point of the window takes hold of the split. The scroll bar
+    /// of the list is left of the line; right of it the preview has nothing.
+    fn on_split(&self, at: POINT) -> bool {
+        let p = self.places();
+        let grip = RECT { left: p.middle - self.scale(1), right: p.middle + self.scale(8), ..p.panel };
+        p.panes.preview > 0 && inside(&grip, at)
+    }
+
+    fn pull_split(&self, at: POINT) {
+        let Some(grip) = self.drag.get() else { return };
+        let p = self.places();
+        let logical = |pixels: i32| pixels * 96 / self.dpi();
+        let panes = Panes::new(logical(p.width), Some(logical(at.x - grip - p.panel.left)));
+        if panes.preview > 0 && self.list_width.get() != Some(panes.list) {
+            self.list_width.set(Some(panes.list));
+            self.layout();
+        }
+    }
+
+    fn save_layout(&self) {
+        let place = crate::placement::read(self.window);
+        let list = self.list_width.get();
+        crate::placement::keep(&self.layout_file, |state| {
+            state.inbox = place.or(state.inbox);
+            state.inbox_list_width = list;
+        });
+    }
+
+    fn mail_menu(&self, lparam: LPARAM) {
+        let mut at = point(lparam);
+        let index = unsafe {
+            if lparam == -1 {
+                // From the keyboard: below the selected mail.
+                let Ok(index) = usize::try_from(SendMessageW(self.list, LB_GETCURSEL, 0, 0)) else { return };
+                let mut row: RECT = std::mem::zeroed();
+                SendMessageW(self.list, LB_GETITEMRECT, index, &mut row as *mut RECT as LPARAM);
+                at = POINT { x: row.left, y: row.bottom };
+                ClientToScreen(self.list, &mut at);
+                index
+            } else {
+                let mut inner = at;
+                ScreenToClient(self.list, &mut inner);
+                let inner = (inner.y as u16 as u32) << 16 | u32::from(inner.x as u16);
+                let Some(index) = self.row_at(self.list, inner as LPARAM) else { return };
+                SendMessageW(self.list, LB_SETCURSEL, index, 0);
+                index
+            }
+        };
+        self.model.borrow_mut().select(index);
+        self.selected();
+        let Some(mail) = self.model.borrow().selected().cloned() else { return };
+        let items = mute_menu(&mail);
+        let chosen = unsafe {
+            let menu = CreatePopupMenu();
+            for (number, (text, domain)) in items.iter().enumerate() {
+                let off = if domain.is_none() { MF_GRAYED } else { 0 };
+                AppendMenuW(menu, MF_STRING | off, number + 1, wide(&text.replace('&', "&&")).as_ptr());
+            }
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, self.window, null());
+            DestroyMenu(menu);
+            chosen
+        };
+        let domain = usize::try_from(chosen).ok().and_then(|n| items.get(n.checked_sub(1)?)?.1);
+        if let Some(domain) = domain {
+            self.send(IpcMessage::InboxMute { account: mail.account, id: mail.id, domain });
         }
     }
 
@@ -1070,7 +1194,8 @@ impl Ui {
     }
 
     fn menu_name(&self) -> String {
-        self.model.borrow().account().unwrap_or(ALL).to_string()
+        let model = self.model.borrow();
+        model.account().map_or(ALL, |email| model.title_of(email)).to_string()
     }
 
     fn menu_width(&self) -> i32 {
@@ -1086,11 +1211,8 @@ impl Ui {
     fn show_state(&self) {
         let (accounts, mails, selected, here, status) = {
             let model = self.model.borrow();
-            let accounts: Vec<(String, usize)> = model
-                .state()
-                .map(|state| state.accounts.iter().map(|a| (a.email.clone(), a.unread)).collect())
-                .unwrap_or_default();
-            let here = model.account().and_then(|name| accounts.iter().position(|(account, _)| account == name));
+            let accounts = model.accounts().to_vec();
+            let here = model.account().and_then(|name| accounts.iter().position(|a| a.email == name));
             let status = list_status(&model);
             (accounts, model.mails().to_vec(), model.selected_index(), here, status)
         };
@@ -1106,7 +1228,10 @@ impl Ui {
             };
             let at = |index: Option<usize>| index.unwrap_or(usize::MAX);
             if *self.accounts.borrow() != accounts {
-                let lines = accounts.iter().map(|(name, unread)| wide(&format!("{name}, {unread}"))).collect();
+                let lines = accounts
+                    .iter()
+                    .map(|a| wide(&format!("{}, {}", a.label.as_ref().unwrap_or(&a.email), a.unread)))
+                    .collect();
                 self.accounts.replace(accounts);
                 refill(self.nav, lines);
             }
@@ -1340,10 +1465,11 @@ impl Ui {
             let menu = CreatePopupMenu();
             {
                 let model = self.model.borrow();
-                let names = std::iter::once(None).chain(accounts.iter().map(|(name, _)| Some(name.as_str())));
+                let names = std::iter::once(None).chain(accounts.iter().map(|a| Some(a.email.as_str())));
                 for (index, account) in names.enumerate() {
                     let count = badge(model.unread(account)).map(|count| format!("\t{count}")).unwrap_or_default();
-                    let text = format!("{}{count}", account.unwrap_or(ALL)).replace('&', "&&");
+                    let name = account.map_or(ALL, |email| model.title_of(email));
+                    let text = format!("{name}{count}").replace('&', "&&");
                     let checked = if model.account() == account { MF_CHECKED } else { 0 };
                     AppendMenuW(menu, MF_STRING | checked, index + 1, wide(&text).as_ptr());
                 }
@@ -1358,7 +1484,7 @@ impl Ui {
         match chosen {
             0 => {}
             1 => self.set_account(None),
-            index => self.set_account(accounts.get(index as usize - 2).map(|(name, _)| name.clone())),
+            index => self.set_account(accounts.get(index as usize - 2).map(|a| a.email.clone())),
         }
     }
 
@@ -1370,7 +1496,7 @@ impl Ui {
             (ID_NAV, LBN_SELCHANGE) => {
                 let index = unsafe { SendMessageW(self.nav, LB_GETCURSEL, 0, 0) };
                 let account = usize::try_from(index).ok().and_then(|i| self.accounts.borrow().get(i).cloned());
-                self.set_account(account.map(|(name, _)| name));
+                self.set_account(account.map(|a| a.email));
             }
             (ID_SEARCH, EN_CHANGE) => {
                 let mut text = vec![0u16; unsafe { GetWindowTextLengthW(self.search) }.max(0) as usize + 1];
@@ -1454,7 +1580,7 @@ impl Ui {
             Shortcut::FocusList => self.focus(),
             Shortcut::Account(0) => self.set_account(None),
             Shortcut::Account(n) => {
-                let account = self.accounts.borrow().get(n - 1).map(|(name, _)| name.clone());
+                let account = self.accounts.borrow().get(n - 1).map(|a| a.email.clone());
                 if let Some(account) = account {
                     self.set_account(Some(account));
                 }
@@ -1785,7 +1911,7 @@ impl Ui {
         first.right -= self.canvas.width(&fonts.small, &time) + s(16);
         pen.write(&fonts.strong, look.ink, &mail.sender, first, Side::Left);
         let address = if mail.address == mail.sender { "" } else { mail.address.as_str() };
-        let account = format!("받은 계정  {}", mail.account);
+        let account = self.model.borrow().account_line(&mail);
         for (number, text) in [address, &account].into_iter().filter(|text| !text.is_empty()).enumerate() {
             pen.write(&fonts.small, look.dim, text, line(number as i32 + 1), Side::Left);
         }
@@ -1846,9 +1972,9 @@ impl Ui {
         pen.fill(item.area, self.look.get().side);
         let accounts = self.accounts.borrow().clone();
         // An empty list asks for the focus frame of row -1.
-        let Some((name, unread)) = accounts.get(item.row) else { return };
-        let here = self.model.borrow().account() == Some(name);
-        self.draw_nav(pen, item, Icon::Person, short_name(name, &accounts), *unread, here);
+        let Some(account) = accounts.get(item.row) else { return };
+        let here = self.model.borrow().account() == Some(&account.email);
+        self.draw_nav(pen, item, Icon::Person, account_name(account, &accounts), account.unread, here);
     }
 
     fn draw_button(&self, pen: &Pen, item: &Item) {
@@ -1913,9 +2039,10 @@ impl Ui {
         pen.fill(item.area, look.panel);
         // An empty list asks for the focus frame of row -1.
         let Some(mail) = self.mails.borrow().get(item.row).cloned() else { return };
-        let (fresh, chosen) = {
+        let (fresh, chosen, tag) = {
             let model = self.model.borrow();
-            (model.is_fresh(&mail), model.selected_index() == Some(item.row))
+            let tag = model.row_tag(&mail).map(String::from);
+            (model.is_fresh(&mail), model.selected_index() == Some(item.row), tag)
         };
         // Without the preview the selection only matters to the keyboard.
         let chosen = chosen && (item.focus || self.has_preview());
@@ -1933,6 +2060,10 @@ impl Ui {
         let time = mail_time(mail.time);
         pen.write(&fonts.small, look.dim, &time, first, Side::Right);
         first.right -= self.canvas.width(&fonts.small, &time) + s(8);
+        if let Some(tag) = tag {
+            pen.write(&fonts.small, look.dim, &tag, first, Side::Right);
+            first.right -= self.canvas.width(&fonts.small, &tag) + s(8);
+        }
         if fresh {
             // In high contrast only the colour of the text is sure to be readable.
             let ink = if look.side == look.panel { look.ink } else { look.mark };

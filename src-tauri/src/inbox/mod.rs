@@ -31,7 +31,7 @@ pub fn run() -> Result<(), String> {
     let paths = AppPaths::from_env()?;
     // No window before the daemon has accepted the token.
     let client = connect_daemon(&paths, INBOX_PROFILE_ID, ViewerMode::Inbox)?;
-    window::run(client)
+    window::run(client, paths.window_file())
 }
 
 const REFRESH: &str = "새로고침";
@@ -43,6 +43,7 @@ const TITLE: &str = "받은편지함";
 const ALL: &str = "전체 받은편지함";
 const ACCOUNTS: &str = "계정";
 const SEARCH: &str = "메일 검색";
+const SEARCH_HELP: &str = "from:보낸 사람, account:계정 이름으로 좁힐 수 있습니다";
 const OPEN_MAIL: &str = "Gmail에서 열기";
 const REPLY: &str = "답장";
 const REPLY_HELP: &str = "보낸 사람에게 보낼 새 초안을 Gmail에서 엽니다";

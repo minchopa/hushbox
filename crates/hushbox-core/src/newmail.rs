@@ -1,5 +1,5 @@
 use crate::atom::AtomEntry;
-use crate::preview::{MailPreview, MAX_PREVIEWS};
+use crate::preview::MailPreview;
 
 /// How many messages the Atom feed lists at most.
 const FEED_SIZE: usize = 20;
@@ -16,12 +16,39 @@ pub struct NewMailTracker {
     max_reported: usize,
 }
 
+/// A new mail, as far as its notification needs it. Memory only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewMail {
+    /// Gmail's id of the message; empty if the feed had none.
+    pub id: String,
+    /// Address of the sender as the feed gave it, to compare with `mute`.
+    pub address: String,
+    pub preview: MailPreview,
+}
+
+/// Keeps mail out of logs.
+impl std::fmt::Debug for NewMail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NewMail")
+    }
+}
+
+impl From<&AtomEntry> for NewMail {
+    fn from(entry: &AtomEntry) -> Self {
+        Self {
+            id: entry.link.as_deref().and_then(crate::inbox::message_id).unwrap_or_default(),
+            address: entry.email.clone().unwrap_or_default(),
+            preview: MailPreview::from(entry),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Notification {
     Baseline { count: usize },
     None,
-    /// `mails`: the newest of them, at most `MAX_PREVIEWS`.
-    New { count: usize, mails: Vec<MailPreview> },
+    /// The new mails, newest first.
+    New { mails: Vec<NewMail> },
 }
 
 impl NewMailTracker {
@@ -41,7 +68,7 @@ impl NewMailTracker {
         // when it arrives after a newer one.
         let floor = self.floor.take();
         let is_recent = |e: &AtomEntry| match (&e.modified, &floor) {
-            (Some(m), Some(n)) => m >= n,
+            (Some(m), Some(n)) => m > n,
             _ => true,
         };
         if entries.len() >= FEED_SIZE {
@@ -71,20 +98,14 @@ impl NewMailTracker {
                     trim_seen(seen);
                     return Notification::None;
                 }
-                let count = new_ids.len();
-                let mails = entries
-                    .iter()
-                    .filter(|e| new_ids.contains(&e.id))
-                    .take(MAX_PREVIEWS)
-                    .map(MailPreview::from)
-                    .collect();
+                let mails = entries.iter().filter(|e| new_ids.contains(&e.id)).map(NewMail::from).collect();
                 if new_ids.len() > self.max_reported {
                     *seen = ids;
-                    return Notification::New { count, mails };
+                    return Notification::New { mails };
                 }
                 seen.extend(new_ids);
                 trim_seen(seen);
-                Notification::New { count, mails }
+                Notification::New { mails }
             }
         }
     }
@@ -114,8 +135,11 @@ mod tests {
     }
 
     fn new_mail(titles: &[&str]) -> Notification {
-        let mails = titles.iter().map(|t| MailPreview::new("", t, "")).collect();
-        Notification::New { count: titles.len(), mails }
+        let mails = titles
+            .iter()
+            .map(|t| NewMail { id: String::new(), address: String::new(), preview: MailPreview::new("", t, "") })
+            .collect();
+        Notification::New { mails }
     }
 
     #[test]
@@ -176,15 +200,52 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_of_the_second_at_the_floor_of_a_full_feed_is_not_new() {
+        let mut t = NewMailTracker::new(20);
+        let full: Vec<_> = (20..40).rev().map(dated).collect();
+        t.observe(&full);
+        // Reading one mail pulls in an older one of the same second as the
+        // oldest that was listed.
+        let mut pulled = dated(20);
+        pulled.id = "older".into();
+        let mut feed = full[1..].to_vec();
+        feed.push(pulled);
+        assert_eq!(t.observe(&feed), Notification::None);
+        // One second later is new.
+        let mut late = dated(20);
+        late.id = "late".into();
+        late.title = "Late".into();
+        late.modified = Some("2026-12-20T00:20:01Z".into());
+        feed.insert(18, late);
+        feed.truncate(20);
+        assert_eq!(t.observe(&feed), new_mail(&["Late"]));
+    }
+
+    #[test]
+    fn a_new_mail_carries_its_id_and_sender_and_is_never_logged() {
+        let mut t = NewMailTracker::new(20);
+        t.observe(&[]);
+        let mut mail = entry("a", "secret");
+        mail.email = Some("News@Shop.example".into());
+        mail.link = Some("https://mail.google.com/mail?account_id=x&message_id=18f0a&view=conv".into());
+        match t.observe(&[mail]) {
+            Notification::New { mails } => {
+                assert_eq!((mails[0].id.as_str(), mails[0].address.as_str()), ("18f0a", "News@Shop.example"));
+                assert_eq!(format!("{mails:?}"), "[NewMail]");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn more_than_20_collapses() {
         let mut t = NewMailTracker::new(20);
         assert_eq!(t.observe(&[]), Notification::Baseline { count: 0 });
         let many: Vec<_> = (0..25).map(|i| entry(&format!("id-{i}"), &format!("T{i}"))).collect();
         match t.observe(&many) {
-            Notification::New { count, mails } => {
-                assert_eq!(count, 25);
-                assert_eq!(mails.len(), MAX_PREVIEWS);
-                assert_eq!(mails[0].subject, "T0");
+            Notification::New { mails } => {
+                assert_eq!(mails.len(), 25);
+                assert_eq!(mails[0].preview.subject, "T0");
             }
             other => panic!("unexpected {other:?}"),
         }

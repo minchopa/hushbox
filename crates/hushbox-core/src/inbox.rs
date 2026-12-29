@@ -36,6 +36,9 @@ pub struct InboxMail {
     pub snippet: String,
     /// Unix seconds; 0: unknown.
     pub time: i64,
+    /// Mail of this sender makes no notification.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Keeps mail out of logs.
@@ -56,6 +59,7 @@ impl InboxMail {
             subject: text.subject,
             snippet: text.snippet,
             time: entry.modified.as_deref().and_then(unix_time).unwrap_or(0),
+            muted: false,
         }
     }
 }
@@ -72,6 +76,9 @@ pub struct InboxAccount {
     pub email: String,
     /// All unread mails of the inbox, also those that are not on the list.
     pub unread: usize,
+    /// The short name the user gave the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Keeps addresses out of logs.
@@ -349,11 +356,12 @@ mod tests {
             subject: long(150),
             snippet: long(250),
             time: i64::MIN,
+            muted: true,
         };
         let state = InboxState {
             status: InboxStatus::Ok,
             synced_at: 0,
-            accounts: vec![InboxAccount { email: "a".repeat(320), unread: usize::MAX }; 10],
+            accounts: vec![InboxAccount { email: "a".repeat(320), unread: usize::MAX, label: Some(long(12)) }; 10],
             mails: vec![mail; MAX_SHOWN_MAILS],
             opening: false,
             gmail_open: false,

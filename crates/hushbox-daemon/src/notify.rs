@@ -1,5 +1,10 @@
 use hushbox_update::reason::explain;
 use crate::tray::{TrayCommand, TrayCommandSender};
+use hushbox_core::config::Config;
+use hushbox_core::inbox::is_message_id;
+use hushbox_core::mute::is_muted;
+use hushbox_core::newmail::NewMail;
+use hushbox_core::preview::{new_mail_text, MailPreview, MAX_PREVIEWS};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The `notifications` setting. It covers new mail, sign-in and updates; the
@@ -137,8 +142,34 @@ pub fn register_app_id(data_dir: &std::path::Path) {
     unsafe { RegCloseKey(key) };
 }
 
-/// `title` and `body` are made by `new_mail_text`. A click shows the list window.
-pub fn notify_new_mail(title: &str, body: &str, cmd_tx: TrayCommandSender) -> bool {
+/// What the notification of the new mails of one account says.
+pub struct NewMailNotice {
+    pub title: String,
+    pub body: String,
+    /// What a click does: open the one mail, or show the list.
+    pub click: TrayCommand,
+}
+
+/// None if every one of these mails is from a muted sender. `several`: more
+/// than one account is signed in, so the title names this one.
+pub fn new_mail_notice(config: &Config, account: &str, several: bool, mails: &[NewMail]) -> Option<NewMailNotice> {
+    let loud: Vec<&NewMail> = mails.iter().filter(|m| !is_muted(&config.mute, &m.address)).collect();
+    let click = match loud[..] {
+        [] => return None,
+        [mail] if is_message_id(&mail.id) => {
+            TrayCommand::OpenMail { account: account.to_string(), id: mail.id.clone() }
+        }
+        _ => TrayCommand::Inbox,
+    };
+    let previews: Vec<MailPreview> = loud.iter().take(MAX_PREVIEWS).map(|m| m.preview.clone()).collect();
+    let name = several.then(|| config.label(account).unwrap_or_else(|| account.to_string()));
+    let (title, body) = new_mail_text(config.notification_preview, name.as_deref(), loud.len(), &previews);
+    Some(NewMailNotice { title, body, click })
+}
+
+/// A click sends the command of the notice.
+pub fn notify_new_mail(notice: NewMailNotice, cmd_tx: TrayCommandSender) -> bool {
+    let NewMailNotice { title, body, click } = notice;
     if !enabled() {
         return false;
     }
@@ -147,14 +178,14 @@ pub fn notify_new_mail(title: &str, body: &str, cmd_tx: TrayCommandSender) -> bo
     }
     let mut notification = new_notification();
     notification
-        .summary(title)
-        .body(&body_text(body))
+        .summary(&title)
+        .body(&body_text(&body))
         .action("default", "열기");
     match notification.show() {
         Ok(handle) => {
             on_click(handle, move || {
-                println!("[daemon] notification_click kind=new_mail");
-                let _ = cmd_tx.send(TrayCommand::Inbox);
+                println!("[daemon] notification_click kind=new_mail command={click:?}");
+                let _ = cmd_tx.send(click);
             });
             true
         }
@@ -269,6 +300,11 @@ pub fn notify_update_failed(version: &str, reason: &str, cmd_tx: TrayCommandSend
     }
 }
 
+/// The answer to "no more notifications" that could not be saved.
+pub fn notify_mute_failed() {
+    show_error("알림 끄기를 저장하지 못했습니다. 설정 파일을 확인해 주세요.");
+}
+
 pub fn notify_viewer_error(cmd_tx: TrayCommandSender) {
     let _ = cmd_tx;
     show_error("보기 창을 열지 못했습니다");
@@ -307,11 +343,76 @@ mod tests {
         assert!(!is_click(&R::Closed(CloseReason::Expired)));
     }
 
+    fn mail(id: &str, address: &str, sender: &str) -> NewMail {
+        NewMail { id: id.into(), address: address.into(), preview: MailPreview::new(sender, "제목", "") }
+    }
+
+    fn muting(entries: &[&str]) -> Config {
+        Config { mute: entries.iter().map(|e| e.to_string()).collect(), ..Config::default() }
+    }
+
+    #[test]
+    fn a_click_opens_the_one_new_mail_and_the_list_for_several() {
+        let config = Config::default();
+        let click = |mails: &[NewMail]| new_mail_notice(&config, "me@example.invalid", false, mails).unwrap().click;
+        match click(&[mail("18f0a", "a@b.example", "A")]) {
+            TrayCommand::OpenMail { account, id } => {
+                assert_eq!((account.as_str(), id.as_str()), ("me@example.invalid", "18f0a"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let two = [mail("1", "a@b.example", "A"), mail("2", "c@b.example", "C")];
+        assert!(matches!(click(&two), TrayCommand::Inbox));
+        // Without an id of Gmail there is no page of its own to open.
+        for id in ["", "../x", "xyz"] {
+            assert!(matches!(click(&[mail(id, "a@b.example", "A")]), TrayCommand::Inbox), "{id}");
+        }
+        let command = TrayCommand::OpenMail { account: "me@example.invalid".into(), id: "1".into() };
+        assert_eq!(format!("{command:?}"), "OpenMail");
+    }
+
+    #[test]
+    fn muted_senders_are_left_out_of_the_text_the_count_and_the_click() {
+        let config = muting(&["news@shop.example", "@ads.example"]);
+        let mails = [
+            mail("1", "news@shop.example", "뉴스"),
+            mail("2", "x@ads.example", "광고"),
+            mail("3", "kim@work.example", "김"),
+        ];
+        let notice = new_mail_notice(&config, "me@example.invalid", false, &mails).unwrap();
+        assert_eq!((notice.title.as_str(), notice.body.as_str()), ("김", "제목"));
+        assert!(matches!(notice.click, TrayCommand::OpenMail { ref id, .. } if id == "3"));
+        assert!(new_mail_notice(&config, "me@example.invalid", false, &mails[..2]).is_none());
+        assert!(new_mail_notice(&config, "me@example.invalid", false, &[]).is_none());
+        // Past the previews that are kept, the count still leaves them out.
+        let mut many: Vec<NewMail> = (0..10).map(|i| mail("1", "news@shop.example", &format!("M{i}"))).collect();
+        many.extend((0..5).map(|i| mail("2", "kim@work.example", &format!("K{i}"))));
+        let notice = new_mail_notice(&config, "me@example.invalid", false, &many).unwrap();
+        assert_eq!(notice.title, "새 메일 5건");
+        assert!(notice.body.starts_with("K0: 제목") && notice.body.ends_with("외 2건"), "{}", notice.body);
+    }
+
+    #[test]
+    fn the_title_names_the_account_by_its_label() {
+        let mut config = Config::default();
+        config.labels.insert("me@company.example".into(), "회사".into());
+        let one = [mail("1", "a@b.example", "김")];
+        let title = |account: &str, several| new_mail_notice(&config, account, several, &one).unwrap().title;
+        assert_eq!(title("me@company.example", true), "김 · 회사");
+        assert_eq!(title("me@home.example", true), "김 · me@home.example");
+        assert_eq!(title("me@company.example", false), "김");
+        config.notification_preview = hushbox_core::preview::PreviewMode::Hidden;
+        let hidden = new_mail_notice(&config, "me@company.example", true, &one).unwrap();
+        assert_eq!(hidden.title, "Hushbox");
+        assert!(!hidden.body.contains("회사"));
+    }
+
     #[test]
     fn switch_silences_notifications() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_enabled(false);
-        assert!(!notify_new_mail("a", "b", tx.clone()));
+        let notice = NewMailNotice { title: "a".into(), body: "b".into(), click: TrayCommand::Inbox };
+        assert!(!notify_new_mail(notice, tx.clone()));
         assert!(!notify_test("a", "b"));
         assert!(!notify_need_login("", "Gmail", tx.clone()));
         assert!(!notify_update_available("9.9.9", false, tx));

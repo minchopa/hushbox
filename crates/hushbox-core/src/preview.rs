@@ -143,7 +143,7 @@ pub fn escape_markup(text: &str) -> String {
 }
 
 /// One line without control, layout and invisible characters.
-fn one_line(raw: &str, max: usize) -> String {
+pub(crate) fn one_line(raw: &str, max: usize) -> String {
     let mut out = String::new();
     let mut last = ' ';
     for c in raw.chars().take(INPUT_CHARS) {

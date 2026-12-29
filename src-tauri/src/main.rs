@@ -4,6 +4,7 @@
 mod inbox;
 mod ipc_client;
 mod open_ext;
+mod placement;
 mod settings;
 mod webview_js;
 
@@ -16,6 +17,7 @@ use hushbox_core::navigation::{decide_navigation, NavDecision};
 use hushbox_core::paths::AppPaths;
 use hushbox_core::service::{is_loopback_http_url, resolve_viewer_endpoints};
 use hushbox_core::sign_in::{is_sign_in_request, SignIn, SignInStep, GOOGLE_SIGN_IN_URL};
+use hushbox_core::window_state::{self, Place};
 use ipc_client::IpcClient;
 use std::io::Read;
 use std::path::PathBuf;
@@ -30,6 +32,8 @@ use tauri::{
 
 /// Label of the window that shows Gmail. Every other window holds a draft.
 const MAIN_WINDOW: &str = "main";
+/// Size of the Gmail window the first time.
+const MAIN_SIZE: (i32, i32) = (1280, 900);
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
@@ -57,6 +61,11 @@ struct ViewerCtx {
     draft_windows: AtomicUsize,
     /// Drafts that met a sign-in page. They open again once Gmail is shown.
     waiting_drafts: Mutex<Vec<Url>>,
+    /// `window.toml`, for the size and place of the main window.
+    window_file: PathBuf,
+    /// The size of the main window as GTK counts it, kept up by its events.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    place: Mutex<Option<Place>>,
 }
 
 /// Most draft windows at one time.
@@ -99,6 +108,8 @@ impl ViewerCtx {
             entry_visit: Mutex::new(EntryVisit::default()),
             draft_windows: AtomicUsize::new(0),
             waiting_drafts: Mutex::new(Vec::new()),
+            window_file: PathBuf::new(),
+            place: Mutex::new(None),
         }
     }
 
@@ -445,6 +456,7 @@ fn run_viewer(
         entry_url,
         initial_url,
         feed_url,
+        window_file: paths.window_file(),
         ..ViewerCtx::new(client, mode)
     });
 
@@ -456,20 +468,32 @@ fn run_viewer(
             let profile = profile_for_setup.clone();
             let app_handle = app.handle().clone();
 
+            // The hidden fetch window has no place of its own.
+            let saved = (mode == ViewerMode::View)
+                .then(|| window_state::load(&ctx.window_file).gmail)
+                .flatten();
+            let visible = mode == ViewerMode::View && !hidden;
+            #[cfg(target_os = "linux")]
+            let (width, height) = saved.map_or(MAIN_SIZE, |place| (place.width, place.height));
+            #[cfg(not(target_os = "linux"))]
+            let (width, height) = MAIN_SIZE;
             let mut builder = WebviewWindowBuilder::new(
                 app,
                 MAIN_WINDOW,
                 WebviewUrl::External(Url::parse("about:blank").unwrap()),
             )
             .title("Hushbox")
-            .inner_size(1280.0, 900.0)
-            .visible(mode == ViewerMode::View && !hidden)
+            .inner_size(width.into(), height.into())
+            // Windows shows it once it is where it was.
+            .visible(visible && cfg!(not(windows)))
             .data_directory(profile)
             .initialization_script(include_str!("../inject/gmail.js"))
             .disable_drag_drop_handler();
             #[cfg(target_os = "linux")]
             {
-                builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
+                builder = builder
+                    .user_agent(hushbox_core::service::GNOME_WEB_UA)
+                    .maximized(saved.is_some_and(|place| place.maximized));
             }
             // Ctrl with +, - or the wheel, as in a browser. Linux has its own
             // keys in `install_key_handler`.
@@ -563,7 +587,14 @@ fn run_viewer(
 
             let window = builder.build().map_err(|e| e.to_string())?;
             #[cfg(windows)]
-            set_big_icon(&window);
+            {
+                set_big_icon(&window);
+                restore_place(&window, saved, visible);
+            }
+            #[cfg(target_os = "linux")]
+            if mode == ViewerMode::View {
+                track_size(&window, &ctx, saved);
+            }
             if let Ok(mut slot) = ctx.window.lock() {
                 *slot = Some(window.clone());
             }
@@ -659,16 +690,15 @@ fn install_key_handler(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
                 };
                 let key = key.to_ascii_lowercase();
                 match key.as_str() {
-                    "w" => {
+                    // Ctrl+Q only closes the window too: quitting from here
+                    // would stop the mail check and its notifications. The
+                    // tray menu quits.
+                    "w" | "q" => {
                         if win.label() == MAIN_WINDOW {
                             hide_window(&win, &ctx_keys);
                         } else {
                             let _ = win.close();
                         }
-                        gtk::glib::Propagation::Stop
-                    }
-                    "q" => {
-                        let _ = ctx_keys.client.send(&IpcMessage::QuitRequest);
                         gtk::glib::Propagation::Stop
                     }
                     "r" => {
@@ -748,7 +778,58 @@ fn report_window_state(ctx: &ViewerCtx, hidden: bool) {
     let _ = ctx.client.send(&msg);
 }
 
+/// Puts the Gmail window where it was, then shows it if it is to be seen.
+#[cfg(windows)]
+fn restore_place(window: &WebviewWindow, saved: Option<Place>, visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    if let (Some(place), Ok(hwnd)) = (saved, window.hwnd()) {
+        // Still hidden: a maximized window stays so until it is shown.
+        if placement::apply(hwnd.0, place, SW_HIDE) && place.maximized {
+            let _ = window.maximize();
+        }
+    }
+    if visible {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Follows the size of the Gmail window. GTK's own count of it is the one a
+/// window can be opened with again.
+#[cfg(target_os = "linux")]
+fn track_size(window: &WebviewWindow, ctx: &Arc<ViewerCtx>, saved: Option<Place>) {
+    use gtk::prelude::*;
+    let Ok(window) = window.gtk_window() else { return };
+    let (width, height) = MAIN_SIZE;
+    *lock(&ctx.place) = Some(saved.unwrap_or(Place { width, height, ..Place::default() }));
+    let ctx = ctx.clone();
+    window.connect_size_allocate(move |window, _| {
+        let mut place = lock(&ctx.place);
+        let Some(place) = place.as_mut() else { return };
+        place.maximized = window.is_maximized();
+        // A maximized window keeps the size it goes back to.
+        if !place.maximized {
+            (place.width, place.height) = window.size();
+        }
+    });
+}
+
+/// Saves the size and, on Windows, the place of the main window.
+fn keep_place(window: &WebviewWindow, ctx: &ViewerCtx) {
+    if ctx.mode != ViewerMode::View || window.label() != MAIN_WINDOW {
+        return;
+    }
+    #[cfg(windows)]
+    let place = window.hwnd().ok().and_then(|hwnd| placement::read(hwnd.0));
+    #[cfg(not(windows))]
+    let place = *lock(&ctx.place);
+    if let Some(place) = place {
+        placement::keep(&ctx.window_file, |state| state.gmail = Some(place));
+    }
+}
+
 fn hide_window(window: &WebviewWindow, ctx: &Arc<ViewerCtx>) {
+    keep_place(window, ctx);
     let _ = window.hide();
     // With a draft open, `watch_window` finds out what is still on screen.
     if ctx.draft_windows.load(Ordering::SeqCst) == 0 {
@@ -1231,6 +1312,9 @@ fn handle_daemon_message(ctx: &Arc<ViewerCtx>, msg: IpcMessage) {
                 });
                 let _ = rx.recv_timeout(Duration::from_secs(2));
             }
+            if let Some(window) = ctx.window() {
+                keep_place(&window, ctx);
+            }
             let _ = ctx.client.send(&IpcMessage::Exiting {
                 reason: "shutdown".into(),
             });
@@ -1248,6 +1332,7 @@ fn on_daemon_closed(ctx: &Arc<ViewerCtx>) {
         return;
     }
     if let Some(window) = ctx.window() {
+        keep_place(&window, ctx);
         let _ = window.destroy();
         let app = window.app_handle().clone();
         app.exit(0);

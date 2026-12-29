@@ -2,8 +2,7 @@ use hushbox_core::config::wait_secs;
 use hushbox_core::atom::{parse_atom, AtomFeed};
 use hushbox_core::inbox::{InboxMail, MAX_ACCOUNT_MAILS};
 use hushbox_update::proxy::SystemProxies;
-use hushbox_core::preview::MailPreview;
-use hushbox_core::newmail::{NewMailTracker, Notification as MailNotification};
+use hushbox_core::newmail::{NewMail, NewMailTracker, Notification as MailNotification};
 use hushbox_core::feed::{classify_feed_body, FeedClassification};
 use hushbox_core::ipc::FeedResult;
 use hushbox_core::service::{GNOME_WEB_UA, MAX_ACCOUNTS};
@@ -47,7 +46,7 @@ impl PollState {
 pub enum PollAction {
     None,
     Baseline { count: usize },
-    NewMail { count: usize, mails: Vec<MailPreview> },
+    NewMail { mails: Vec<NewMail> },
     NeedLogin,
     RequestFallback,
     Offline,
@@ -86,7 +85,7 @@ impl MailAccount {
         match self.tracker.observe(&feed.entries) {
             MailNotification::Baseline { count } => PollAction::Baseline { count },
             MailNotification::None => PollAction::None,
-            MailNotification::New { count, mails } => PollAction::NewMail { count, mails },
+            MailNotification::New { mails } => PollAction::NewMail { mails },
         }
     }
 }
@@ -589,7 +588,8 @@ mod tests {
     }
 
     fn new_mail(id: u32) -> PollAction {
-        PollAction::NewMail { count: 1, mails: vec![MailPreview::new("", &format!("M{id}"), "")] }
+        let preview = hushbox_core::preview::MailPreview::new("", &format!("M{id}"), "");
+        PollAction::NewMail { mails: vec![NewMail { id: String::new(), address: String::new(), preview }] }
     }
 
     const A: &str = "a@example.invalid";

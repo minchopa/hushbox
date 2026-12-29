@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 
 pub type TrayCommandSender = tokio::sync::mpsc::UnboundedSender<TrayCommand>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum TrayCommand {
     /// Shows the list window.
     Inbox,
+    /// Opens this mail: a click on the notification of one new mail.
+    OpenMail { account: String, id: String },
     /// Opens the account with this email (its /mail/u/N/ in the one
     /// viewer). An empty or unknown email opens Gmail as it is.
     Open(String),
@@ -21,6 +23,23 @@ pub enum TrayCommand {
     /// Opens the settings window.
     Settings,
     Quit,
+}
+
+/// Account addresses are never written out.
+impl std::fmt::Debug for TrayCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Inbox => "Inbox",
+            Self::OpenMail { .. } => "OpenMail",
+            Self::Open(_) => "Open",
+            Self::CheckNow => "CheckNow",
+            Self::UpdateApply => "UpdateApply",
+            Self::UpdateOpenPage => "UpdateOpenPage",
+            Self::ReleasePage => "ReleasePage",
+            Self::Settings => "Settings",
+            Self::Quit => "Quit",
+        })
+    }
 }
 
 /// Label of the item that shows the list window.
@@ -235,6 +254,7 @@ impl TrayHandle {
 #[cfg(windows)]
 pub struct TrayHandle {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -251,8 +271,9 @@ impl TrayHandle {
             windows::run_tray_thread(state, cmd_tx, stop_clone, ready_tx)
         });
         match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(thread_id)) => Ok(Self {
                 stop,
+                thread_id,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -268,7 +289,9 @@ impl TrayHandle {
         }
     }
 
-    pub async fn refresh(&self) {}
+    pub async fn refresh(&self) {
+        windows::wake(self.thread_id);
+    }
 
     /// Dropping the handle stops the tray thread and waits for it.
     pub async fn close(self) {}
@@ -278,7 +301,8 @@ impl TrayHandle {
 impl Drop for TrayHandle {
     fn drop(&mut self) {
         self.stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        windows::wake(self.thread_id);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

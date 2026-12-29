@@ -21,7 +21,7 @@ use hushbox_core::inbox::message_url;
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
-use hushbox_core::preview::{new_mail_text, reply_subject};
+use hushbox_core::preview::reply_subject;
 use hushbox_core::settings::MAX_GRACE_SECS;
 use hushbox_update::proxy::SystemProxies;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
@@ -43,6 +43,21 @@ const QUEUED_OPEN_SECS: u64 = 30;
 const MAX_WAITING_DRAFTS: usize = 10;
 /// How long a poll waits for the proxy setting of Windows.
 const PROXY_WAIT: Duration = Duration::from_secs(5);
+/// Longest sleep of the main loop. Nothing should depend on it: it catches a
+/// clock that moved while the machine was asleep.
+const MAX_IDLE: Duration = Duration::from_secs(60);
+/// Wait before another look at something that is overdue.
+const RETRY: Duration = Duration::from_millis(200);
+
+/// When the main loop has to look again if no event comes: the earliest of
+/// `due`, soon if that has passed, and after `MAX_IDLE` at the latest.
+fn wake_at(now: Instant, due: impl IntoIterator<Item = Option<Instant>>) -> Instant {
+    match due.into_iter().flatten().min() {
+        Some(earliest) if earliest <= now => now + RETRY,
+        Some(earliest) => earliest.min(now + MAX_IDLE),
+        None => now + MAX_IDLE,
+    }
+}
 
 #[derive(Debug, Default)]
 struct Args {
@@ -648,12 +663,13 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = term_tx.send(()).await;
     });
 
-    let tick_ms = 200;
+    // No fixed beat: the loop sleeps until the next time limit or the next
+    // event, and `tick` then does what is due.
     loop {
+        let wake = daemon.next_wake(Instant::now());
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {
-                daemon.tick().await;
-            }
+            _ = tokio::time::sleep_until(wake) => {}
+            _ = daemon.window_exit() => {}
             Some(cmd) = cmd_rx.recv() => {
                 daemon.handle_tray(cmd).await;
             }
@@ -670,6 +686,7 @@ async fn run(args: Args) -> Result<(), String> {
         if daemon.quitting {
             break;
         }
+        daemon.tick().await;
     }
 
     if let Some(successor) = daemon.successor.take() {
@@ -688,6 +705,45 @@ async fn run(args: Args) -> Result<(), String> {
 impl Daemon {
     fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    /// The next time `tick` has something to do without an event.
+    fn next_wake(&self, now: Instant) -> Instant {
+        let slot = match self.slot {
+            SlotState::Spawning { .. } => self.spawn_deadline,
+            SlotState::Fetching { .. } => self.fetch_deadline,
+            SlotState::Grace { .. } => self.grace_deadline,
+            SlotState::Stopping { .. } => self.shutdown_deadline,
+            SlotState::Idle | SlotState::Visible { .. } => None,
+        };
+        let poll = (self.session.state != PollState::NeedLogin && self.may_poll())
+            .then(|| Instant::from_std(self.session.next_poll));
+        let queued = self.queued_open.as_ref().map(|(_, until)| *until);
+        let windows = [self.settings_deadline(), self.inbox_deadline()];
+        wake_at(now, [slot, poll, queued, self.updater.next_wake(now)].into_iter().chain(windows))
+    }
+
+    /// A starting window waits only a few seconds for its HelloAck; a poll on
+    /// a slow network would hold up the loop for longer.
+    fn may_poll(&self) -> bool {
+        !matches!(self.slot, SlotState::Spawning { .. }) && !self.settings_starting() && !self.inbox_starting()
+    }
+
+    /// Resolves when a window process has ended; `tick` then deals with it.
+    async fn window_exit(&mut self) {
+        async fn exit(child: Option<&mut tokio::process::Child>) {
+            if let Some(child) = child {
+                if child.wait().await.is_ok() {
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+        tokio::select! {
+            _ = exit(self.viewer.as_mut().map(|v| &mut v.child)) => {}
+            _ = exit(self.settings.as_mut().map(|w| w.child())) => {}
+            _ = exit(self.inbox.as_mut().map(|w| w.child())) => {}
+        }
     }
 
     /// Opens the account with this email at its /mail/u/N/ in the one
@@ -808,6 +864,22 @@ impl Daemon {
     async fn send_drafts(&mut self) {
         for url in std::mem::take(&mut self.drafts) {
             self.send_to_viewer(IpcMessage::Compose { url }).await;
+        }
+    }
+
+    /// The mail of a clicked notification. If its account is signed out by
+    /// now, the list instead, so that a click always shows something.
+    async fn open_notified(&mut self, account: &str, id: String) {
+        let openable = match self.session.resolve_open_index(account) {
+            Ok(_) => true,
+            // Waits for the next poll to confirm the account.
+            Err(poller::OpenDenied::Unverified) => self.session.state != PollState::NeedLogin,
+            Err(_) => false,
+        };
+        if openable {
+            self.open_mail(account, Some(id)).await;
+        } else {
+            self.open_inbox().await;
         }
     }
 
@@ -1103,9 +1175,7 @@ impl Daemon {
             self.dispatch_slot_event(SlotEvent::ShutdownDeadline).await;
         }
 
-        // A starting viewer waits only a few seconds for its HelloAck; a poll on
-        // a slow network would hold up this loop for longer.
-        if !matches!(self.slot, SlotState::Spawning { .. }) && !self.settings_starting() && !self.inbox_starting() {
+        if self.may_poll() {
             self.poll_session().await;
         }
         self.resume_queued_open().await;
@@ -1241,12 +1311,11 @@ impl Daemon {
                 println!("[daemon] account=u/{index} baseline_entries={count}");
                 self.mark_dirty();
             }
-            PollAction::NewMail { count, mails } => {
-                let account = (self.session.accounts.len() > 1).then_some(email.as_str());
-                let (title, body) =
-                    new_mail_text(self.config.notification_preview, account, count, &mails);
-                let notified = notify::notify_new_mail(&title, &body, self.cmd_tx.clone());
-                println!("[daemon] account=u/{index} new_mail={count} notified={notified}");
+            PollAction::NewMail { mails } => {
+                let several = self.session.accounts.len() > 1;
+                let notified = notify::new_mail_notice(&self.config, &email, several, &mails)
+                    .is_some_and(|notice| notify::notify_new_mail(notice, self.cmd_tx.clone()));
+                println!("[daemon] account=u/{index} new_mail={} notified={notified}", mails.len());
                 self.mark_dirty();
             }
             PollAction::None => {
@@ -1410,10 +1479,6 @@ impl Daemon {
                     IpcMessage::Exiting { reason } => {
                         println!("[daemon] viewer_exiting account={account_id} reason={reason}");
                     }
-                    IpcMessage::QuitRequest => {
-                        println!("[daemon] viewer_quit_request account={account_id}");
-                        self.request_quit().await;
-                    }
                     _ => {}
                 }
             }
@@ -1509,6 +1574,7 @@ impl Daemon {
                 self.request_quit().await;
             }
             TrayCommand::Inbox => self.open_inbox().await,
+            TrayCommand::OpenMail { account, id } => self.open_notified(&account, id).await,
             TrayCommand::Open(email) => {
                 self.open_account(&email).await;
             }
@@ -1590,6 +1656,18 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loop_sleeps_until_the_earliest_time_limit() {
+        let now = Instant::now();
+        let after = |secs| Some(now + Duration::from_secs(secs));
+        assert_eq!(wake_at(now, [None, None]), now + MAX_IDLE);
+        assert_eq!(wake_at(now, [after(30), None, after(5)]), now + Duration::from_secs(5));
+        assert_eq!(wake_at(now, [after(3600)]), now + MAX_IDLE);
+        // Overdue: soon, but never in a tight loop.
+        assert_eq!(wake_at(now, [after(5), Some(now)]), now + RETRY);
+        assert_eq!(wake_at(now, [now.checked_sub(Duration::from_secs(1))]), now + RETRY);
+    }
 
     fn parse(line: &str) -> Result<Command, String> {
         parse_args(line.split_whitespace().map(String::from))

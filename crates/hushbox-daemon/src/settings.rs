@@ -35,13 +35,20 @@ enum Phase {
 }
 
 impl Phase {
+    /// When the time limit of this phase ends.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Starting { since } => Some(*since + Duration::from_millis(slot::SPAWN_TIMEOUT_MS)),
+            Self::Stopping { since, .. } => Some(*since + STOP_WAIT),
+            Self::Open => None,
+        }
+    }
+
     fn due(&self, now: Instant) -> Due {
         match self {
-            Self::Starting { since } if now >= *since + Duration::from_millis(slot::SPAWN_TIMEOUT_MS) => {
-                Due::StartFailed
-            }
-            Self::Stopping { since, .. } if now >= *since + STOP_WAIT => Due::Kill,
-            _ => Due::Nothing,
+            _ if self.deadline().is_none_or(|limit| now < limit) => Due::Nothing,
+            Self::Starting { .. } => Due::StartFailed,
+            _ => Due::Kill,
         }
     }
 }
@@ -57,6 +64,10 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
+    pub fn child(&mut self) -> &mut tokio::process::Child {
+        &mut self.proc.child
+    }
+
     async fn send(&self, msg: IpcMessage) {
         if let Some(tx) = &self.proc.out_tx {
             let _ = tx.send(msg).await;
@@ -109,6 +120,11 @@ impl Daemon {
         matches!(&self.settings, Some(SettingsWindow { phase: Phase::Starting { .. }, .. }))
     }
 
+    /// When the window process has to be looked at without an event.
+    pub fn settings_deadline(&self) -> Option<Instant> {
+        self.settings.as_ref()?.phase.deadline()
+    }
+
     pub fn is_settings_conn(&self, conn_id: u64) -> bool {
         self.settings.as_ref().is_some_and(|w| w.proc.conn_id == Some(conn_id))
     }
@@ -143,8 +159,10 @@ impl Daemon {
         match msg {
             IpcMessage::SettingsLoad => {}
             IpcMessage::SettingsChange { change } => {
+                // Its Debug form names the setting, never a sender.
+                let name = format!("{change:?}");
                 error = self.change_setting(change).await.err();
-                println!("[daemon] setting_changed {change:?} saved={}", error.is_none());
+                println!("[daemon] setting_changed {name} saved={}", error.is_none());
             }
             // Two messages on purpose: a check can never turn into an install.
             IpcMessage::SettingsCheckUpdate => self.updater.check_now(),
@@ -179,13 +197,17 @@ impl Daemon {
     }
 
     /// Saves first, so a value that is in effect is also on disk.
-    async fn change_setting(&mut self, change: SettingChange) -> Result<(), String> {
+    pub(crate) async fn change_setting(&mut self, change: SettingChange) -> Result<(), String> {
         change.validate()?;
         if let SettingChange::Autostart(on) = change {
             return self.autostart().set(on);
         }
-        Config::change_file(&self.paths.config_file, change)?;
-        self.config.apply(change);
+        let saved = Config::change_file(&self.paths.config_file, &change)?;
+        self.config.apply(&change);
+        // Lists edited by hand since the start are taken over, so the
+        // settings screen shows what the file holds.
+        self.config.mute = saved.mute;
+        self.config.labels = saved.labels;
         match change {
             SettingChange::UpdateCheck(on) => self.set_update_check(on).await,
             SettingChange::Notifications(on) => notify::set_enabled(on),
@@ -197,7 +219,10 @@ impl Daemon {
                 self.sync_deadlines(Instant::now());
             }
             // Read when the next notification is made.
-            SettingChange::NotificationPreview(_) | SettingChange::Autostart(_) => {}
+            SettingChange::NotificationPreview(_)
+            | SettingChange::Autostart(_)
+            | SettingChange::Mute(_)
+            | SettingChange::Unmute(_) => {}
         }
         self.mark_dirty();
         Ok(())
@@ -211,6 +236,7 @@ impl Daemon {
             notification_preview: self.config.notification_preview,
             grace_secs: self.config.grace_secs,
             autostart: window.autostart,
+            mute: self.config.mute.clone(),
             update: self.updater.view(),
             error: window.error.clone(),
             test_sent: window.test_sent,
@@ -296,6 +322,14 @@ mod tests {
     #[test]
     fn open_window_is_never_retired() {
         assert_eq!(Phase::Open.due(after(10 * 24 * 3600)), Due::Nothing);
+    }
+
+    #[test]
+    fn only_a_start_or_a_stop_wakes_the_daemon() {
+        let since = Instant::now();
+        assert_eq!(Phase::Open.deadline(), None);
+        assert!(Phase::Starting { since }.deadline().is_some_and(|d| d > since));
+        assert_eq!(Phase::Stopping { since, reopen: false }.deadline(), Some(since + STOP_WAIT));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What the list window shows, without any toolkit: the account and the words
 //! the list is narrowed to, the selected mail, and the marks on new mail.
 
-use hushbox_core::inbox::{arrived, empty_text, InboxMail, InboxState};
+use hushbox_core::inbox::{arrived, empty_text, InboxAccount, InboxMail, InboxState};
+use hushbox_core::mute::domain_of;
 
 /// Which parts fit into a window. Sizes are for a screen at 100 %.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,15 +15,23 @@ pub struct Panes {
 }
 
 const SIDEBAR: i32 = 216;
+/// The least room a drag of the split leaves for the list and the preview.
+pub const LIST_MIN: i32 = 300;
+pub const PREVIEW_MIN: i32 = 340;
 
 impl Panes {
-    pub fn new(width: i32) -> Self {
+    /// `wanted`: the width the user gave the list, if they moved the split.
+    pub fn new(width: i32, wanted: Option<i32>) -> Self {
         let sidebar = if width >= 700 { SIDEBAR } else { 0 };
         let rest = (width - sidebar).max(0);
         if width < 960 {
             return Self { sidebar, list: rest, preview: 0 };
         }
-        let list = (rest * 2 / 5).clamp(340, 420);
+        let list = match wanted {
+            // Kept as asked, and narrowed only while the window is too small.
+            Some(wanted) => wanted.clamp(LIST_MIN, (rest - PREVIEW_MIN).max(LIST_MIN)),
+            None => (rest * 2 / 5).clamp(340, 420),
+        };
         Self { sidebar, list, preview: rest - list }
     }
 }
@@ -147,11 +156,12 @@ impl Model {
     fn narrow(&mut self) {
         let place = self.selected_index().unwrap_or(0);
         let mails = self.state.iter().flat_map(|state| &state.mails);
-        self.shown = mails
+        let shown = mails
             .filter(|mail| self.account.as_ref().is_none_or(|account| mail.account == *account))
-            .filter(|mail| matches(mail, &self.query))
+            .filter(|mail| matches(mail, self.label(&mail.account), &self.query))
             .cloned()
             .collect();
+        self.shown = shown;
         // The same mail stays selected. If it is gone, the next one is.
         if self.selected_index().is_none() {
             self.select(place.min(self.shown.len().saturating_sub(1)));
@@ -160,6 +170,37 @@ impl Model {
 
     pub fn state(&self) -> Option<&InboxState> {
         self.state.as_ref()
+    }
+
+    pub fn accounts(&self) -> &[InboxAccount] {
+        self.state.as_ref().map_or(&[], |state| &state.accounts)
+    }
+
+    /// The short name the user gave the account with this address.
+    pub fn label(&self, email: &str) -> Option<&str> {
+        self.accounts().iter().find(|a| a.email == email)?.label.as_deref()
+    }
+
+    /// The account as a title names it: its short name, else its address.
+    pub fn title_of<'a>(&'a self, email: &'a str) -> &'a str {
+        self.label(email).unwrap_or(email)
+    }
+
+    /// Which account a row of the list is from: only where it is not clear
+    /// already, and the user has named the accounts.
+    pub fn row_tag(&self, mail: &InboxMail) -> Option<&str> {
+        let mixed = self.account.is_none() && self.accounts().len() > 1;
+        self.label(&mail.account).filter(|_| mixed)
+    }
+
+    /// The line of the preview that names the account.
+    pub fn account_line(&self, mail: &InboxMail) -> String {
+        let name = match self.label(&mail.account) {
+            Some(label) => format!("{label} ({})", mail.account),
+            None => mail.account.clone(),
+        };
+        let muted = if mail.muted { "  ·  이 발신자 알림 꺼짐" } else { "" };
+        format!("받은 계정  {name}{muted}")
     }
 
     pub fn account(&self) -> Option<&str> {
@@ -232,20 +273,44 @@ impl Model {
     }
 }
 
-/// Whether every word of `query`, which is in lower case, is somewhere in the mail.
-fn matches(mail: &InboxMail, query: &str) -> bool {
-    let text = [&mail.sender, &mail.address, &mail.subject, &mail.snippet, &mail.account]
-        .map(|part| part.to_lowercase())
-        .join("\n");
-    query.split_whitespace().all(|word| text.contains(word))
+/// Whether every word of `query`, which is in lower case, is somewhere in the
+/// mail. `from:` looks only at the sender, `account:` only at the address and
+/// the short name (`label`) of the account.
+fn matches(mail: &InboxMail, label: Option<&str>, query: &str) -> bool {
+    let label = label.unwrap_or_default();
+    let holds = |parts: &[&str], wanted: &str| parts.iter().any(|part| part.to_lowercase().contains(wanted));
+    query.split_whitespace().all(|word| match word.split_once(':') {
+        Some(("from", wanted)) => holds(&[&mail.sender, &mail.address], wanted),
+        Some(("account", wanted)) => holds(&[&mail.account, label], wanted),
+        _ => holds(&[&mail.sender, &mail.address, &mail.subject, &mail.snippet, &mail.account, label], word),
+    })
 }
 
-/// The part of an address that tells the accounts apart in little room.
-pub fn short_name<'a>(email: &'a str, all: &[(String, usize)]) -> &'a str {
+/// How the sidebar names an account in little room: its short name if the
+/// user gave it one, else the part of the address that tells it apart.
+pub fn account_name<'a>(account: &'a InboxAccount, all: &[InboxAccount]) -> &'a str {
+    if let Some(label) = &account.label {
+        return label;
+    }
     let name = |email: &'a str| email.split_once('@').map_or(email, |(name, _)| name);
-    let short = name(email);
-    let same = all.iter().filter(|(other, _)| other.split_once('@').is_some_and(|(name, _)| name == short)).count();
-    if same > 1 { email } else { short }
+    let short = name(&account.email);
+    let same = all.iter().filter(|other| other.email.split_once('@').is_some_and(|(name, _)| name == short)).count();
+    if same > 1 { &account.email } else { short }
+}
+
+/// What the menu of a mail offers about notifications: the text of each item
+/// and, if it can be chosen, whether it is for the whole domain.
+pub fn mute_menu(mail: &InboxMail) -> Vec<(String, Option<bool>)> {
+    if mail.muted {
+        return vec![("알림을 끈 발신자 (설정에서 다시 켜기)".into(), None)];
+    }
+    // The daemon finds the address by the id of the mail.
+    let known = !mail.id.is_empty() && !mail.address.is_empty();
+    let mut items = vec![("이 발신자 알림 끄기".to_string(), known.then_some(false))];
+    if let Some(domain) = domain_of(&mail.address).filter(|_| known) {
+        items.push((format!("{domain} 전체 알림 끄기"), Some(true)));
+    }
+    items
 }
 
 /// The number of unread mails as a badge shows it; None for no badge.
@@ -271,11 +336,12 @@ mod tests {
             subject: subject.into(),
             snippet: "본문".into(),
             time: 10_000,
+            muted: false,
         }
     }
 
     fn state(mails: Vec<InboxMail>) -> InboxState {
-        let account = |email: &str, unread| InboxAccount { email: email.into(), unread };
+        let account = |email: &str, unread| InboxAccount { email: email.into(), unread, label: None };
         InboxState {
             status: InboxStatus::Ok,
             synced_at: 10_000,
@@ -299,13 +365,22 @@ mod tests {
     #[test]
     fn panes_fill_the_window() {
         for width in 0..3000 {
-            let p = Panes::new(width);
+            let p = Panes::new(width, None);
             assert_eq!(p.sidebar + p.list + p.preview, width);
             assert!(p.preview == 0 || p.preview >= 400 && p.sidebar > 0, "{width} {p:?}");
+            for wanted in [i32::MIN, -1, 0, 350, 600, 5000, i32::MAX] {
+                let p = Panes::new(width, Some(wanted));
+                assert_eq!(p.sidebar + p.list + p.preview, width);
+                assert!(p.preview == 0 || p.preview >= PREVIEW_MIN && p.list >= LIST_MIN, "{width} {wanted} {p:?}");
+            }
         }
-        assert_eq!(Panes::new(500), Panes { sidebar: 0, list: 500, preview: 0 });
-        assert_eq!(Panes::new(800).preview, 0);
-        assert_eq!(Panes::new(1180).list, 385);
+        assert_eq!(Panes::new(500, None), Panes { sidebar: 0, list: 500, preview: 0 });
+        assert_eq!(Panes::new(800, Some(400)).preview, 0);
+        assert_eq!(Panes::new(1180, None).list, 385);
+        assert_eq!(Panes::new(1180, Some(500)).list, 500);
+        // A narrower window makes it give way; the wish itself is kept.
+        assert_eq!(Panes::new(980, Some(600)).list, 980 - 216 - PREVIEW_MIN);
+        assert_eq!(Panes::new(1600, Some(600)).list, 600);
     }
 
     #[test]
@@ -375,12 +450,86 @@ mod tests {
         assert!(m.seen() && !m.seen() && !m.is_fresh(&m.mails()[0]));
     }
 
+    fn named(email: &str, label: Option<&str>) -> InboxAccount {
+        InboxAccount { email: email.into(), unread: 1, label: label.map(String::from) }
+    }
+
     #[test]
     fn accounts_have_short_names_that_differ() {
-        let all = ["kim@a.example", "kim@b.example", "lee@a.example"].map(|a| (a.to_string(), 0));
-        assert_eq!(short_name("kim@a.example", &all), "kim@a.example");
-        assert_eq!(short_name("lee@a.example", &all), "lee");
-        assert_eq!(short_name("odd", &all), "odd");
+        let all = ["kim@a.example", "kim@b.example", "lee@a.example", "odd"].map(|a| named(a, None));
+        let names: Vec<_> = all.iter().map(|a| account_name(a, &all)).collect();
+        assert_eq!(names, ["kim@a.example", "kim@b.example", "lee", "odd"]);
+        assert_eq!(account_name(&named("kim@a.example", Some("회사")), &all), "회사");
+    }
+
+    fn labelled() -> Model {
+        let mut model = Model::default();
+        let mut state = state(vec![mail("kim@work.example", "1", "견적"), mail("me@home.example", "2", "Invoice")]);
+        state.accounts = vec![named("kim@work.example", Some("회사")), named("me@home.example", Some("Home"))];
+        state.mails[1].sender = "Shop".into();
+        state.mails[1].address = "news@shop.example".into();
+        model.update(state);
+        model
+    }
+
+    #[test]
+    fn from_and_account_narrow_the_search_to_one_field() {
+        let mut m = labelled();
+        for (query, found) in [
+            ("from:haneul", vec!["1"]),
+            ("FROM:shop.example", vec!["2"]),
+            ("from:news", vec!["2"]),
+            // Only the sender, not the subject or the account.
+            ("from:invoice", vec![]),
+            ("from:work", vec![]),
+            ("account:회사", vec!["1"]),
+            ("account:home", vec!["2"]),
+            ("account:work.example", vec!["1"]),
+            ("account:shop", vec![]),
+            ("account:회사 from:kim 견적", vec!["1"]),
+            ("account:회사 from:shop", vec![]),
+            // Still being typed.
+            ("from:", vec!["1", "2"]),
+            // A label is found by a plain word too, and other colons are words.
+            ("회사", vec!["1"]),
+            ("to:kim", vec![]),
+        ] {
+            m.set_query(query);
+            assert_eq!(ids(&m), found, "{query}");
+        }
+    }
+
+    #[test]
+    fn labels_show_where_the_account_is_not_clear() {
+        let mut m = labelled();
+        let first = m.mails()[0].clone();
+        assert_eq!(m.row_tag(&first), Some("회사"));
+        assert_eq!(m.account_line(&first), "받은 계정  회사 (kim@work.example)");
+        m.set_account(Some("kim@work.example".into()));
+        assert_eq!(m.row_tag(&first), None);
+        assert_eq!(m.title_of("kim@work.example"), "회사");
+        assert_eq!(model().row_tag(&mail("a", "1", "")), None);
+        assert_eq!(model().account_line(&mail("a", "1", "")), "받은 계정  a");
+    }
+
+    #[test]
+    fn the_menu_of_a_mail_mutes_its_sender_or_domain() {
+        let texts = |mail: &InboxMail| mute_menu(mail);
+        let mut m = mail("a", "1", "");
+        assert_eq!(
+            texts(&m),
+            [("이 발신자 알림 끄기".to_string(), Some(false)), ("@example.invalid 전체 알림 끄기".to_string(), Some(true))]
+        );
+        m.muted = true;
+        assert_eq!(texts(&m).len(), 1);
+        assert_eq!(texts(&m)[0].1, None);
+        assert!(labelled().account_line(&m).ends_with("알림 꺼짐"));
+        // Nothing to name the sender by.
+        for (id, address) in [("", "kim@example.invalid"), ("1", "")] {
+            let mut m = mail("a", id, "");
+            m.address = address.into();
+            assert_eq!(texts(&m), [("이 발신자 알림 끄기".to_string(), None)]);
+        }
     }
 
     #[test]

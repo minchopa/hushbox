@@ -1,5 +1,5 @@
 use super::icon::Icon;
-use super::model::{short_name, Panes, shortcut, Key, Shortcut};
+use super::model::{account_name, mute_menu, Panes, shortcut, Key, Shortcut};
 use super::*;
 use crate::ipc_client::IpcClient;
 use gtk::gdk::ModifierType;
@@ -7,9 +7,11 @@ use gtk::glib::{self, Propagation};
 use gtk::pango::{EllipsizeMode, WrapMode};
 use gtk::prelude::*;
 use gtk::{cairo, Orientation};
-use hushbox_core::inbox::{InboxMail, LocalTime};
+use hushbox_core::inbox::{InboxAccount, InboxMail, LocalTime};
 use hushbox_core::ipc::IpcMessage;
+use hushbox_core::window_state::{self, Place, WindowState};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +30,7 @@ const CSS: &str = "
 .hushbox .small { font-size: 86%; }
 .hushbox .strong { font-weight: 600; }
 .hushbox .line { background: @hbx_line; min-width: 1px; min-height: 1px; }
+.hushbox .split { background: transparent; }
 .hushbox label selection { background: @hbx_tint; color: @hbx_ink; }
 
 .hushbox .panel { background: @hbx_panel; border: 1px solid @hbx_line; border-radius: 12px; }
@@ -171,7 +174,8 @@ struct Ui {
     empty_help: gtk::Label,
 
     preview: gtk::Box,
-    preview_line: gtk::Box,
+    /// The line between list and preview; it can be dragged.
+    split: gtk::EventBox,
     mail: gtk::Box,
     subject: gtk::Label,
     sender: gtk::Label,
@@ -182,9 +186,23 @@ struct Ui {
     part: gtk::Label,
 
     /// What the rows on screen were made of, and the day of their times.
-    rows: RefCell<(Vec<(InboxMail, bool)>, Option<u32>)>,
-    accounts: RefCell<Vec<(String, usize)>>,
+    rows: RefCell<(Vec<Row>, Option<u32>)>,
+    accounts: RefCell<Vec<InboxAccount>>,
+    /// The menu of a mail, kept while it is open.
+    menu: RefCell<Option<gtk::Menu>>,
+
+    /// Where size and split are kept, and what they are now.
+    layout_file: PathBuf,
+    size: Cell<Place>,
+    list_width: Cell<Option<i32>>,
+    /// Width of everything below the title bar.
+    width: Cell<i32>,
+    /// While the split is dragged: the pointer minus the width of the list.
+    drag: Cell<Option<f64>>,
 }
+
+/// A mail, whether it is new, and the account it is marked with.
+type Row = (InboxMail, bool, Option<String>);
 
 thread_local! {
     /// Set once on the main thread; the reader thread only posts to it.
@@ -201,7 +219,7 @@ fn on_ui(act: impl FnOnce(&Ui) + Send + 'static) {
     glib::idle_add_once(move || with_ui(act));
 }
 
-pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
+pub fn run(client: Arc<IpcClient>, layout_file: PathBuf) -> Result<(), String> {
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("Hushbox");
     gtk::init().map_err(|e| format!("gtk: {e}"))?;
@@ -216,10 +234,14 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
     if let Some(screen) = gtk::gdk::Screen::default() {
         gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
-    let ui = Rc::new(build(&client));
+    let saved = window_state::load(&layout_file);
+    let ui = Rc::new(build(&client, layout_file, &saved));
     UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
     ui.render();
-    ui.arrange(Panes::new(SIZE.0));
+    ui.arrange(Panes::new(ui.size.get().width, saved.inbox_list_width));
+    if ui.size.get().maximized {
+        ui.window.maximize();
+    }
     ui.window.show();
     ui.list.grab_focus();
     client.start_reader(
@@ -235,6 +257,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         || on_ui(|_| gtk::main_quit()),
     )?;
     gtk::main();
+    ui.save_layout();
     Ok(())
 }
 
@@ -349,9 +372,20 @@ fn send(msg: IpcMessage) -> impl Fn(&Ui) {
     move |ui| ui.send(msg.clone())
 }
 
-fn build(client: &Arc<IpcClient>) -> Ui {
+fn build(client: &Arc<IpcClient>, layout_file: PathBuf, saved: &WindowState) -> Ui {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_default_size(SIZE.0, SIZE.1);
+    // The size only: where a window goes is the desktop's choice here.
+    let mut size = Place { width: SIZE.0, height: SIZE.1, ..Place::default() };
+    if let Some(place) = saved.inbox {
+        size = Place {
+            width: place.width.max(MIN_SIZE.0),
+            height: place.height.max(MIN_SIZE.1),
+            x: None,
+            y: None,
+            ..place
+        };
+    }
+    window.set_default_size(size.width, size.height);
     window.style_context().add_class("hushbox");
     window.set_icon_name(Some(APP_ID));
     let header = gtk::HeaderBar::new();
@@ -376,7 +410,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         let Some(index) = row.map(|row| row.index()) else { return };
         with_ui(|ui| {
             if !ui.busy.get() {
-                let account = ui.accounts.borrow().get((index as usize).wrapping_sub(1)).map(|(name, _)| name.clone());
+                let account = ui.accounts.borrow().get((index as usize).wrapping_sub(1)).map(|a| a.email.clone());
                 ui.model.borrow_mut().set_account(account);
                 ui.render();
             }
@@ -386,7 +420,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     let open_gmail = button(Some(Icon::External), OPEN_GMAIL, OPEN_GMAIL, &[]);
     let settings = button(Some(Icon::Sliders), SETTINGS, SETTINGS, &[]);
     let side = column_of(2, "side");
-    side.set_size_request(Panes::new(SIZE.0).sidebar, -1);
+    side.set_size_request(Panes::new(SIZE.0, None).sidebar, -1);
     let inner = column_of(0, "");
     inner.set_border_width(12);
     inner.pack_start(&scrolled(&nav), true, true, 0);
@@ -425,6 +459,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     // The search field.
     let search = gtk::Entry::new();
     search.set_placeholder_text(Some(SEARCH));
+    search.set_tooltip_text(Some(SEARCH_HELP));
     search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("edit-find-symbolic"));
     search.set_icon_activatable(gtk::EntryIconPosition::Primary, false);
     search.connect_changed(|search| {
@@ -484,6 +519,18 @@ fn build(client: &Arc<IpcClient>) -> Ui {
             ui.model.borrow_mut().select(index);
             ui.open();
         });
+    });
+    // The menu of a mail: a right click, or the menu key.
+    list.connect_button_press_event(|list, event| {
+        let row = list.row_at_y(event.position().1 as i32).filter(|_| event.button() == 3);
+        let Some(row) = row else { return Propagation::Proceed };
+        with_ui(|ui| ui.mail_menu(&row, Some(event)));
+        Propagation::Stop
+    });
+    list.connect_popup_menu(|list| {
+        let Some(row) = list.selected_row() else { return false };
+        with_ui(|ui| ui.mail_menu(&row, None));
+        true
     });
     // It paints the ground below the last mail: a viewport leaves that black
     // on some desktops.
@@ -592,9 +639,9 @@ fn build(client: &Arc<IpcClient>) -> Ui {
 
     let panel = row_of(0);
     panel.style_context().add_class("panel");
-    let preview_line = line();
+    let split = splitter();
     panel.pack_start(&list_pane, false, true, 0);
-    panel.pack_start(&preview_line, false, false, 0);
+    panel.pack_start(&split, false, false, 0);
     panel.pack_start(&preview, true, true, 0);
     let root = row_of(0);
     root.pack_start(&side, false, false, 0);
@@ -606,12 +653,17 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     frame.set_size_request(MIN_SIZE.0, MIN_SIZE.1);
     frame.add(&root);
     frame.connect_size_allocate(|_, area| {
-        let panes = Panes::new(area.width());
+        let width = area.width();
         with_ui(|ui| {
+            ui.width.set(width);
+            let panes = Panes::new(width, ui.list_width.get());
             if ui.panes.get() != panes {
                 on_ui(move |ui| ui.arrange(panes));
             }
         });
+    });
+    window.connect_size_allocate(|window, _| {
+        with_ui(|ui| ui.track_size(window));
     });
     window.add(&frame);
     for part in [&toolbar, &head, &panel, &root] {
@@ -626,6 +678,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     // The user has seen what was new.
     window.connect_focus_out_event(|_, _| {
         on_ui(|ui| {
+            ui.save_layout();
             if ui.model.borrow_mut().seen() {
                 ui.render();
             }
@@ -634,6 +687,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     });
     // Gone from the screen, but still in the dock, and back at once.
     window.connect_delete_event(|window, _| {
+        with_ui(Ui::save_layout);
         window.iconify();
         Propagation::Stop
     });
@@ -651,7 +705,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         client: client.clone(),
         window,
         model: RefCell::default(),
-        panes: Cell::new(Panes::new(0)),
+        panes: Cell::new(Panes::new(0, None)),
         busy: Cell::new(false),
         side,
         nav,
@@ -673,7 +727,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         empty_title,
         empty_help,
         preview,
-        preview_line,
+        split,
         mail,
         subject,
         sender,
@@ -684,7 +738,58 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         part,
         rows: RefCell::default(),
         accounts: RefCell::default(),
+        menu: RefCell::default(),
+        layout_file,
+        size: Cell::new(size),
+        list_width: Cell::new(saved.inbox_list_width),
+        width: Cell::new(size.width),
+        drag: Cell::new(None),
     }
+}
+
+/// The line between list and preview, with room to take hold of it.
+fn splitter() -> gtk::EventBox {
+    let split = gtk::EventBox::new();
+    split.style_context().add_class("split");
+    split.set_size_request(7, -1);
+    let rule = line();
+    rule.set_halign(gtk::Align::Center);
+    split.add(&rule);
+    split.add_events(
+        gtk::gdk::EventMask::BUTTON_PRESS_MASK
+            | gtk::gdk::EventMask::BUTTON_RELEASE_MASK
+            | gtk::gdk::EventMask::BUTTON1_MOTION_MASK,
+    );
+    split.connect_realize(|split| {
+        if let Some(window) = split.window() {
+            window.set_cursor(gtk::gdk::Cursor::from_name(&window.display(), "col-resize").as_ref());
+        }
+    });
+    split.connect_button_press_event(|_, event| {
+        if event.button() == 1 {
+            with_ui(|ui| ui.drag.set(Some(event.root().0 - f64::from(ui.list_pane.allocated_width()))));
+        }
+        Propagation::Stop
+    });
+    split.connect_motion_notify_event(|_, event| {
+        let at = event.root().0;
+        with_ui(|ui| {
+            if let Some(origin) = ui.drag.get() {
+                ui.drag_split((at - origin) as i32);
+            }
+        });
+        Propagation::Stop
+    });
+    split.connect_button_release_event(|_, _| {
+        with_ui(|ui| {
+            if ui.drag.take().is_some() {
+                ui.save_layout();
+            }
+        });
+        Propagation::Stop
+    });
+    split.show_all();
+    split
 }
 
 /// The key with this name, in lower case, if a shortcut may use it.
@@ -721,11 +826,14 @@ fn nav_row(sign: Icon, name: &str, help: Option<&str>, count: usize) -> gtk::Lis
     row
 }
 
-fn mail_row(mail: &InboxMail, fresh: bool) -> gtk::ListBoxRow {
+fn mail_row((mail, fresh, tag): &Row) -> gtk::ListBoxRow {
     let first = row_of(8);
     first.pack_start(&label(&mail.sender, &["strong"]), true, true, 0);
-    if fresh {
+    if *fresh {
         first.pack_start(&whole(NEW, &["new", "small"]), false, false, 0);
+    }
+    if let Some(tag) = tag {
+        first.pack_start(&whole(tag, &["dim", "small"]), false, false, 0);
     }
     first.pack_start(&whole(&mail_time(mail.time), &["dim", "small"]), false, false, 0);
     let lines = column_of(2, "");
@@ -741,6 +849,56 @@ fn mail_row(mail: &InboxMail, fresh: bool) -> gtk::ListBoxRow {
 impl Ui {
     fn send(&self, msg: IpcMessage) {
         let _ = self.client.send(&msg);
+    }
+
+    /// The size to open with the next time. A maximized window keeps the
+    /// size it had before.
+    fn track_size(&self, window: &gtk::Window) {
+        let mut size = self.size.get();
+        size.maximized = window.is_maximized();
+        if !size.maximized {
+            let (width, height) = window.size();
+            (size.width, size.height) = (width, height);
+        }
+        self.size.set(size);
+    }
+
+    fn save_layout(&self) {
+        let (size, list) = (self.size.get(), self.list_width.get());
+        crate::placement::keep(&self.layout_file, |state| {
+            state.inbox = Some(size);
+            state.inbox_list_width = list;
+        });
+    }
+
+    /// The split was pulled to where the list is `wanted` wide.
+    fn drag_split(&self, wanted: i32) {
+        let panes = Panes::new(self.width.get(), Some(wanted));
+        if panes.preview > 0 {
+            self.list_width.set(Some(panes.list));
+            self.arrange(panes);
+        }
+    }
+
+    fn mail_menu(&self, row: &gtk::ListBoxRow, event: Option<&gtk::gdk::EventButton>) {
+        self.list.select_row(Some(row));
+        let Some(mail) = self.model.borrow().selected().cloned() else { return };
+        let menu = gtk::Menu::new();
+        for (text, domain) in mute_menu(&mail) {
+            let item = gtk::MenuItem::with_label(&text);
+            item.set_sensitive(domain.is_some());
+            if let Some(domain) = domain {
+                let msg = IpcMessage::InboxMute { account: mail.account.clone(), id: mail.id.clone(), domain };
+                item.connect_activate(move |_| with_ui(send(msg.clone())));
+            }
+            menu.append(&item);
+        }
+        menu.show_all();
+        match event {
+            Some(event) => menu.popup_at_pointer(Some(event)),
+            None => menu.popup_at_widget(row, gtk::gdk::Gravity::SouthWest, gtk::gdk::Gravity::NorthWest, None),
+        }
+        self.menu.replace(Some(menu));
     }
 
     fn refresh(&self) {
@@ -786,7 +944,7 @@ impl Ui {
             Shortcut::FocusList => self.focus_list(),
             Shortcut::Account(0) => self.set_account(None),
             Shortcut::Account(n) => {
-                let account = self.accounts.borrow().get(n - 1).map(|(name, _)| name.clone());
+                let account = self.accounts.borrow().get(n - 1).map(|a| a.email.clone());
                 if let Some(account) = account {
                     self.set_account(Some(account));
                 }
@@ -820,7 +978,7 @@ impl Ui {
         self.top_refresh.set_visible(narrow);
         self.search.set_margin_end(if narrow { 4 } else { 12 });
         self.preview.set_visible(wide);
-        self.preview_line.set_visible(wide);
+        self.split.set_visible(wide);
         self.list_pane.set_size_request(if wide { panes.list } else { -1 }, -1);
         self.list_pane.set_hexpand(!wide);
         // Longer lines are hard to read.
@@ -838,9 +996,10 @@ impl Ui {
         let menu = gtk::Menu::new();
         let model = self.model.borrow();
         let accounts = self.accounts.borrow();
-        for account in std::iter::once(None).chain(accounts.iter().map(|(name, _)| Some(name.as_str()))) {
+        for account in std::iter::once(None).chain(accounts.iter().map(|a| Some(a.email.as_str()))) {
             let count = badge(model.unread(account)).map(|count| format!("  ({count})")).unwrap_or_default();
-            let item = gtk::CheckMenuItem::with_label(&format!("{}{count}", account.unwrap_or(ALL)));
+            let name = account.map_or(ALL, |email| model.title_of(email));
+            let item = gtk::CheckMenuItem::with_label(&format!("{name}{count}"));
             item.set_draw_as_radio(true);
             item.set_active(model.account() == account);
             let account = account.map(String::from);
@@ -868,19 +1027,17 @@ impl Ui {
 
     fn render_nav(&self) {
         let model = self.model.borrow();
-        self.menu_name.set_text(model.account().unwrap_or(ALL));
+        self.menu_name.set_text(model.account().map_or(ALL, |email| model.title_of(email)));
         self.close_gmail.set_visible(model.gmail_open());
         self.top_close.set_visible(model.gmail_open());
-        let accounts: Vec<(String, usize)> = model
-            .state()
-            .map(|state| state.accounts.iter().map(|a| (a.email.clone(), a.unread)).collect())
-            .unwrap_or_default();
+        let accounts = model.accounts().to_vec();
         if *self.accounts.borrow() != accounts || self.nav.row_at_index(0).is_none() {
             let had_focus = self.nav.focus_child().is_some();
             self.nav.foreach(|row| self.nav.remove(row));
             self.nav.add(&nav_row(Icon::Inbox, ALL, None, model.unread(None)));
-            for (name, unread) in &accounts {
-                self.nav.add(&nav_row(Icon::Person, short_name(name, &accounts), Some(name), *unread));
+            for account in &accounts {
+                let name = account_name(account, &accounts);
+                self.nav.add(&nav_row(Icon::Person, name, Some(&account.email), account.unread));
             }
             *self.accounts.borrow_mut() = accounts;
             if had_focus {
@@ -889,7 +1046,7 @@ impl Ui {
         }
         let place = model
             .account()
-            .and_then(|name| self.accounts.borrow().iter().position(|(account, _)| account == name))
+            .and_then(|name| self.accounts.borrow().iter().position(|a| a.email == name))
             .map_or(0, |index| index as i32 + 1);
         self.nav.select_row(self.nav.row_at_index(place).as_ref());
     }
@@ -907,13 +1064,17 @@ impl Ui {
         self.empty.set_visible(empty.is_some());
         self.scroll.set_visible(empty.is_none());
         let today = local_time(now()).map(|t| t.day);
-        let mails: Vec<_> = model.mails().iter().map(|mail| (mail.clone(), model.is_fresh(mail))).collect();
+        let mails: Vec<Row> = model
+            .mails()
+            .iter()
+            .map(|mail| (mail.clone(), model.is_fresh(mail), model.row_tag(mail).map(String::from)))
+            .collect();
         let mut rows = self.rows.borrow_mut();
         if rows.0 != mails || rows.1 != today {
             let had_focus = self.list.focus_child().is_some();
             self.list.foreach(|row| self.list.remove(row));
-            for (mail, fresh) in &mails {
-                self.list.add(&mail_row(mail, *fresh));
+            for row in &mails {
+                self.list.add(&mail_row(row));
             }
             *rows = (mails, today);
             self.list.select_row(self.row(&model).as_ref());
@@ -937,7 +1098,7 @@ impl Ui {
         self.sender.set_text(&mail.sender);
         self.address.set_text(&mail.address);
         self.address.set_visible(!mail.address.is_empty() && mail.address != mail.sender);
-        self.account.set_text(&format!("받은 계정  {}", mail.account));
+        self.account.set_text(&model.account_line(mail));
         self.time.set_text(&full_time(mail.time));
         // Setting the same text again would drop what the user has selected.
         if self.text.text() != mail.snippet {

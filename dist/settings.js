@@ -127,6 +127,37 @@ const AUTOSTART_HELP = {
   other_path: "다른 폴더의 Hushbox가 시작하도록 등록되어 있습니다. 켜면 지금 실행 중인 Hushbox로 바꿉니다.",
 };
 
+const MUTE_HELP = "받은편지함에서 메일을 오른쪽 클릭하면 그 발신자의 알림을 끌 수 있습니다. 끈 주소는 설정 파일에 그대로(평문) 저장합니다.";
+
+// One row for each muted address or domain. The entries are text from the
+// config file and only ever set as text.
+function renderMuted() {
+  const list = $("mute-list");
+  const key = JSON.stringify(state.mute);
+  setText("mute-help", state.mute.length ? MUTE_HELP : `알림을 끈 발신자가 없습니다. ${MUTE_HELP}`);
+  if (list.dataset.entries === key) return;
+  list.dataset.entries = key;
+  const focused = [...list.querySelectorAll("button")].indexOf(document.activeElement);
+  list.replaceChildren(...state.mute.map((entry) => {
+    const name = document.createElement("span");
+    name.textContent = entry.startsWith("@") ? `${entry} (도메인 전체)` : entry;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "삭제";
+    button.setAttribute("aria-label", `${entry} 알림 다시 켜기`);
+    button.addEventListener("click", () => change("unmute", entry));
+    const row = document.createElement("li");
+    row.className = "row";
+    row.append(name, button);
+    return row;
+  }));
+  // The removed button had the keyboard: the next one gets it.
+  if (focused >= 0) {
+    const buttons = list.querySelectorAll("button");
+    (buttons[Math.min(focused, buttons.length - 1)] ?? $("muted")).focus();
+  }
+}
+
 function render() {
   setText("version", state.version);
   $("update_check").checked = state.update_check;
@@ -135,12 +166,15 @@ function render() {
   $("autostart-row").hidden = state.autostart === "unsupported";
   setText("autostart-help", AUTOSTART_HELP[state.autostart] ?? "");
   renderGrace();
+  renderMuted();
   renderUpdate();
   $("settings").inert = false;
 }
 
-function current(key) {
-  return key === "autostart" ? state.autostart === "on" : state[key];
+// Whether the daemon reports what was asked for.
+function applied({ key, value }) {
+  if (key === "unmute") return !state.mute.includes(value);
+  return (key === "autostart" ? state.autostart === "on" : state[key]) === value;
 }
 
 function showError(message) {
@@ -161,7 +195,7 @@ async function refresh() {
   if (state.error) {
     showError(`저장하지 못했습니다. (${state.error})`);
     pending = null;
-  } else if (pending && current(pending.key) === pending.value) {
+  } else if (pending && applied(pending)) {
     showError(null);
     setText("saved", "저장했습니다. 바로 적용됩니다.");
     pending = null;

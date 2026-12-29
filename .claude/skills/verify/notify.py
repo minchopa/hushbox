@@ -224,15 +224,24 @@ def pointer():
 
 
 def inbox():
-    """The list window: a notification brings it, a mail opens Gmail."""
+    """A notification of one mail opens that mail; in the list a mail opens Gmail."""
     process = start("poll_secs = 2\ngrace_secs = 3\n")
     if not check("new mail notifies", wait(lambda: shown)):
         return stop(process)
     check("no window process runs before", not helpers())
-    begin = time.monotonic()
     click(shown[0])
-    check("a click on the notification shows the list", wait(lambda: x11("visible", "Hushbox")),
+    check("a click on the notification of one mail opens that mail",
+          wait(lambda: "command=OpenMail" in log() and "mail=true" in log() and "spawning->visible" in log()),
+          "" if "command=OpenMail" in log() else log()[-300:])
+    check("and no list with it", "inbox_open" not in log())
+    check("the daemon ends cleanly", stop(process) == 0)
+    check("nothing is left", wait(lambda: not helpers(), 5))
+
+    process = start("poll_secs = 2\ngrace_secs = 3\n", "--show")
+    begin = time.monotonic()
+    check("--show shows the list", wait(lambda: x11("visible", "Hushbox")),
           f"{time.monotonic() - begin:.1f} s from nothing")
+    wait(lambda: shown)
     time.sleep(2)
     check("screenshot inbox.png", x11("shot", SHOTS + "/inbox.png"))
     only_list = helpers()

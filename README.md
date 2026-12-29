@@ -7,7 +7,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 ## Features
 
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
-- Light inbox window: accounts, a searchable list of their unread mails and a preview of the selected one, drawn with native controls instead of a WebView. A smaller window shows two panes or only the list. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. 「Gmail에서 열기」 opens the mail in Gmail, 「답장」 a draft to its sender. Keys: `J`/`K` move, `Enter` or `O` opens, `R` replies, `/` searches, `1`-`9` pick an account and `0` all of them, `Esc` clears the search or minimizes.
+- Light inbox window: accounts, a searchable list of their unread mails and a preview of the selected one, drawn with native controls instead of a WebView. A smaller window shows two panes or only the list. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. 「Gmail에서 열기」 opens the mail in Gmail, 「답장」 a draft to its sender. Keys: `J`/`K` move, `Enter` or `O` opens, `R` replies, `/` searches, `1`-`9` pick an account and `0` all of them, `Esc` clears the search or minimizes. `from:` and `account:` narrow a search. A notification of one new mail opens that mail. Notifications can be turned off for a sender or a domain, accounts can have short names, and the windows and the split reopen as you left them.
 - System tray that shows the inbox window, lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.
@@ -122,6 +122,8 @@ hushbox-daemon --settings
 | Daily update check | `update_check` in `config.toml` | on |
 | Notifications for new mail, sign-in and updates | `notifications` in `config.toml` | on |
 | What a new-mail notification shows: `full` (sender, subject and the start of the text), `subject` (sender and subject) or `hidden` (only that mail arrived) | `notification_preview` in `config.toml` | `full` |
+| Senders that make no notification: addresses (`name@example.com`) and whole domains (`@example.com`). Right-click a mail in the inbox window to add one; remove it in the settings window | `mute` in `config.toml`, stored as plain text | none |
+| Short name of an account, shown in the list and in notification titles (up to 12 characters) | the `[labels]` table at the end of `config.toml`, such as `"me@example.com" = "Work"` | none |
 | Grace period before the memory of a closed Gmail window is freed | `grace_secs` in `config.toml` | 10 seconds |
 | Start at login | Windows: the `Hushbox` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Linux: `~/.config/autostart/hushbox.desktop` | off |
 
@@ -187,6 +189,7 @@ To open a draft, add a mail link: `hushbox-daemon 'mailto:someone@example.com?su
 
 - Config: `~/.config/hushbox/config.toml` (`%APPDATA%\hushbox\config.toml` on Windows)
 - Profile: `~/.local/share/hushbox/profiles/main/` (`%APPDATA%\hushbox\profiles\main\` on Windows). Upgrading from per-account profiles copies the first account's profile to `main` (that account stays signed in), moves every old profile to `profiles/old/`, and needs one sign-in through Gmail's "Add another account" for each other account.
+- Window sizes and places: `window.toml` in `~/.local/share/hushbox/` (`%APPDATA%\hushbox\` on Windows); numbers only
 - Settings window profile: `profiles/settings/` next to `profiles/main/`; it holds no account data
 - Update state: `~/.local/share/hushbox/update.json` (`%APPDATA%\hushbox\update.json` on Windows), and `.hushbox-update/` next to the programs while an update is installed
 - Windows daemon log: release builds have no console, so the daemon writes `daemon.log` in its data directory (`%APPDATA%\hushbox`)

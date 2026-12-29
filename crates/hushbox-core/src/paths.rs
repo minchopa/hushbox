@@ -70,6 +70,11 @@ impl AppPaths {
         })
     }
 
+    /// Where the windows were; see `window_state`.
+    pub fn window_file(&self) -> PathBuf {
+        self.data_dir.join("window.toml")
+    }
+
     pub fn profile_dir(&self, account_id: &str) -> Result<PathBuf, String> {
         crate::config::validate_account_id(account_id)?;
         Ok(self.profiles_dir.join(account_id))

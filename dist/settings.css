@@ -85,7 +85,13 @@ h2 { margin: 24px 16px 8px; font-size: 14px; font-weight: 600; }
 }
 .row[hidden] { display: none; }
 .row:not([hidden]) ~ .row { border-top: 1px solid var(--line); }
+h2:focus { outline: none; }
 .row > div { min-width: 0; flex: 1; }
+
+ul { margin: 0; padding: 0; list-style: none; }
+#mute-list:empty { display: none; }
+#mute-list:not(:empty) + .row { border-top: 1px solid var(--line); }
+#mute-list span { min-width: 0; overflow-wrap: anywhere; user-select: text; }
 
 label, .label { font-weight: 500; }
 .help { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--muted); }

@@ -1,6 +1,8 @@
+use crate::mute;
 use crate::preview::PreviewMode;
 use crate::settings::SettingChange;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -10,6 +12,9 @@ pub const DEFAULT_GRACE_SECS: u64 = 10;
 /// The default before the list window. Those versions wrote it into the file
 /// with the first changed setting, so there it is not a choice of the user.
 const OLD_DEFAULT_GRACE_SECS: u64 = 180;
+
+/// Characters of an account's short name.
+const LABEL_CHARS: usize = 12;
 
 /// Longest wait made from a configured number of seconds (100 years). The file
 /// accepts any number above zero, but a clock cannot count that far ahead.
@@ -56,6 +61,14 @@ pub struct Config {
     /// How much of a new mail its notification shows.
     #[serde(default)]
     pub notification_preview: PreviewMode,
+    /// Senders whose new mail makes no notification: addresses and domains.
+    /// Kept as plain text in this file; see `mute`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mute: Vec<String>,
+    /// Short names of accounts, by address: `"me@example.com" = "회사"`.
+    /// A table, so it stays the last value that is written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Per-account profiles of versions before the shared session. Read
     /// once for the migration, then dropped from the file.
     #[serde(default, skip_serializing)]
@@ -70,6 +83,8 @@ impl Default for Config {
             update_check: true,
             notifications: true,
             notification_preview: PreviewMode::default(),
+            mute: Vec::new(),
+            labels: BTreeMap::new(),
             accounts: Vec::new(),
         }
     }
@@ -108,21 +123,41 @@ impl Config {
 
     /// Applies one change from the settings screen. `Autostart` is not part
     /// of this file: the operating system keeps it.
-    pub fn apply(&mut self, change: SettingChange) {
-        match change {
+    pub fn apply(&mut self, change: &SettingChange) {
+        match *change {
             SettingChange::UpdateCheck(on) => self.update_check = on,
             SettingChange::Notifications(on) => self.notifications = on,
             SettingChange::NotificationPreview(mode) => self.notification_preview = mode,
             SettingChange::GraceSecs(secs) => self.grace_secs = secs,
             SettingChange::Autostart(_) => {}
+            SettingChange::Mute(ref entry) => {
+                let Some(entry) = mute::normalize(entry) else {
+                    return;
+                };
+                let listed = self.mute.iter().any(|e| mute::normalize(e).as_ref() == Some(&entry));
+                if !listed && self.mute.len() < mute::MAX_MUTED {
+                    self.mute.push(entry);
+                }
+            }
+            SettingChange::Unmute(ref entry) => {
+                let wanted = mute::normalize(entry);
+                self.mute.retain(|e| e != entry && (wanted.is_none() || mute::normalize(e) != wanted));
+            }
         }
+    }
+
+    /// The short name the user gave this account, ready to show.
+    pub fn label(&self, email: &str) -> Option<String> {
+        let (_, label) = self.labels.iter().find(|(address, _)| address.trim().eq_ignore_ascii_case(email))?;
+        let label = crate::preview::one_line(label, LABEL_CHARS);
+        (!label.is_empty()).then_some(label)
     }
 
     /// Saves one change to the file at `path`. The file is read again first,
     /// so values of this run only (`--grace-secs`, `--mock`) are never written
     /// and an edit made by hand since the start is kept. A file that cannot be
-    /// read is left alone.
-    pub fn change_file(path: &Path, change: SettingChange) -> Result<(), String> {
+    /// read is left alone. Returns what is now in the file.
+    pub fn change_file(path: &Path, change: &SettingChange) -> Result<Self, String> {
         change.validate()?;
         let mut cfg = Self::load(path)?;
         if !cfg.accounts.is_empty() {
@@ -130,7 +165,8 @@ impl Config {
             return Err("config still lists accounts to migrate; restart Hushbox first".into());
         }
         cfg.apply(change);
-        cfg.save(path)
+        cfg.save(path)?;
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -196,6 +232,8 @@ mod tests {
             update_check: false,
             notifications: false,
             notification_preview: PreviewMode::Hidden,
+            mute: vec!["news@shop.example".into(), "@ads.example".into()],
+            labels: BTreeMap::from([("me@example.invalid".into(), "회사".into())]),
             accounts: vec![AccountConfig {
                 id: "acct-1".into(),
                 name: "Personal".into(),
@@ -250,30 +288,66 @@ mod tests {
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         // No file yet: the defaults plus the change.
-        Config::change_file(&path, SettingChange::UpdateCheck(false)).unwrap();
+        Config::change_file(&path, &SettingChange::UpdateCheck(false)).unwrap();
         assert_eq!(
             Config::load(&path).unwrap(),
             Config { update_check: false, ..Config::default() }
         );
         // Edited by hand while the daemon runs.
         fs::write(&path, "poll_secs = 90\ngrace_secs = 45\n").unwrap();
-        Config::change_file(&path, SettingChange::Notifications(false)).unwrap();
-        Config::change_file(&path, SettingChange::GraceSecs(600)).unwrap();
+        Config::change_file(&path, &SettingChange::Notifications(false)).unwrap();
+        Config::change_file(&path, &SettingChange::GraceSecs(600)).unwrap();
         let notification_preview = PreviewMode::Subject;
-        Config::change_file(&path, SettingChange::NotificationPreview(notification_preview)).unwrap();
+        Config::change_file(&path, &SettingChange::NotificationPreview(notification_preview)).unwrap();
         assert_eq!(
             Config::load(&path).unwrap(),
             Config { poll_secs: 90, grace_secs: 600, notifications: false, notification_preview, ..Config::default() }
         );
         // Refused, and the file stays as it is.
-        assert!(Config::change_file(&path, SettingChange::GraceSecs(0)).is_err());
+        assert!(Config::change_file(&path, &SettingChange::GraceSecs(0)).is_err());
         assert_eq!(Config::load(&path).unwrap().grace_secs, 600);
         for text in ["poll_secs = ", "[[accounts]]\nid = \"a\"\nname = \"A\"\n"] {
             fs::write(&path, text).unwrap();
-            assert!(Config::change_file(&path, SettingChange::UpdateCheck(true)).is_err());
+            assert!(Config::change_file(&path, &SettingChange::UpdateCheck(true)).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muted_senders_are_added_once_and_removed() {
+        let dir = std::env::temp_dir().join(format!("hbx-cfg-mute-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        let change = |c: SettingChange| Config::change_file(&path, &c);
+        change(SettingChange::Mute("News@Shop.Example".into())).unwrap();
+        change(SettingChange::Mute("news@shop.example".into())).unwrap();
+        let saved = change(SettingChange::Mute("ads.example".into())).unwrap();
+        assert_eq!(saved.mute, ["news@shop.example", "@ads.example"]);
+        assert_eq!(Config::load(&path).unwrap(), saved);
+        assert!(change(SettingChange::Mute("no address".into())).is_err());
+        assert_eq!(change(SettingChange::Unmute("@Ads.example".into())).unwrap().mute, ["news@shop.example"]);
+        // A hand-written entry that means nothing can still be removed.
+        fs::write(&path, "mute = [\"nonsense\", \"a@b.example\"]\n").unwrap();
+        assert_eq!(change(SettingChange::Unmute("nonsense".into())).unwrap().mute, ["a@b.example"]);
+        let mut full = Config { mute: (0..mute::MAX_MUTED).map(|i| format!("{i}@x.example")).collect(), ..Config::default() };
+        full.apply(&SettingChange::Mute("one@more.example".into()));
+        assert_eq!(full.mute.len(), mute::MAX_MUTED);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_labels_are_short_one_line_and_found_by_address() {
+        let cfg: Config = toml::from_str(
+            "[labels]\n\"Me@Company.example\" = \"  회사\\n메일  \"\n\"a@b.example\" = \"\"\n\"long@b.example\" = \"가나다라마바사아자차카타파하\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.label("me@company.example").as_deref(), Some("회사 메일"));
+        assert_eq!(cfg.label("a@b.example"), None);
+        assert_eq!(cfg.label("other@b.example"), None);
+        assert_eq!(cfg.label("long@b.example").unwrap().chars().count(), LABEL_CHARS);
+        // Written back as a table after the other values.
+        assert_eq!(toml::from_str::<Config>(&toml::to_string_pretty(&cfg).unwrap()).unwrap(), cfg);
     }
 
     #[test]

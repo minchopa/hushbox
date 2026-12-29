@@ -250,6 +250,20 @@ impl Updater {
         }
     }
 
+    /// When `tick` next has something to do; None: only after an event.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if self.machine.is_busy() {
+            return None;
+        }
+        let clean_up = (self.clean_up_tries > 0).then_some(self.next_clean_up);
+        let check = (self.enabled && !self.checking).then(|| {
+            let unix = unix_now();
+            let wait = if self.record.is_due(unix) { 0 } else { self.record.next_check - unix };
+            self.first_check.max(now + Duration::from_secs(wait))
+        });
+        clean_up.into_iter().chain(check).min()
+    }
+
     pub fn tick(&mut self) {
         if self.clean_up_tries > 0 && !self.machine.is_busy() && Instant::now() >= self.next_clean_up {
             self.clean_up_tries -= 1;

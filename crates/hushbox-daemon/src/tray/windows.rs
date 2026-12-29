@@ -1,20 +1,30 @@
 use super::{opens_inbox, Badge, LeftButton, SharedUiState, TrayCommand, TrayCommandSender, UiState, INBOX_LABEL, SETTINGS_LABEL};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::thread;
-use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetSystemMetrics, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-    SM_CXSMICON,
+    DispatchMessageW, GetSystemMetrics, MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSMICON, WM_APP,
 };
+
+/// Longest sleep without a message, should a wake ever be lost.
+const IDLE_MS: u32 = 60_000;
+
+/// Makes the tray thread look at the state and its stop flag again.
+pub fn wake(thread_id: u32) {
+    // SAFETY: the message carries no pointer; an ended thread makes it fail.
+    unsafe {
+        PostThreadMessageW(thread_id, WM_APP, 0, 0);
+    }
+}
 
 pub fn run_tray_thread(
     state: SharedUiState,
     cmd_tx: TrayCommandSender,
     stop: Arc<AtomicBool>,
-    ready: mpsc::Sender<Result<(), String>>,
+    ready: mpsc::Sender<Result<u32, String>>,
 ) {
     let handler_tx = cmd_tx.clone();
     let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
@@ -53,18 +63,26 @@ pub fn run_tray_thread(
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    // SAFETY: no preconditions. Making the icon created the message queue of
+    // this thread, so a wake sent from now on arrives.
+    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
 
     let mut last_sig = signature(&initial);
     let mut last_badge = initial.badge();
     let mut last_tooltip = initial.tooltip();
-    while !stop.load(Ordering::Relaxed) {
+    // Asleep until the icon, the menu or `wake` sends a message.
+    loop {
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        // Looked at after the queue is empty: a stop set after this leaves its
+        // wake in the queue, and the wait below returns at once.
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
         let snap = state.lock().map(|s| s.clone()).unwrap_or_default();
         let sig = signature(&snap);
@@ -83,7 +101,10 @@ pub fn run_tray_thread(
             let _ = tray.set_tooltip(Some(&tooltip));
             last_tooltip = tooltip;
         }
-        thread::sleep(Duration::from_millis(100));
+        // SAFETY: no handles, only the message queue of this thread.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(0, std::ptr::null(), IDLE_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
     }
     drop(tray);
 }

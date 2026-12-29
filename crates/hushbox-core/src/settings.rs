@@ -14,7 +14,7 @@ pub const MIN_GRACE_SECS: u64 = 10;
 pub const MAX_GRACE_SECS: u64 = 24 * 60 * 60;
 
 /// One change, applied and saved on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "key", content = "value", rename_all = "snake_case")]
 pub enum SettingChange {
     UpdateCheck(bool),
@@ -22,14 +22,36 @@ pub enum SettingChange {
     NotificationPreview(PreviewMode),
     GraceSecs(u64),
     Autostart(bool),
+    /// Add a sender to the `mute` list: an address or a domain.
+    Mute(String),
+    /// Remove one entry of the list.
+    Unmute(String),
+}
+
+/// A sender is an address, so it is never written out.
+impl std::fmt::Debug for SettingChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UpdateCheck(on) => write!(f, "UpdateCheck({on})"),
+            Self::Notifications(on) => write!(f, "Notifications({on})"),
+            Self::NotificationPreview(mode) => write!(f, "NotificationPreview({mode:?})"),
+            Self::GraceSecs(secs) => write!(f, "GraceSecs({secs})"),
+            Self::Autostart(on) => write!(f, "Autostart({on})"),
+            Self::Mute(_) => write!(f, "Mute"),
+            Self::Unmute(_) => write!(f, "Unmute"),
+        }
+    }
 }
 
 impl SettingChange {
-    pub fn validate(self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::GraceSecs(secs) if !(MIN_GRACE_SECS..=MAX_GRACE_SECS).contains(&secs) => Err(
+            Self::GraceSecs(secs) if !(MIN_GRACE_SECS..=MAX_GRACE_SECS).contains(secs) => Err(
                 format!("grace_secs must be between {MIN_GRACE_SECS} and {MAX_GRACE_SECS}"),
             ),
+            Self::Mute(entry) if crate::mute::normalize(entry).is_none() => {
+                Err("not an address or a domain".into())
+            }
             _ => Ok(()),
         }
     }
@@ -89,6 +111,9 @@ pub struct SettingsState {
     pub notification_preview: PreviewMode,
     pub grace_secs: u64,
     pub autostart: AutostartState,
+    /// Senders without a notification, as the config file lists them.
+    #[serde(default)]
+    pub mute: Vec<String>,
     pub update: UpdateView,
     /// Why the last change was not saved.
     pub error: Option<String>,
@@ -116,7 +141,12 @@ mod tests {
             parse(r#"{"key":"notification_preview","value":"subject"}"#).unwrap(),
             SettingChange::NotificationPreview(PreviewMode::Subject)
         );
+        assert_eq!(
+            parse(r#"{"key":"unmute","value":"news@shop.example"}"#).unwrap(),
+            SettingChange::Unmute("news@shop.example".into())
+        );
         for bad in [
+            r#"{"key":"unmute","value":1}"#,
             r#"{"key":"notification_preview","value":"everything"}"#,
             r#"{"key":"grace_secs","value":-1}"#,
             r#"{"key":"grace_secs","value":"60"}"#,
@@ -125,6 +155,19 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_sender_is_never_written_out() {
+        let sender = "secret@shop.example".to_string();
+        for change in [SettingChange::Mute(sender.clone()), SettingChange::Unmute(sender)] {
+            let text = format!("{change:?}");
+            assert!(!text.contains("secret") && !text.contains("shop"), "{text}");
+        }
+        assert!(SettingChange::Mute("shop.example".into()).validate().is_ok());
+        assert!(SettingChange::Mute("not an address".into()).validate().is_err());
+        // What is already in the file can always be removed.
+        assert!(SettingChange::Unmute("not an address".into()).validate().is_ok());
     }
 
     #[test]

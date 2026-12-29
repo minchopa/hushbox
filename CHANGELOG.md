@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A notification of one new mail now opens that mail. With several, it opens the inbox window as before.
+- Notifications can be turned off for a sender or a whole domain: right-click a mail in the inbox window. The mail stays in the list. The settings window lists the senders (`mute` in `config.toml`, plain text).
+- Accounts can have short names (a `[labels]` table in `config.toml`), shown in the list and in notification titles. A hand edit applies after a restart or the next setting change.
+- Inbox search understands `from:` and `account:`.
+- The inbox and Gmail windows reopen at their last size (on Windows also at their last place), and the split between the list and the mail can be dragged and is remembered.
+- Linux: `Ctrl+Q` in the Gmail window now closes the window instead of quitting Hushbox.
+- Fewer wakeups while idle: the daemon sleeps until its next deadline instead of looking five times a second, and on Windows the tray no longer polls.
+- A mail of the same second as the oldest of a full feed is no longer announced again.
 - Windows: clicking the body of a notification now does what its button does. Before, only the button worked.
 - Windows: a left click on the tray icon opens the inbox window; the menu is on the right button. The tooltip tells how many unread mails there are.
 - An update no longer closes Gmail or a draft you are using. It is downloaded and checked, and installed after you close the window.

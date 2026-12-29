@@ -559,7 +559,6 @@ fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
                 | M::WindowShown
                 | M::FeedResult { .. }
                 | M::Exiting { .. }
-                | M::QuitRequest
         ),
         ViewerMode::Settings => matches!(
             msg,
@@ -580,7 +579,7 @@ fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
                 | M::InboxCloseGmail
                 | M::InboxRefresh
                 | M::SettingsRequest
-                | M::QuitRequest
+                | M::InboxMute { .. }
         ),
     }
 }
@@ -740,6 +739,7 @@ mod tests {
             IpcMessage::InboxOpenGmail,
             IpcMessage::InboxCloseGmail,
             IpcMessage::InboxRefresh,
+            IpcMessage::InboxMute { account: "a@example.invalid".into(), id: "1".into(), domain: true },
         ];
         for msg in &messages {
             assert!(viewer_may_send(ViewerMode::Inbox, msg));
