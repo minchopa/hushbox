@@ -4,9 +4,9 @@
 //! many calls (`SendMessageW` sends paint and measure requests), so no cell
 //! stays borrowed across one.
 
-use super::canvas::{Canvas, Font, Pen, Side};
+use super::canvas::{Canvas, Font, Hit, Passage, Pen, Side};
 use super::icon::Icon;
-use super::mark::{place_at, stripes, word, Bar, Cell as Letter};
+use super::mark::{word, Bar};
 use super::model::{short_name, Panes};
 use super::*;
 use crate::ipc_client::IpcClient;
@@ -120,7 +120,8 @@ struct Ui {
 #[derive(Default)]
 struct Words {
     text: Vec<u16>,
-    letters: Vec<Letter>,
+    /// The same text as it is on the screen. None while there is no preview.
+    passage: Option<Passage>,
     /// Where the marking began and where it is now.
     marked: (usize, usize),
     /// What a low window has scrolled away, in pixels.
@@ -686,7 +687,7 @@ impl Ui {
 
     /// Draws a part of a window or control.
     fn draw_on(&self, window: HWND, dc: HDC, area: RECT, act: impl FnOnce(&Pen)) {
-        if self.canvas.draw(dc, area, act) {
+        if self.canvas.draw(window, dc, area, act) {
             unsafe { InvalidateRect(window) };
         }
     }
@@ -975,7 +976,7 @@ impl Ui {
             text = preview.text;
             (x, y) = (text.left, preview.actions);
             let mut words = self.words.borrow_mut();
-            words.letters = self.canvas.cells(&self.fonts().body, &words.text, text.right - text.left);
+            words.passage = self.canvas.passage(&self.fonts().body, &words.text, text.right - text.left).ok();
             words.above = 0;
         }
         self.place(self.buttons[MAIL_OPEN], on, x, y, s(OPEN_MAIL_WIDTH), s(32));
@@ -1090,27 +1091,25 @@ impl Ui {
     fn paint_text(&self, dc: HDC) {
         let mut area: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.text, &mut area) };
-        let (look, fonts) = (self.look.get(), self.fonts());
+        let look = self.look.get();
         self.draw_on(self.text, dc, area, |pen| {
             pen.fill(area, look.panel);
             let words = self.words.borrow();
-            let height = fonts.body.height;
+            let Some(passage) = &words.passage else { return };
             let (from, to) = words.range();
-            for (line, left, right) in stripes(&words.letters, from, to) {
-                let top = line as i32 * height - words.above;
-                let stripe = RECT { left: left as i32, top, right: right.ceil() as i32, bottom: top + height };
+            for part in passage.areas(from, to) {
+                let part = RECT { top: part.top - words.above, bottom: part.bottom - words.above, ..part };
                 // In high contrast the ground stays, and a frame marks it.
                 let frame = (look.tint == look.panel).then_some((look.mark, 1));
-                pen.round(stripe, 0, look.tint, frame);
+                pen.round(part, 0, look.tint, frame);
             }
-            let text = String::from_utf16_lossy(&words.text);
-            pen.lines(&fonts.body, look.ink, &text, RECT { top: -words.above, ..area }, Side::Left);
+            pen.passage(passage, look.ink, 0, -words.above);
         });
     }
 
-    fn text_place(&self, lparam: LPARAM) -> usize {
+    fn text_place(&self, lparam: LPARAM) -> Hit {
         let (at, words) = (point(lparam), self.words.borrow());
-        place_at(&words.letters, self.fonts().body.height as f32, at.x as f32, (at.y + words.above) as f32)
+        words.passage.as_ref().map_or(Hit::default(), |passage| passage.hit(at.x, at.y + words.above))
     }
 
     fn mark(&self, from: usize, to: usize) {
@@ -1120,13 +1119,13 @@ impl Ui {
 
     /// Marks up to a point, or begins there.
     fn mark_to(&self, lparam: LPARAM, begin: bool) {
-        let at = self.text_place(lparam);
+        let at = self.text_place(lparam).edge;
         let from = if begin { at } else { self.words.borrow().marked.0 };
         self.mark(from, at);
     }
 
     fn mark_word(&self, lparam: LPARAM) {
-        let at = self.text_place(lparam);
+        let at = self.text_place(lparam).letter;
         let (from, to) = word(&self.words.borrow().text, at);
         self.mark(from, to);
     }
@@ -1147,22 +1146,26 @@ impl Ui {
         }
         marked.push(0);
         // SAFETY: the memory has room for the text and belongs to the
-        // clipboard once that has taken it.
+        // clipboard once that has taken it. What was in the clipboard goes
+        // only when the new text is ready.
         unsafe {
-            if OpenClipboard(self.window) == 0 {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, marked.len() * 2);
+            if memory.is_null() {
                 return;
             }
-            EmptyClipboard();
-            let memory = GlobalAlloc(GMEM_MOVEABLE, marked.len() * 2);
             let place = GlobalLock(memory).cast::<u16>();
+            let mut taken = false;
             if !place.is_null() {
                 std::ptr::copy_nonoverlapping(marked.as_ptr(), place, marked.len());
                 GlobalUnlock(memory);
-                if SetClipboardData(CF_UNICODETEXT.into(), memory).is_null() {
-                    GlobalFree(memory);
+                if OpenClipboard(self.window) != 0 {
+                    taken = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT.into(), memory).is_null();
+                    CloseClipboard();
                 }
             }
-            CloseClipboard();
+            if !taken {
+                GlobalFree(memory);
+            }
         }
     }
 
@@ -1528,7 +1531,7 @@ impl Ui {
         }
         if inside(&area, at) {
             let mut words = self.words.borrow_mut();
-            let height = words.letters.last().map_or(0, |letter| (letter.line as i32 + 1) * self.fonts().body.height);
+            let height = words.passage.as_ref().map_or(0, |passage| passage.height);
             words.above = (words.above - delta * self.fonts().body.height * 2 / 120).clamp(0, (height - area.bottom).max(0));
             drop(words);
             unsafe { InvalidateRect(self.text) };

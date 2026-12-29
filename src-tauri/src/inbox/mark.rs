@@ -1,5 +1,5 @@
 //! Sums for what the Windows list window draws and moves itself: the thin
-//! scroll bars and the marked words of a text. No toolkit, so tests run
+//! scroll bars and the word under a double click. No toolkit, so tests run
 //! everywhere.
 
 /// A list with rows of one height, scrolled by whole rows.
@@ -39,53 +39,6 @@ impl Bar {
     }
 }
 
-/// What stays together on the screen: a letter with its accents, an emoji.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Cell {
-    pub line: usize,
-    pub left: f32,
-    pub width: f32,
-    /// Place and length in the text, in UTF-16 units.
-    pub at: usize,
-    pub length: usize,
-}
-
-/// The place in the text that is nearest to a point.
-pub fn place_at(cells: &[Cell], line_height: f32, x: f32, y: f32) -> usize {
-    let Some(last) = cells.last() else { return 0 };
-    if y < 0.0 {
-        return 0;
-    }
-    let line = (y / line_height) as usize;
-    if line > last.line {
-        return last.at + last.length;
-    }
-    let mut end = 0;
-    for cell in cells.iter().filter(|cell| cell.line == line) {
-        if x < cell.left + cell.width / 2.0 {
-            return cell.at;
-        }
-        end = cell.at + cell.length;
-    }
-    // The end of a line is the start of the next one: stay on this one.
-    match cells.iter().rfind(|cell| cell.line == line) {
-        Some(cell) if line < last.line => cell.at,
-        _ => end,
-    }
-}
-
-/// Line, left and right edge of what is marked, for every line it touches.
-pub fn stripes(cells: &[Cell], from: usize, to: usize) -> Vec<(usize, f32, f32)> {
-    let mut stripes: Vec<(usize, f32, f32)> = Vec::new();
-    for cell in cells.iter().filter(|cell| cell.at >= from && cell.at < to) {
-        match stripes.last_mut() {
-            Some((line, _, right)) if *line == cell.line => *right = cell.left + cell.width,
-            _ => stripes.push((cell.line, cell.left, cell.left + cell.width)),
-        }
-    }
-    stripes
-}
-
 /// The word around a place, for a double click.
 pub fn word(text: &[u16], at: usize) -> (usize, usize) {
     let part = |unit: &u16| char::from_u32((*unit).into()).is_none_or(char::is_alphanumeric);
@@ -115,20 +68,6 @@ mod tests {
         assert_eq!(Bar::default().thumb(32), None);
         assert_eq!(Bar { top: 3, count: i32::MAX, row: 255, height: 20 }.thumb(32), None);
         assert_eq!(Bar { top: 0, count: i32::MAX, row: 255, height: 600 }.thumb(32), Some((0, 32)));
-    }
-
-    fn cells() -> Vec<Cell> {
-        // "가나" and "다" on two lines.
-        [(0, 0.0, 0), (0, 10.0, 1), (1, 0.0, 2)].map(|(line, left, at)| Cell { line, left, width: 10.0, at, length: 1 }).into()
-    }
-
-    #[test]
-    fn a_point_finds_its_letter() {
-        let at = |x, y| place_at(&cells(), 20.0, x, y);
-        assert_eq!([at(0.0, 5.0), at(6.0, 5.0), at(99.0, 5.0), at(-5.0, 25.0), at(99.0, 25.0)], [0, 1, 1, 2, 3]);
-        assert_eq!([at(50.0, -1.0), at(0.0, 999.0), place_at(&[], 20.0, 5.0, 5.0)], [0, 3, 0]);
-        assert_eq!(stripes(&cells(), 1, 3), vec![(0, 10.0, 20.0), (1, 0.0, 10.0)]);
-        assert!(stripes(&cells(), 2, 2).is_empty());
     }
 
     #[test]

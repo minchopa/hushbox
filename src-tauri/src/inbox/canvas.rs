@@ -3,9 +3,9 @@
 //! that Windows asks for, so the window needs no memory on the graphics card.
 
 use super::icon::Icon;
-use super::mark::Cell;
-use std::cell::{Cell as Slot, RefCell};
-use windows::core::{Interface, Result, HSTRING};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Win32::Foundation::RECT as Area;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC as Dc;
 use windows_numerics::{Matrix3x2, Vector2};
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 pub struct Canvas {
@@ -22,7 +22,8 @@ pub struct Canvas {
     /// Round ends for the lines of an icon.
     round: ID2D1StrokeStyle,
     target: RefCell<Option<ID2D1DCRenderTarget>>,
-    failed: Slot<bool>,
+    /// Window and top of what could not be drawn the last time.
+    failed: RefCell<HashSet<(HWND, i32)>>,
 }
 
 /// One size and weight of text, in pixels.
@@ -61,7 +62,7 @@ impl Canvas {
                 shapes,
                 round,
                 target: RefCell::default(),
-                failed: Slot::new(false),
+                failed: RefCell::default(),
             };
             canvas.target.replace(Some(canvas.target()?));
             Ok(canvas)
@@ -93,9 +94,9 @@ impl Canvas {
         Ok(target)
     }
 
-    /// Draws `area` of a window. Nothing is on the screen before all of it is
+    /// Draws `area` of `window`. Nothing is on the screen before all of it is
     /// drawn. Returns whether it has to be drawn once more.
-    pub fn draw(&self, dc: HDC, area: RECT, act: impl FnOnce(&Pen)) -> bool {
+    pub fn draw(&self, window: HWND, dc: HDC, area: RECT, act: impl FnOnce(&Pen)) -> bool {
         if area.right <= area.left || area.bottom <= area.top {
             return false;
         }
@@ -116,12 +117,13 @@ impl Canvas {
             })()
         };
         let Err(e) = drawn else {
-            self.failed.set(false);
+            self.failed.borrow_mut().remove(&(window, area.top));
             return false;
         };
-        // A new target helps if the old one was lost. Once: not for ever.
+        // A new target helps if the old one was lost. Once for each place: a row
+        // that always fails must not have the others drawn again for ever.
         self.target.replace(None);
-        if self.failed.replace(true) {
+        if !self.failed.borrow_mut().insert((window, area.top)) {
             eprintln!("[inbox] drawing: {e}");
             return false;
         }
@@ -198,40 +200,78 @@ impl Canvas {
         }
     }
 
-    /// Where the letters of a text of this width are.
-    pub fn cells(&self, font: &Font, text: &[u16], width: i32) -> Vec<Cell> {
-        let Ok(layout) = self.layout(font, text, Some(width)) else { return Vec::new() };
-        let mut count = 0;
-        // SAFETY: as in `line_lengths`.
-        let clusters = unsafe {
-            let _ = layout.GetClusterMetrics(None, &mut count);
-            let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); count as usize];
-            if layout.GetClusterMetrics(Some(&mut clusters), &mut count).is_err() {
-                return Vec::new();
-            }
-            clusters
-        };
-        let ends: Vec<usize> = self
-            .line_lengths(&layout)
-            .iter()
-            .scan(0, |end, length| {
-                *end += length;
-                Some(*end)
-            })
-            .collect();
-        let (mut line, mut left, mut at) = (0, 0.0, 0);
-        let mut cells = Vec::with_capacity(clusters.len());
-        for cluster in clusters {
-            while line + 1 < ends.len() && at >= ends[line] {
-                line += 1;
-                left = 0.0;
-            }
-            let length = usize::from(cluster.length);
-            cells.push(Cell { line, left, width: cluster.width, at, length });
-            left += cluster.width;
-            at += length;
+    /// A text of this width that can be marked.
+    pub fn passage(&self, font: &Font, text: &[u16], width: i32) -> Result<Passage> {
+        let layout = self.layout(font, text, Some(width))?;
+        let mut size = DWRITE_TEXT_METRICS::default();
+        // SAFETY: the structure is valid.
+        unsafe { layout.GetMetrics(&mut size)? };
+        Ok(Passage { layout, length: text.len(), height: size.lineCount as i32 * font.height })
+    }
+}
+
+/// A text on the screen. What is drawn, what a point hits and what is marked
+/// all come from the same layout, so the copy is what the eye sees, also at the
+/// end of a line and in a text with two directions.
+pub struct Passage {
+    layout: IDWriteTextLayout,
+    length: usize,
+    pub height: i32,
+}
+
+/// Places in a text, in UTF-16 units.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Hit {
+    /// Start of the letter at the point.
+    pub letter: usize,
+    /// The nearest edge of this letter: where marking begins or ends.
+    pub edge: usize,
+}
+
+impl Passage {
+    pub fn hit(&self, x: i32, y: i32) -> Hit {
+        if y < 0 {
+            return Hit::default();
         }
-        cells
+        if y >= self.height {
+            return Hit { letter: self.length, edge: self.length };
+        }
+        let (mut after, mut inside, mut found) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+        // SAFETY: the places for the answer are valid.
+        if unsafe { self.layout.HitTestPoint(x as f32, y as f32, &mut after, &mut inside, &mut found) }.is_err() {
+            return Hit::default();
+        }
+        let letter = found.textPosition as usize;
+        let edge = letter + if after.as_bool() { found.length as usize } else { 0 };
+        Hit { letter: letter.min(self.length), edge: edge.min(self.length) }
+    }
+
+    /// The areas of a part of the text. One line has several of them if the
+    /// part has two directions.
+    pub fn areas(&self, from: usize, to: usize) -> Vec<RECT> {
+        if from >= to {
+            return Vec::new();
+        }
+        let (from, length, mut count) = (from as u32, (to - from) as u32, 0);
+        // SAFETY: the first call asks for the number, the second one has the room.
+        let found = unsafe {
+            let _ = self.layout.HitTestTextRange(from, length, 0.0, 0.0, None, &mut count);
+            let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+            match self.layout.HitTestTextRange(from, length, 0.0, 0.0, Some(&mut found), &mut count) {
+                Ok(()) => found,
+                Err(_) => return Vec::new(),
+            }
+        };
+        let edge = |at: f32| at.round() as i32;
+        found
+            .iter()
+            .map(|part| RECT {
+                left: edge(part.left),
+                top: edge(part.top),
+                right: edge(part.left + part.width),
+                bottom: edge(part.top + part.height),
+            })
+            .collect()
     }
 }
 
@@ -303,6 +343,10 @@ impl Pen<'_> {
             .and_then(|layout| self.put(&layout, color, area.left, area.top, side));
     }
 
+    pub fn passage(&self, passage: &Passage, color: u32, left: i32, top: i32) {
+        let _ = self.put(&passage.layout, color, left, top, Side::Left);
+    }
+
     fn put(&self, layout: &IDWriteTextLayout, color: u32, left: i32, top: i32, side: Side) -> Result<()> {
         unsafe {
             layout.SetTextAlignment(match side {
@@ -334,5 +378,81 @@ impl Pen<'_> {
             self.target.DrawGeometry(&path, &self.brush(color)?, thick, &self.canvas.round);
             Result::Ok(())
         })();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn passage(text: &str, width: i32) -> (Passage, Vec<u16>) {
+        let canvas = Canvas::new().unwrap();
+        let font = canvas.font("Segoe UI", 15, false, 25).unwrap();
+        let text = wide(text);
+        (canvas.passage(&font, &text, width).unwrap(), text)
+    }
+
+    /// Every letter is marked on the screen exactly if it is copied, for all
+    /// ways to pull the pointer over the text.
+    fn marks_what_it_copies(text: &str, width: i32) {
+        let (passage, _) = passage(text, width);
+        let points: Vec<(i32, i32)> =
+            (0..passage.height / 25).flat_map(|line| (0..width).step_by(3).map(move |x| (x, line * 25 + 12))).collect();
+        let edges: std::collections::BTreeSet<usize> = points.iter().map(|&(x, y)| passage.hit(x, y).edge).collect();
+        let mut looked = 0;
+        for &from in &edges {
+            for &to in edges.range(from..) {
+                let areas = passage.areas(from, to);
+                for &(x, y) in &points {
+                    // Beside the text there is no letter, and at the very edge
+                    // of one a pixel belongs to both.
+                    let near = [x - 1, x, x + 1].map(|x| passage.hit(x, y).letter);
+                    if near[0] != near[2] || !passage.areas(near[1], near[1] + 1).iter().any(|a| x > a.left && x < a.right - 1) {
+                        continue;
+                    }
+                    looked += 1;
+                    let marked = areas.iter().any(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom);
+                    assert_eq!(marked, (from..to).contains(&near[1]), "{text:?} {from}..{to} at {x},{y}");
+                }
+            }
+        }
+        assert!(looked > 1000, "{text:?}: {looked}");
+    }
+
+    #[test]
+    fn the_last_letter_of_a_wrapped_line_is_marked() {
+        let (passage, text) = passage("가나다라마바사아자차카타파하가나다라마바사아자차카타파하", 120);
+        assert!(passage.height >= 50);
+        let second = passage.hit(0, 37).edge;
+        assert!(second > 1 && second < text.len());
+        // Pulled past the end of the first line: all of it, and no more.
+        assert_eq!(passage.hit(119, 12).edge, second);
+        assert_eq!(passage.hit(5000, 12), Hit { letter: second - 1, edge: second });
+        assert_eq!((passage.hit(5, -1).edge, passage.hit(5, 9999).edge), (0, text.len()));
+        assert!(passage.areas(3, 3).is_empty());
+    }
+
+    #[test]
+    fn what_is_marked_is_what_is_copied() {
+        marks_what_it_copies("안녕하세요, 금요일 회의에서 볼 자료를 보냅니다.", 110);
+        marks_what_it_copies("회의 שלום עולם 3시 abc", 400);
+        marks_what_it_copies("abc שלום 123 عالم 가나", 90);
+    }
+
+    #[test]
+    fn a_row_that_always_fails_is_drawn_twice_at_most() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+        let canvas = Canvas::new().unwrap();
+        let (window, none) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let row = |top| RECT { left: 0, top, right: 50, bottom: top + 20 };
+        // SAFETY: a picture in memory, deleted at the end.
+        let good = unsafe { CreateCompatibleDC(none) };
+        assert!(canvas.draw(window, none, row(0), |_| {}));
+        assert!(!canvas.draw(window, good, row(20), |_| {}));
+        assert!(!canvas.draw(window, none, row(0), |_| {}), "another row must not start it again");
+        // Once it worked, it may try again.
+        assert!(!canvas.draw(window, good, row(0), |_| {}));
+        assert!(canvas.draw(window, none, row(0), |_| {}));
+        unsafe { DeleteDC(good) };
     }
 }
