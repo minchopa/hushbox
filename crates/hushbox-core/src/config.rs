@@ -94,7 +94,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("config parse: {e}"))?;
+                let mut cfg: Config = toml::from_str(&text).map_err(|e| parse_error(&text, &e))?;
+                // Edited by hand it may hold more than the settings screen can be sent.
+                mute::bound(&mut cfg.mute);
                 // Every version with the new default also writes this key.
                 let old_file = !toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("notification_preview"));
                 if old_file && cfg.grace_secs == OLD_DEFAULT_GRACE_SECS {
@@ -202,6 +204,17 @@ impl Config {
     pub fn account_poll_secs(&self, account: &AccountConfig) -> u64 {
         account.poll_secs.unwrap_or(self.poll_secs)
     }
+}
+
+/// Where the file cannot be read, and nothing more: the message of `toml`
+/// quotes the line, which may hold an address, and this text is logged.
+fn parse_error(text: &str, error: &toml::de::Error) -> String {
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return "config parse error".into();
+    };
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+    format!("config parse error at line {line}, col {col}")
 }
 
 pub fn validate_account_id(id: &str) -> Result<(), String> {
@@ -360,6 +373,55 @@ mod tests {
             assert!(now + wait_secs(secs) > now);
         }
         assert_eq!(wait_secs(DEFAULT_GRACE_SECS), Duration::from_secs(DEFAULT_GRACE_SECS));
+    }
+
+    #[test]
+    fn a_parse_error_tells_the_place_and_quotes_nothing() {
+        let dir = std::env::temp_dir().join(format!("gd-cfg-parse-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for text in [
+            // Syntax errors on the line of an address.
+            "mute = [\"secret.person@corp.example\"\n",
+            "[labels]\n\"secret.person@corp.example\" = 회사\n",
+            "[labels]\nsecret.person@corp.example = \"a\"\n",
+            "[labels]\n\"secret.person@corp.example\" = \"a\"\n\"secret.person@corp.example\" = \"b\"\n",
+            // Well formed, but of the wrong type: serde names the value.
+            "mute = \"secret.person@corp.example\"\n",
+            "poll_secs = \"secret.person@corp.example\"\n",
+            "notification_preview = \"secret.person@corp.example\"\n",
+            "[labels]\n\"secret.person@corp.example\" = 1\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = Config::load(&path).unwrap_err();
+            assert!(error.starts_with("config parse error at line "), "{error}");
+            for part in ["secret", "person", "corp", "@"] {
+                assert!(!error.contains(part), "{text:?}: {error}");
+            }
+            let change = Config::change_file(&path, &SettingChange::UpdateCheck(true)).unwrap_err();
+            assert_eq!(change, error);
+        }
+        // Lines count from 1, columns in characters.
+        fs::write(&path, "poll_secs = 60\n[labels]\n\"가나\" = 다\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap_err(), "config parse error at line 3, col 8");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_mute_list_made_by_hand_is_cut_when_read() {
+        let dir = std::env::temp_dir().join(format!("gd-cfg-mute-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut entries = vec![format!("\"{}@x.example\"", "a".repeat(100_000)), "\"a\\u0001@x.example\"".into()];
+        entries.extend((0..mute::MAX_MUTED + 100).map(|i| format!("\"{i}@x.example\"")));
+        fs::write(&path, format!("mute = [{}]\n", entries.join(", "))).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.mute.len(), mute::MAX_MUTED);
+        // Entries that can name nobody go first, so they take no place.
+        assert_eq!((cfg.mute[0].as_str(), cfg.mute[499].as_str()), ("0@x.example", "499@x.example"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

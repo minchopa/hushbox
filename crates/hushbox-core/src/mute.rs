@@ -28,6 +28,14 @@ pub fn normalize(entry: &str) -> Option<String> {
     Some(format!("{name}@{host}"))
 }
 
+/// Cuts a list read from the file to what the settings screen can be sent in
+/// one IPC frame. An entry that is too long, or holds control characters, can
+/// name nobody.
+pub fn bound(entries: &mut Vec<String>) {
+    entries.retain(|e| e.len() <= MAX_ENTRY && !e.chars().any(char::is_control));
+    entries.truncate(MAX_MUTED);
+}
+
 /// The domain entry that covers `address`.
 pub fn domain_of(address: &str) -> Option<String> {
     let (_, host) = address.rsplit_once('@')?;
