@@ -80,7 +80,7 @@ impl MailAccount {
     }
 
     fn observe(&mut self, feed: &AtomFeed) -> PollAction {
-        self.unread = feed.entries.len();
+        self.unread = feed.full_count.unwrap_or(0).max(feed.entries.len());
         self.mails =
             feed.entries.iter().take(MAX_ACCOUNT_MAILS).map(|e| InboxMail::new(&self.email, e)).collect();
         match self.tracker.observe(&feed.entries) {
@@ -359,6 +359,7 @@ impl SessionRuntime {
         // that had it, its mails are not shown: it may be signed out.
         for other in self.accounts.iter_mut().filter(|a| a.index == index && !a.seen && a.email != email) {
             other.mails = Vec::new();
+            other.unread = 0;
         }
         match self.accounts.iter_mut().find(|a| a.email == email) {
             Some(account) => {

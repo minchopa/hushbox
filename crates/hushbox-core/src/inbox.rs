@@ -30,6 +30,8 @@ pub struct InboxMail {
     /// Gmail's id of the message in hexadecimal; empty if the feed had none.
     pub id: String,
     pub sender: String,
+    /// Address of the sender; empty if the feed had none that can be used.
+    pub address: String,
     pub subject: String,
     pub snippet: String,
     /// Unix seconds; 0: unknown.
@@ -45,15 +47,37 @@ impl fmt::Debug for InboxMail {
 
 impl InboxMail {
     pub fn new(account: &str, entry: &AtomEntry) -> Self {
-        let text = MailPreview::from(entry);
+        let text = MailPreview::long(entry);
         Self {
             account: account.into(),
             id: entry.link.as_deref().and_then(message_id).unwrap_or_default(),
             sender: text.sender,
+            address: entry.email.as_deref().filter(|a| is_address(a)).unwrap_or_default().into(),
             subject: text.subject,
             snippet: text.snippet,
             time: entry.modified.as_deref().and_then(unix_time).unwrap_or(0),
         }
+    }
+}
+
+/// One plain address. Anything that could name a second one is refused.
+fn is_address(text: &str) -> bool {
+    text.len() <= 254
+        && text.split_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'))
+        && text.chars().all(|c| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.@".contains(c))
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxAccount {
+    pub email: String,
+    /// All unread mails of the inbox, also those that are not on the list.
+    pub unread: usize,
+}
+
+/// Keeps addresses out of logs.
+impl fmt::Debug for InboxAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InboxAccount")
     }
 }
 
@@ -72,7 +96,7 @@ pub struct InboxState {
     pub status: InboxStatus,
     /// Unix seconds of the last answer from Gmail; 0: none yet.
     pub synced_at: i64,
-    pub accounts: u32,
+    pub accounts: Vec<InboxAccount>,
     /// Newest first.
     pub mails: Vec<InboxMail>,
     /// Gmail is starting, or waits for the account to be confirmed.
@@ -135,11 +159,14 @@ pub fn unix_time(text: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    // Days since 1970-01-01 in the Gregorian calendar, with years that start
-    // in March so that the leap day comes last.
+    Some(days(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// Days since 1970-01-01 in the Gregorian calendar, with years that start in
+/// March so that the leap day comes last.
+fn days(year: i64, month: i64, day: i64) -> i64 {
     let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
-    let days = 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 1 - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 1 - 719_468
 }
 
 /// A local date and time, as the operating system converts it.
@@ -152,15 +179,35 @@ pub struct LocalTime {
     pub minute: u32,
 }
 
-/// The time today, the date this year, else the full date.
-pub fn short_time(time: LocalTime, now: LocalTime) -> String {
-    if (time.year, time.month, time.day) == (now.year, now.month, now.day) {
-        format!("{:02}:{:02}", time.hour, time.minute)
-    } else if time.year == now.year {
-        format!("{}월 {}일", time.month, time.day)
-    } else {
-        format!("{}. {}. {}.", time.year, time.month, time.day)
+impl LocalTime {
+    fn days_before(self, now: Self) -> i64 {
+        let days = |t: Self| days(t.year.into(), t.month.into(), t.day.into());
+        days(now) - days(self)
     }
+
+    fn clock(self) -> String {
+        let half = if self.hour < 12 { "오전" } else { "오후" };
+        format!("{half} {}:{:02}", (self.hour + 11) % 12 + 1, self.minute)
+    }
+
+    fn date(self, now: Self) -> String {
+        match self.days_before(now) {
+            0 => "오늘".into(),
+            1 => "어제".into(),
+            _ if self.year == now.year => format!("{}월 {}일", self.month, self.day),
+            _ => format!("{}. {}. {}.", self.year, self.month, self.day),
+        }
+    }
+}
+
+/// The time today, else the date.
+pub fn short_time(time: LocalTime, now: LocalTime) -> String {
+    if time.days_before(now) == 0 { time.clock() } else { time.date(now) }
+}
+
+/// The date and the time.
+pub fn long_time(time: LocalTime, now: LocalTime) -> String {
+    format!("{} {}", time.date(now), time.clock())
 }
 
 /// What an empty list says instead of nothing: a title and what to do.
@@ -173,9 +220,9 @@ pub fn empty_text(state: &InboxState) -> Option<(&'static str, &'static str)> {
         InboxStatus::NeedLogin => ("Gmail에 로그인하세요", "로그인하면 새 메일이 여기에 나타납니다."),
         InboxStatus::Checking => ("메일을 확인하는 중입니다", "처음이라면 Gmail을 열어 로그인하세요."),
         InboxStatus::Offline => {
-            ("메일을 확인하지 못했습니다", "인터넷 연결을 살펴보세요. Gmail을 열어 볼 수도 있습니다.")
+            ("메일을 확인하지 못했습니다", "인터넷 연결을 살펴보세요.\nGmail을 열어 볼 수도 있습니다.")
         }
-        InboxStatus::Ok => ("읽지 않은 메일이 없습니다", "새 메일이 오면 여기에 나타납니다. 지난 메일은 Gmail에서 보세요."),
+        InboxStatus::Ok => ("읽지 않은 메일이 없습니다", "새 메일이 오면 여기에 나타납니다.\n지난 메일은 Gmail에서 보세요."),
     })
 }
 
@@ -208,18 +255,19 @@ pub fn arrived(before: &InboxState, after: &InboxState) -> Vec<InboxMail> {
     after.mails.iter().filter(|m| m.time >= since && !known(m)).cloned().collect()
 }
 
-/// The line above the list. `synced`: the time of the last answer.
+/// Beside the title of the list. `synced`: the time of the last answer.
 pub fn status_line(state: &InboxState, synced: Option<String>) -> String {
     let what = match state.status {
         _ if state.opening => return "Gmail을 여는 중".into(),
         InboxStatus::NeedLogin => return "로그인 필요".into(),
         InboxStatus::Checking => return "확인 중".into(),
-        InboxStatus::Offline => "연결 안 됨".into(),
-        InboxStatus::Ok => format!("안 읽은 메일 {}통", state.mails.len()),
+        InboxStatus::Offline => "연결 안 됨",
+        InboxStatus::Ok => "",
     };
     match synced {
+        Some(time) if what.is_empty() => format!("{time} 확인"),
         Some(time) => format!("{what} · {time} 확인"),
-        None => what,
+        None => what.into(),
     }
 }
 
@@ -232,6 +280,7 @@ mod tests {
             id: "tag:1".into(),
             title: "제목 <b>\u{202e}\n둘".into(),
             author: Some("Kim\u{7}".into()),
+            email: Some("kim@example.invalid".into()),
             link: Some(link.into()),
             modified: Some(modified.into()),
             summary: Some("<script>x()</script><p>본문 &amp; 끝</p>".into()),
@@ -246,6 +295,10 @@ mod tests {
         assert_eq!((mail.sender.as_str(), mail.subject.as_str()), ("Kim", "제목 <b> 둘"));
         assert_eq!(mail.snippet, "본문 & 끝");
         assert_eq!(format!("{mail:?}"), "InboxMail");
+        assert_eq!(mail.address, "kim@example.invalid");
+        for bad in ["", "kim", "@b", "a@", "a@b@c", "a@b,c@d", "a@b c", "<a@b>", "a@b\n", "a@b;c"] {
+            assert!(!is_address(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -303,19 +356,20 @@ mod tests {
 
     #[test]
     fn the_largest_state_fits_a_frame() {
-        let long = |n: usize| "\"가🙂".chars().cycle().take(n).collect::<String>();
+        let long = |n: usize| "🙂".chars().cycle().take(n).collect::<String>();
         let mail = InboxMail {
             account: "a".repeat(320),
             id: "f".repeat(32),
             sender: long(40),
-            subject: long(80),
-            snippet: long(120),
+            address: "a".repeat(254),
+            subject: long(150),
+            snippet: long(250),
             time: i64::MIN,
         };
         let state = InboxState {
             status: InboxStatus::Ok,
             synced_at: 0,
-            accounts: 10,
+            accounts: vec![InboxAccount { email: "a".repeat(320), unread: usize::MAX }; 10],
             mails: vec![mail; MAX_SHOWN_MAILS],
             opening: false,
             gmail_open: false,
@@ -334,7 +388,7 @@ mod tests {
     #[test]
     fn only_mail_that_came_in_is_new() {
         let mail = |id: &str, time| InboxMail { id: id.into(), time, ..InboxMail::new("a", &entry("", "")) };
-        let state = |status, synced_at, mails| InboxState { status, synced_at, accounts: 1, mails, opening: false, gmail_open: false };
+        let state = |status, synced_at, mails| InboxState { status, synced_at, accounts: Vec::new(), mails, opening: false, gmail_open: false };
         let ids = |before: &InboxState, after: &InboxState| arrived(before, after).into_iter().map(|m| m.id).collect::<Vec<_>>();
         let before = state(InboxStatus::Ok, 10_000, vec![mail("1", 9_000)]);
         let after = state(InboxStatus::Ok, 10_060, vec![mail("3", 10_050), mail("2", 9_500), mail("4", 5_000), mail("1", 9_000)]);
@@ -348,14 +402,18 @@ mod tests {
     #[test]
     fn times_and_status_are_short() {
         let now = LocalTime { year: 2026, month: 12, day: 28, hour: 9, minute: 5 };
-        assert_eq!(short_time(now, now), "09:05");
-        assert_eq!(short_time(LocalTime { day: 27, ..now }, now), "12월 27일");
+        assert_eq!(short_time(now, now), "오전 9:05");
+        assert_eq!(long_time(LocalTime { hour: 0, ..now }, now), "오늘 오전 12:05");
+        assert_eq!(long_time(LocalTime { day: 27, hour: 12, ..now }, now), "어제 오후 12:05");
+        assert_eq!(short_time(LocalTime { day: 26, ..now }, now), "12월 26일");
+        assert_eq!(short_time(LocalTime { year: 2026, month: 12, day: 31, ..now }, LocalTime { year: 2027, month: 1, day: 1, ..now }), "어제");
+        assert_eq!(short_time(LocalTime { day: 29, ..now }, now), "12월 29일", "a clock that is behind");
         assert_eq!(short_time(LocalTime { year: 2025, ..now }, now), "2025. 12. 28.");
         let mut state = InboxState {
-            status: InboxStatus::Ok, synced_at: 1, accounts: 1, mails: Vec::new(), opening: false, gmail_open: false,
+            status: InboxStatus::Ok, synced_at: 1, accounts: Vec::new(), mails: Vec::new(), opening: false, gmail_open: false,
         };
         assert!(empty_text(&state).unwrap().1.contains("새 메일이 오면"));
-        assert_eq!(status_line(&state, Some("09:05".into())), "안 읽은 메일 0통 · 09:05 확인");
+        assert_eq!(status_line(&state, Some("09:05".into())), "09:05 확인");
         state.status = InboxStatus::NeedLogin;
         assert!(status_line(&state, None).contains("로그인"));
         assert!(empty_text(&state).unwrap().0.contains("로그인"));

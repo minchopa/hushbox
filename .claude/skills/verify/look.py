@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pictures of every window of the debug build with invented Korean mail, on a
-virtual screen: list, wide list, a mail coming in, empty list, settings; dark
-and light. Checks only that the steps happen; look at the pictures yourself.
+virtual screen: the three panes, a mail coming in, a search, one account, two
+narrower windows, an empty list and the settings; dark and light. Checks only
+that the steps happen; look at the pictures yourself.
 Needs Xvnc, dbus-run-session, python3-gi. Usage: look.py FOLDER"""
 import datetime
 import os
@@ -18,11 +19,14 @@ from xml.sax.saxutils import escape
 here = pathlib.Path(__file__).resolve()
 target = here.parents[3] / "target/debug"
 MAILS = [
-    [("김하늘", "주간 회의 자료 공유드립니다", "내일 회의에서 볼 자료를 첨부했습니다. 3쪽 일정표를 먼저 확인해 주세요.", 24),
+    [("김하늘", "금요일 회의 자료 공유드려요", "안녕하세요, 김하늘입니다. 금요일 회의에서 볼 자료와 안건을 정리해 보내드립니다. "
+      "3쪽 일정표를 먼저 확인해 주세요. 의견이나 고칠 곳이 있으면 목요일 오후까지 답장 부탁드립니다. 장소는 4층 대회의실이고 오전 10시 30분에 시작합니다.", 24),
      ("한빛디자인", "[견적] 홈페이지 개편 2차 견적서", "요청하신 항목을 반영해 다시 보내드립니다. 유효 기간은 1월 15일까지입니다.", 190),
-     ("GitHub", "[sample/app] Release v1.4.0 is available", "What's new: faster start, smaller download and a fix for the settings window.", 1700)],
+     ("GitHub", "[sample/app] Release v1.4.0 is available", "What's new: faster start, smaller download and a fix for the settings window.", 1700),
+     ("이지우", "주말 모임 장소와 시간", "토요일 저녁 6시, 역 3번 출구 앞에서 만나요. 늦으면 미리 알려 주세요.", 2900),
+     ("최민준", "프로젝트 일정 변경 안내", "디자인 검토가 길어져 일정이 한 주 밀렸습니다. 바뀐 일정표를 확인해 주세요.", 4400)],
     [("박서준", "점심 같이 하실래요?", "12시 반에 1층에서 봬요. 새로 생긴 국숫집이 괜찮다고 합니다.", 65),
-     ("도서관", "대출하신 책의 반납일이 다가옵니다", "반납일은 1월 3일입니다. 연장은 홈페이지에서 한 번 할 수 있습니다.", 3100)],
+     ("시립도서관", "대출하신 책의 반납일이 다가옵니다", "반납일은 1월 3일입니다. 연장은 홈페이지에서 한 번 할 수 있습니다.", 3100)],
 ]
 ARRIVES = ("이지은", "계약서 최종본 확인 부탁드립니다", "수정한 계약서를 보내드립니다. 오늘 안에 답을 주시면 바로 진행하겠습니다.", 0)
 BUS = """<busconfig><type>session</type><listen>unix:path=%s/run/bus</listen>
@@ -39,7 +43,7 @@ def feed(folder, accounts):
             f"<entry><id>tag:{index}-{escape(subject)}</id><title>{escape(subject)}</title>"
             f'<link rel="alternate" href="https://mail.google.com/mail/u/0?message_id={index + 1}{minutes:x}&amp;view=conv"/>'
             f"<modified>{now - datetime.timedelta(minutes=minutes):%Y-%m-%dT%H:%M:%SZ}</modified>"
-            f"<author><name>{escape(sender)}</name></author><summary>{escape(body)}</summary></entry>"
+            f"<author><name>{escape(sender)}</name><email>sender{minutes}@example.com</email></author><summary>{escape(body)}</summary></entry>"
             for sender, subject, body, minutes in mails)
         (folder / "new").write_text(text)
         (folder / "new").rename(folder / f"{index}.xml")
@@ -87,6 +91,13 @@ def shot(name):
     print(f"{'PASS' if ok else 'FAIL'}  {theme}-{name}.png", flush=True)
 
 
+def act(what):
+    global fails
+    ok = subprocess.run([sys.executable, here.with_name("x11.py"), what, "Hushbox"]).returncode == 0
+    fails += not ok
+    time.sleep(1)
+
+
 def start(*args):
     with open(T / "log", "w") as log:
         return subprocess.Popen([target / "hushbox-daemon", "--mock", *args], stdout=log, stderr=log)
@@ -107,7 +118,7 @@ def screen(size):
     return process
 
 
-x = screen("1300x860")
+x = screen("1180x860")
 try:
     feed(T / "feed", MAILS)
     daemon = start("--show")
@@ -116,10 +127,20 @@ try:
     feed(T / "feed", [[ARRIVES] + MAILS[0], MAILS[1]])
     time.sleep(3.5)
     shot("arrival")
-    for name, width in (("narrow", "400"), ("wide", "1300")):
-        subprocess.run([sys.executable, here.with_name("x11.py"), f"size:{width}x860", "Hushbox"])
-        time.sleep(1)
+    act("click:400,75")
+    act("type:회의")
+    shot("search")
+    act("type:없음")
+    shot("search-empty")
+    act("type:<Escape>")
+    act("click:100,202")
+    act("click:900,700")
+    shot("account")
+    act("click:100,122")
+    for name, width in (("medium", 820), ("narrow", 440)):
+        act(f"size:{width}x860")
         shot(name)
+    act("size:1180x760")
     feed(T / "feed", [[], []])
     time.sleep(3.5)
     shot("empty")

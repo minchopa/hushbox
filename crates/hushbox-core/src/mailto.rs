@@ -1,7 +1,6 @@
 //! `mailto:` links from other programs. They come from web pages and
 //! documents, so only the fields of a plain draft are passed on.
 
-use crate::service::GMAIL_ENTRY_URL;
 use url::Url;
 
 /// Longest accepted link. Windows allows about 32,000 characters on a command
@@ -51,14 +50,33 @@ pub fn compose_url_at(base: &str, raw: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// The draft in the first account, the one that a plain start opens too.
-pub fn compose_url(raw: &str) -> Option<String> {
-    compose_url_at(GMAIL_ENTRY_URL, raw)
+/// A link for a draft to one address.
+pub fn draft_link(to: &str, subject: &str) -> String {
+    let encode = |text: &str| -> String {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@');
+        text.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+    };
+    format!("mailto:{}?subject={}", encode(to), encode(subject))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::GMAIL_ENTRY_URL;
+
+    fn compose_url(raw: &str) -> Option<String> {
+        compose_url_at(GMAIL_ENTRY_URL, raw)
+    }
+
+    #[test]
+    fn an_answer_cannot_add_fields() {
+        let raw = draft_link("a+b@example.invalid", "Re: 1+1 & x?bcc=c@example.invalid");
+        let link = link(&raw);
+        let url = Url::parse(&link).unwrap();
+        assert_eq!(url.path(), "a%2Bb@example.invalid");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, [("subject".into(), "Re: 1+1 & x?bcc=c@example.invalid".into())]);
+    }
 
     fn link(raw: &str) -> String {
         let url = Url::parse(&compose_url(raw).unwrap()).unwrap();

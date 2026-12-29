@@ -26,9 +26,13 @@ pub const MAX_PREVIEWS: usize = 3;
 
 const SENDER_CHARS: usize = 40;
 const SUBJECT_CHARS: usize = 80;
+const NO_SUBJECT: &str = "제목 없음";
 /// For one of several mails in a list.
 const LISTED_SUBJECT_CHARS: usize = 40;
 const SNIPPET_CHARS: usize = 120;
+/// For the list window, which has more room. Gmail's feed has about 200.
+const LONG_SUBJECT_CHARS: usize = 150;
+const LONG_SNIPPET_CHARS: usize = 250;
 /// No more than this much of one field is looked at.
 const INPUT_CHARS: usize = 4000;
 
@@ -48,11 +52,21 @@ impl fmt::Debug for MailPreview {
 
 impl MailPreview {
     pub fn new(sender: &str, subject: &str, snippet: &str) -> Self {
+        Self::sized(sender, subject, snippet, SUBJECT_CHARS, SNIPPET_CHARS)
+    }
+
+    /// As the list window shows it.
+    pub fn long(entry: &AtomEntry) -> Self {
+        let text = |text: &Option<String>| text.clone().unwrap_or_default();
+        Self::sized(&text(&entry.author), &entry.title, &text(&entry.summary), LONG_SUBJECT_CHARS, LONG_SNIPPET_CHARS)
+    }
+
+    fn sized(sender: &str, subject: &str, snippet: &str, subject_chars: usize, snippet_chars: usize) -> Self {
         let or = |text: String, empty: &str| if text.is_empty() { empty.into() } else { text };
         Self {
             sender: or(one_line(sender, SENDER_CHARS), "보낸 사람 없음"),
-            subject: or(one_line(subject, SUBJECT_CHARS), "제목 없음"),
-            snippet: one_line(&strip_html(snippet), SNIPPET_CHARS),
+            subject: or(one_line(subject, subject_chars), NO_SUBJECT),
+            snippet: one_line(&strip_html(snippet), snippet_chars),
         }
     }
 
@@ -69,6 +83,15 @@ impl From<&AtomEntry> for MailPreview {
             &entry.title,
             entry.summary.as_deref().unwrap_or(""),
         )
+    }
+}
+
+/// The subject of an answer.
+pub fn reply_subject(subject: &str) -> String {
+    match subject {
+        NO_SUBJECT => "Re:".into(),
+        _ if subject.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("re:")) => subject.into(),
+        _ => format!("Re: {subject}"),
     }
 }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+- The inbox window is now a mail app with three panes: accounts on the left, the list in the middle, and the selected mail on the right. A smaller window shows two panes or only the list.
+- Click an account to see only its mail. Each one shows how many unread mails it has.
+- Search as you type: sender, address, subject, text and account. It looks through the recent unread mails that Gmail's feed brings.
+- The right pane shows the subject, the sender with address, the time and the start of the text. 「Gmail에서 열기」 opens the mail. 「답장」 opens a new draft to the sender in the right account. It is not part of the conversation, because the feed does not say what Gmail needs for that.
+- In the three-pane window a click selects a mail; a double click or Enter opens it. In a smaller window a click opens it, as before.
+- New colours for the dark and the light theme, also in the settings window. On Windows 10 and 11 the title bar follows the theme.
+- Fixed: a click between two mails could open one of them, and a mail lost its 「새 메일」 mark when its text changed.
+
 ## 0.7.0
 
 - New look for the inbox window: a card for each mail with the sender's initial, a dot for unread mail, clear type sizes and a dark and a light theme that follow the system. In a wide window the mails keep to a column in the middle.

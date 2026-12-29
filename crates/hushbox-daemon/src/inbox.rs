@@ -8,7 +8,7 @@ use crate::poller::PollState;
 use crate::slot::{self, SlotState};
 use crate::tray::TrayCommand;
 use crate::{viewer, Daemon};
-use hushbox_core::inbox::{newest, InboxState, InboxStatus, INBOX_PROFILE_ID};
+use hushbox_core::inbox::{newest, InboxAccount, InboxState, InboxStatus, INBOX_PROFILE_ID};
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
@@ -133,6 +133,10 @@ impl Daemon {
                 // An account that is gone changes nothing else in the window.
                 self.answer_inbox();
             }
+            IpcMessage::InboxReply { account, id } => {
+                self.reply(&account, id).await;
+                self.answer_inbox();
+            }
             IpcMessage::InboxOpenGmail => self.open_account("").await,
             IpcMessage::InboxCloseGmail => {
                 if matches!(self.slot, SlotState::Visible { .. }) {
@@ -174,7 +178,11 @@ impl Daemon {
                 PollState::NoCookies | PollState::Stale => InboxStatus::Checking,
             },
             synced_at: session.synced_at,
-            accounts: session.accounts.len() as u32,
+            accounts: session
+                .accounts
+                .iter()
+                .map(|a| InboxAccount { email: a.email.clone(), unread: a.unread })
+                .collect(),
             mails: newest(session.accounts.iter().flat_map(|a| a.mails.iter().cloned()).collect()),
             opening: self.queued_open.is_some()
                 || matches!(

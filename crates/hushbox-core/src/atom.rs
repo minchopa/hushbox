@@ -6,6 +6,8 @@ pub struct AtomEntry {
     pub title: String,
     /// Name of the sender, or the address if there is no name.
     pub author: Option<String>,
+    /// Address of the sender.
+    pub email: Option<String>,
     pub link: Option<String>,
     pub modified: Option<String>,
     pub summary: Option<String>,
@@ -14,6 +16,8 @@ pub struct AtomEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AtomFeed {
     pub title: Option<String>,
+    /// Unread mails in the inbox. The feed itself lists only the newest.
+    pub full_count: Option<usize>,
     pub entries: Vec<AtomEntry>,
 }
 
@@ -45,15 +49,19 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
     }
 
     let mut feed_title = None;
+    let mut full_count = None;
     let mut entries = Vec::new();
     for child in root.children().filter(|n| n.is_element()) {
         let name = child.tag_name().name();
         if local_name_is(name, "title") && feed_title.is_none() {
             feed_title = child.text().map(|s| s.trim().to_string());
+        } else if local_name_is(name, "fullcount") {
+            full_count = child.text().and_then(|s| s.trim().parse().ok());
         } else if local_name_is(name, "entry") {
             let mut id = None;
             let mut title = None;
             let mut author = None;
+            let mut email = None;
             let mut link = None;
             let mut modified = None;
             let mut summary = None;
@@ -71,7 +79,8 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                     };
-                    author = part("name").or_else(|| part("email"));
+                    email = part("email");
+                    author = part("name").or_else(|| email.clone());
                 } else if local_name_is(n, "link") && link.is_none() {
                     let rel = e.attribute("rel").unwrap_or("alternate");
                     if local_name_is(rel, "alternate") {
@@ -88,6 +97,7 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
                     id,
                     title: title.unwrap_or_default(),
                     author,
+                    email,
                     link,
                     modified,
                     summary,
@@ -97,6 +107,7 @@ pub fn parse_atom(input: &str) -> Result<AtomFeed, AtomError> {
     }
     Ok(AtomFeed {
         title: feed_title,
+        full_count,
         entries,
     })
 }
@@ -112,6 +123,7 @@ mod tests {
     const SAMPLE: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
 <feed version="0.3" xmlns="http://purl.org/atom/ns#">
   <title>Gmail - Inbox for test@example.invalid</title>
+  <fullcount>37</fullcount>
   <entry>
     <title>Hello &amp; welcome</title>
     <summary>First line</summary>
@@ -131,7 +143,8 @@ mod tests {
     fn parses_gmail_feed() {
         let feed = parse_atom(SAMPLE).unwrap();
         assert_eq!(feed.title.as_deref(), Some("Gmail - Inbox for test@example.invalid"));
-        assert_eq!(feed.entries.len(), 2);
+        assert_eq!((feed.entries.len(), feed.full_count), (2, Some(37)));
+        assert_eq!(feed.entries[0].email.as_deref(), Some("kim@example.invalid"));
         assert_eq!(feed.entries[0].id, "tag:gmail.google.com,2004:2");
         assert_eq!(feed.entries[0].title, "Hello & welcome");
         assert_eq!(

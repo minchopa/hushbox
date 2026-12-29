@@ -21,11 +21,11 @@ use hushbox_core::inbox::message_url;
 use hushbox_core::ipc::{IpcMessage, ViewerMode};
 use hushbox_core::mailto;
 use hushbox_core::paths::AppPaths;
-use hushbox_core::preview::new_mail_text;
+use hushbox_core::preview::{new_mail_text, reply_subject};
 use hushbox_core::settings::MAX_GRACE_SECS;
 use hushbox_update::proxy::SystemProxies;
 use poller::{build_http_client, fetch_http_feed, PollAction, PollState, ProbeStep, SessionRuntime};
-use hushbox_core::service::{mail_url_for, MAX_ACCOUNTS, SESSION_PROFILE_ID};
+use hushbox_core::service::{mail_url_for, GMAIL_ENTRY_URL, MAX_ACCOUNTS, SESSION_PROFILE_ID};
 use hushbox_update::install::InstallDir;
 use hushbox_update::version::Version;
 use slot::{SlotAction, SlotEvent, SlotState};
@@ -739,10 +739,33 @@ impl Daemon {
     /// Opens a draft for a `mailto` link in a window of its own, in the first
     /// account like a plain open. The main window stays as it is: hidden, or
     /// on the page the user is reading.
+    /// A draft to the sender of a mail, in the account that received it. The
+    /// feed does not have what Gmail needs to add it to the conversation. A
+    /// mail that is gone or names no address is opened instead.
+    async fn reply(&mut self, account: &str, id: String) {
+        let link = self
+            .session
+            .accounts
+            .iter()
+            .filter(|a| a.email == account)
+            .flat_map(|a| &a.mails)
+            .find(|mail| !id.is_empty() && mail.id == id && !mail.address.is_empty())
+            .map(|mail| mailto::draft_link(&mail.address, &reply_subject(&mail.subject)));
+        match (link, self.session.resolve_open_index(account)) {
+            (Some(link), Ok(index)) => self.compose_at(&mail_url_for(index), &link).await,
+            _ => self.open_mail(account, Some(id)).await,
+        }
+    }
+
     async fn compose(&mut self, link: &str) {
+        self.compose_at(GMAIL_ENTRY_URL, link).await;
+    }
+
+    /// `base`: the page of the account that the draft is for.
+    async fn compose_at(&mut self, base: &str, link: &str) {
         let url = match &self._mock_server {
             Some(server) => mailto::compose_url_at(&format!("{}/compose", server.session_base()), link),
-            None => mailto::compose_url(link),
+            None => mailto::compose_url_at(base, link),
         };
         let Some(url) = url else {
             println!("[daemon] compose_refused");

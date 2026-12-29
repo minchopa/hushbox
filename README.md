@@ -7,7 +7,7 @@ Hushbox currently supports Gmail and Google Workspace. Service-specific endpoint
 ## Features
 
 - Multi-account support the Google way: one shared WebView profile holds a Google multi-login session. Add an account in Gmail's own account menu ("Add another account"); sign out in Gmail to remove it.
-- Light inbox window: the unread mails of every account with sender, subject and the start of the text, drawn with native controls instead of a WebView. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. A click on a mail opens it in Gmail.
+- Light inbox window: accounts, a searchable list of their unread mails and a preview of the selected one, drawn with native controls instead of a WebView. A smaller window shows two panes or only the list. Closing it minimizes it, so it stays in the dock or taskbar and comes back at once. 「Gmail에서 열기」 opens the mail in Gmail, 「답장」 a draft to its sender.
 - System tray that shows the inbox window, lists every signed-in account with its unread count, switches the open window to that account (`/mail/u/N/`), checks mail now, opens the settings, and quits.
 - Background notifications via lightweight Atom feed polling while the viewer is not running.
 - Safe external links: only Google/Gmail pages, and your company's sign-in pages while you sign in, stay in the app; other links are validated and opened in the system browser.

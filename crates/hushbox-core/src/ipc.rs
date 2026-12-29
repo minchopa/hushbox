@@ -128,6 +128,11 @@ pub enum IpcMessage {
         account: String,
         id: String,
     },
+    /// Open a draft to the sender of a mail. Nothing is sent.
+    InboxReply {
+        account: String,
+        id: String,
+    },
     InboxOpenGmail,
     /// Close Gmail now and free its memory.
     InboxCloseGmail,
@@ -188,6 +193,7 @@ impl fmt::Debug for IpcMessage {
             IpcMessage::SettingsState { .. } => write!(f, "SettingsState"),
             // An address and mail text: never shown.
             IpcMessage::InboxOpenMail { .. } => write!(f, "InboxOpenMail"),
+            IpcMessage::InboxReply { .. } => write!(f, "InboxReply"),
             IpcMessage::InboxOpenGmail => write!(f, "InboxOpenGmail"),
             IpcMessage::InboxCloseGmail => write!(f, "InboxCloseGmail"),
             IpcMessage::InboxRefresh => write!(f, "InboxRefresh"),

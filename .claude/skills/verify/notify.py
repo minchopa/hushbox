@@ -240,8 +240,8 @@ def inbox():
           f"{pss(only_list):.0f} MB")
     press = pointer()[3]
     # Without a window manager the window is at 0,0. Look at inbox.png if the
-    # layout changed and this misses the first mail.
-    press(200, 140)
+    # layout changed and this misses the button of the first mail.
+    press(1010, 141)
     check("a click on a mail opens it in Gmail",
           wait(lambda: "mail=true" in log() and "spawning->visible" in log()))
     time.sleep(2)

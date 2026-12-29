@@ -51,12 +51,12 @@ memory() { # MB of the daemon (RSS: it hides its PSS) and of all window processe
 below() { local m; m=$(memory); echo "  $m MB (limit $1)"; [ "$m" -le "$1" ]; }
 start() { : > "$T/log"; "$bin" --mock "$@" >> "$T/log" 2>&1 & pid=$!; }
 again() { "$bin" --mock "$@" > /dev/null 2>&1; }
-close_gmail() { # clicks the button; its place is counted from the right edge
+close_gmail() { # clicks the button; its place is counted from the lower left corner
   js "$GMAIL.forEach(w=>w.minimize())" > /dev/null; sleep 0.5 # they cover the list
   js "$LIST[0].activate(global.display.get_current_time_roundtrip())" > /dev/null; sleep 1
   local at='imports.gi.GLib.get_monotonic_time()' step
   js "global.hbx??=imports.gi.Clutter.get_default_backend().get_default_seat().create_virtual_device(0);1" > /dev/null
-  for step in "notify_absolute_motion($at,r.x+r.width-160,r.y+72)" "notify_button($at,1,1)" "notify_button($at,1,0)"; do
+  for step in "notify_absolute_motion($at,r.x+70,r.y+r.height-109)" "notify_button($at,1,1)" "notify_button($at,1,0)"; do
     js "(()=>{const r=$LIST[0].get_frame_rect();global.hbx.$step})()" > /dev/null; sleep 0.3
   done
   check "the button \"Gmail 닫기\" answers" seen inbox_close_gmail

@@ -2,34 +2,34 @@
    only: the page must stay small. */
 :root {
   color-scheme: light dark;
-  --ground: #f4f5f7;
+  --ground: #f5f6f8;
   --panel: #ffffff;
-  --line: #dfe2e7;
-  --control: #e4e6eb;
+  --line: #e3e6ea;
+  --control: #ffffff;
   --edge: #7f858f;
-  --ink: #1c1c1e;
-  --muted: #5f636b;
-  --heading: #1f5fcc;
-  --mark: #2f6be0;
-  --fill: #2f6be0;
-  --fill-strong: #2459c2;
+  --ink: #15181d;
+  --muted: #5d6470;
+  --heading: #1d4ed8;
+  --mark: #2563eb;
+  --fill: #2563eb;
+  --fill-strong: #1d4ed8;
   --on-fill: #ffffff;
   --error: #c62828;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #1c1c1e;
-    --panel: #242528;
-    --line: #3c3f44;
-    --control: #323438;
+    --ground: #16171a;
+    --panel: #1d1f23;
+    --line: #30333a;
+    --control: #282b31;
     --edge: #8a8e96;
-    --ink: #f0f0f0;
-    --muted: #a0a4ac;
-    --heading: #8ab4f8;
-    --mark: #4285f4;
-    --fill: #2f6be0;
-    --fill-strong: #3d78ea;
+    --ink: #f1f2f4;
+    --muted: #a3a8b2;
+    --heading: #9cc3ff;
+    --mark: #3b82f6;
+    --fill: #2563eb;
+    --fill-strong: #3b74ee;
     --on-fill: #ffffff;
     --error: #ff7878;
   }
@@ -104,8 +104,8 @@ button, select {
   flex: none;
   height: 32px;
   padding: 0 12px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
   background: var(--control);
   color: var(--ink);
   font: inherit;
@@ -124,7 +124,7 @@ button:hover:enabled, select:hover:enabled { background-color: var(--line); }
 button:active:enabled { border-color: var(--edge); }
 button:disabled, select:disabled { background-color: transparent; border-color: var(--line); color: var(--muted); }
 
-button.primary { background: var(--fill); color: var(--on-fill); font-weight: 600; }
+button.primary { background: var(--fill); border-color: transparent; color: var(--on-fill); font-weight: 600; }
 button.primary:hover:enabled, button.primary:active:enabled { background: var(--fill-strong); }
 button.primary:disabled { background: transparent; color: var(--muted); }
 

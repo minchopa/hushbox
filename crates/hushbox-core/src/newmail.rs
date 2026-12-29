@@ -102,6 +102,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             author: None,
+            email: None,
             link: None,
             modified: None,
             summary: None,

@@ -549,6 +549,7 @@ fn viewer_may_send(mode: ViewerMode, msg: &IpcMessage) -> bool {
         ViewerMode::Inbox => matches!(
             msg,
             M::InboxOpenMail { .. }
+                | M::InboxReply { .. }
                 | M::InboxOpenGmail
                 | M::InboxCloseGmail
                 | M::InboxRefresh
@@ -706,6 +707,7 @@ mod tests {
     fn only_the_list_window_may_open_mails() {
         let messages = [
             IpcMessage::InboxOpenMail { account: "a@example.invalid".into(), id: "1".into() },
+            IpcMessage::InboxReply { account: "a@example.invalid".into(), id: "1".into() },
             IpcMessage::InboxOpenGmail,
             IpcMessage::InboxCloseGmail,
             IpcMessage::InboxRefresh,

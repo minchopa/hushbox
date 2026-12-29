@@ -3,6 +3,8 @@
 x11.py close TITLE   ask that window to close, as its X button does
 x11.py visible TITLE whether a window with that title is on screen
 x11.py size:WxH TITLE resize that window
+x11.py click:X,Y TITLE  give that window the keyboard and click at a place of the screen (click2: twice)
+x11.py type:TEXT TITLE  type the text, or one key by its name, as in type:<Escape>
 x11.py shot FILE.png take a picture of the whole display once something is drawn"""
 import ctypes as c
 import sys
@@ -36,6 +38,13 @@ x.XGetWindowProperty.argtypes = [P, W, W, c.c_long, c.c_long, c.c_int, W, P, P, 
 x.XSendEvent.argtypes = [P, W, c.c_int, c.c_long, P]
 x.XGetWindowAttributes.argtypes = [P, W, P]
 x.XSync.argtypes = [P, c.c_int]
+x.XStringToKeysym.argtypes, x.XStringToKeysym.restype = [c.c_char_p], W
+x.XKeysymToKeycode.argtypes, x.XKeysymToKeycode.restype = [P, W], c.c_ubyte
+x.XChangeKeyboardMapping.argtypes = [P, c.c_int, c.c_int, P, c.c_int]
+x.XSetInputFocus.argtypes = [P, W, c.c_int, W]
+xtst = c.CDLL("libXtst.so.6")
+xtst.XTestFakeMotionEvent.argtypes = [P, c.c_int, c.c_int, c.c_int, W]
+xtst.XTestFakeButtonEvent.argtypes = xtst.XTestFakeKeyEvent.argtypes = [P, c.c_uint, c.c_int, W]
 
 
 class Attributes(c.Structure):
@@ -61,17 +70,59 @@ def title(window):
     return (text.value or b"").decode()
 
 
+def click(px, py, times):
+    xtst.XTestFakeMotionEvent(display, -1, px, py, 0)
+    for down in (1, 0) * times:
+        x.XSync(display, 0)
+        time.sleep(0.05)
+        xtst.XTestFakeButtonEvent(display, 1, down, 0)
+
+
+def press(symbol):
+    code = x.XKeysymToKeycode(display, symbol)
+    if not code:
+        # Not on the keyboard, as Korean: a key that nothing uses gets it.
+        code = 250
+        x.XChangeKeyboardMapping(display, code, 1, c.byref(W(symbol)), 1)
+        x.XSync(display, 0)
+        time.sleep(0.1)
+    for down in (1, 0):
+        xtst.XTestFakeKeyEvent(display, code, down, 0)
+        x.XSync(display, 0)
+    time.sleep(0.1)
+
+
 root, parent, children, count = W(), W(), c.POINTER(W)(), c.c_uint()
 x.XQueryTree(display, x.XDefaultRootWindow(display), c.byref(root), c.byref(parent),
              c.byref(children), c.byref(count))
 found = 0
+
+
+def on_screen(window):
+    attributes = Attributes()
+    x.XGetWindowAttributes(display, window, c.byref(attributes))
+    return attributes.map_state == 2
+
+
 for window in children[:count.value]:
     if title(window) == arg and action == "visible":
-        attributes = Attributes()
-        x.XGetWindowAttributes(display, window, c.byref(attributes))
-        found += attributes.map_state == 2
+        found += on_screen(window)
     elif title(window) == arg and action.startswith("size:"):
         x.XResizeWindow(display, W(window), *map(int, action[5:].split("x")))
+        found += 1
+    elif title(window) == arg and action.startswith(("click", "type:")):
+        if not on_screen(window):
+            continue
+        what, value = action.split(":", 1)
+        x.XSetInputFocus(display, window, 1, 0)
+        x.XSync(display, 0)
+        if what == "type" and value.startswith("<"):
+            press(x.XStringToKeysym(value[1:-1].encode()))
+        elif what == "type":
+            for letter in value:
+                press(ord(letter) + (0x1000000 if ord(letter) > 255 else 0))
+        else:
+            click(*map(int, value.split(",")), int(what[5:] or 1))
         found += 1
     elif title(window) == arg:
         event = ClientMessage(type=33, window=window, message_type=atom(b"WM_PROTOCOLS"), format=32)
