@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+- A calmer look for the inbox window and the settings window, with the greys, sizes and spaces of Astryx, Meta's open design system. The list and the mail share one sheet on the ground of the window.
+- Less decoration: the coloured circles, blue number badges, dots and the lines between mails are gone. The sender, subject and text differ by size and weight. Blue is left for new mail, marked text and the keyboard.
+- The mail on the right has more room: the buttons on top, a large subject, then who sent it and when, then the text with wider lines.
+- Windows: text, icons and round corners are drawn with Direct2D and DirectWrite, so their edges are smooth.
+- Windows: a thin scroll bar takes the place of the old white one. It shows while you scroll or point at the list, and you can drag it.
+- Windows: the account menu of a small window follows the dark theme.
+- The license names minchopa as the copyright holder, also in the Windows installer.
+
 ## 0.8.0
 
 - The inbox window is now a mail app with three panes: accounts on the left, the list in the middle, and the selected mail on the right. A smaller window shows two panes or only the list.

@@ -1,14 +1,13 @@
 use super::icon::Icon;
-use super::model::{badge, short_name, Panes};
+use super::model::{short_name, Panes};
 use super::*;
 use crate::ipc_client::IpcClient;
 use gtk::gdk::ModifierType;
-use gtk::gdk_pixbuf::{InterpType, PixbufLoader};
 use gtk::glib::{self, Propagation};
 use gtk::pango::{EllipsizeMode, WrapMode};
 use gtk::prelude::*;
 use gtk::{cairo, Orientation};
-use hushbox_core::inbox::{initial, tone, InboxMail, LocalTime};
+use hushbox_core::inbox::{InboxMail, LocalTime};
 use hushbox_core::ipc::IpcMessage;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,68 +17,67 @@ use std::time::Duration;
 /// The window's app id on Wayland. It is the name of the desktop file, so the
 /// dock shows the window under the Hushbox icon.
 const APP_ID: &str = "hushbox";
-const LOGO: &[u8] = include_bytes!("../../icons/icon.png");
 
+/// Sizes in even steps from the font of the desktop, which is about 14 pixels
+/// high: 86, 100, 107, 143 and 171 %.
 const CSS: &str = "
-.hushbox, .hushbox .list-pane, .hushbox .list-pane list { background: @hbx_list; color: @hbx_ink; }
-.hushbox scrolledwindow, .hushbox viewport { background: transparent; border: none; }
-.hushbox headerbar { background: @hbx_side; border: none; border-bottom: 1px solid @hbx_line; box-shadow: none; min-height: 36px; padding: 0 8px; }
-.hushbox headerbar .title { color: @hbx_dim; font-size: 90%; font-weight: 400; }
+.hushbox { background: @hbx_side; color: @hbx_ink; }
+.hushbox headerbar { background: @hbx_side; border: none; box-shadow: none; min-height: 36px; padding: 0 8px; }
+.hushbox headerbar .title { color: @hbx_dim; font-size: 86%; font-weight: 400; }
 .hushbox .dim { color: @hbx_dim; }
-.hushbox .small { font-size: 90%; }
-.hushbox .strong { font-weight: 700; }
+.hushbox .small { font-size: 86%; }
+.hushbox .strong { font-weight: 600; }
 .hushbox .line { background: @hbx_line; min-width: 1px; min-height: 1px; }
-.hushbox .pill { border-radius: 10px; padding: 1px 8px; font-size: 85%; font-weight: 700; background: @hbx_badge; color: @hbx_on_badge; }
-.hushbox .pill.new { background: @hbx_tint; color: @hbx_on_tint; }
+.hushbox label selection { background: @hbx_tint; color: @hbx_ink; }
 
-.hushbox .side { background: @hbx_side; }
-.hushbox .brand { font-size: 135%; font-weight: 700; }
+.hushbox .panel { background: @hbx_panel; border: 1px solid @hbx_line; border-radius: 12px; }
+.hushbox .panel.narrow { border: none; border-radius: 0; }
+.hushbox .ground, .hushbox .ground list { background: @hbx_panel; color: @hbx_ink; }
+.hushbox scrolledwindow, .hushbox viewport { background: transparent; border: none; }
+.hushbox scrolledwindow undershoot, .hushbox scrolledwindow overshoot, .hushbox scrolledwindow junction { background: none; border: none; box-shadow: none; }
+.hushbox scrollbar { background: transparent; border: none; }
+.hushbox scrollbar slider {
+  background: @hbx_thumb; background-clip: padding-box; border: 3px solid transparent; border-radius: 6px;
+  min-width: 4px; min-height: 32px; margin: 0;
+}
+.hushbox scrollbar slider:hover, .hushbox scrollbar slider:active { background-color: @hbx_thumb_hover; }
+
+.hushbox button, .hushbox list row {
+  background: transparent; color: @hbx_ink; border: none; border-radius: 10px; box-shadow: none; text-shadow: none;
+  font-weight: 400; outline: 2px solid @hbx_mark; outline-offset: -2px; -gtk-outline-radius: 10px;
+}
 .hushbox .side list { background: transparent; }
-.hushbox .side list row, .hushbox .side button {
-  background: transparent; color: @hbx_ink; border: 1px solid transparent; border-radius: 7px; box-shadow: none; text-shadow: none;
-  min-height: 24px; padding: 6px 10px; outline: none; font-weight: 400;
-}
-.hushbox .side list row:hover, .hushbox .side button:hover { background: @hbx_hover; }
-.hushbox .side list row:selected { background: @hbx_here; font-weight: 700; }
-.hushbox .side list row:focus:not(:selected), .hushbox .side button:focus { border-color: @hbx_mark; }
+.hushbox .side list row, .hushbox .side button { min-height: 24px; padding: 6px 12px; }
+.hushbox .side .icon-area { color: @hbx_dim; }
+.hushbox .side list row:hover, .hushbox .side button:hover { background: @hbx_side_hover; }
+.hushbox .side list row:selected { background: @hbx_side_here; font-weight: 600; }
+.hushbox .side list row:selected .dim, .hushbox .side list row:selected .icon-area { color: @hbx_ink; }
 
-.hushbox .button {
-  background: @hbx_control; color: @hbx_ink; border: 1px solid @hbx_line; border-radius: 7px;
-  box-shadow: none; text-shadow: none; outline: none; min-height: 24px; padding: 4px 12px;
-}
-.hushbox .button.icon { min-width: 24px; padding: 4px; }
-.hushbox .button.bare { background: transparent; border-color: transparent; font-weight: 700; padding: 4px 6px; }
-.hushbox .button:hover { background: @hbx_hover; }
-.hushbox .button.main { background: @hbx_fill; border-color: @hbx_fill; color: @hbx_on_fill; font-weight: 700; }
-.hushbox .button.main:hover { background: shade(@hbx_fill, 1.12); }
-.hushbox .button:focus { border-color: @hbx_mark; }
-.hushbox .button.main:focus { border-color: @hbx_ink; }
+.hushbox .button { background: @hbx_field; min-height: 24px; padding: 4px 14px; }
+.hushbox .button:hover { background: @hbx_field_hover; }
+.hushbox .button.main { background: @hbx_fill; color: @hbx_on_fill; font-weight: 600; }
+.hushbox .button.main:hover { background: @hbx_fill_hover; }
+.hushbox .button.bare { background: transparent; min-width: 24px; padding: 4px; }
+.hushbox .button.bare:hover { background: @hbx_field_hover; }
+.hushbox .button.menu { font-weight: 600; padding: 4px 8px; }
 .hushbox entry {
-  background: @hbx_control; color: @hbx_ink; border: 1px solid @hbx_line; border-radius: 7px; box-shadow: none;
-  min-height: 32px; padding: 0 9px; caret-color: @hbx_ink;
+  background: @hbx_field; color: @hbx_ink; border: 2px solid @hbx_field; border-radius: 10px; box-shadow: none;
+  min-height: 32px; padding: 0 10px; caret-color: @hbx_ink;
 }
 .hushbox entry image { color: @hbx_dim; }
+.hushbox entry image.left { margin-right: 8px; }
 .hushbox entry:focus { border-color: @hbx_mark; }
-.hushbox entry selection { background: @hbx_fill; color: @hbx_on_fill; }
+.hushbox entry selection { background: @hbx_tint; color: @hbx_ink; }
 
-.hushbox .heading { font-size: 118%; font-weight: 700; }
-.hushbox .list-pane list row {
-  background: transparent; color: @hbx_ink; border-bottom: 1px solid @hbx_line; border-left: 3px solid transparent;
-  padding: 11px 16px 11px 7px; outline: none;
-}
-.hushbox .list-pane list row:hover { background: @hbx_hover; }
-.hushbox .list-pane.wide list row:selected, .hushbox .list-pane list row:selected:focus { background: @hbx_chosen; border-left-color: @hbx_mark; }
-.hushbox .dot { background: @hbx_mark; border-radius: 4px; min-width: 7px; min-height: 7px; }
-.hushbox .avatar { border-radius: 19px; min-width: 38px; min-height: 38px; font-size: 115%; }
+.hushbox .heading { font-size: 143%; font-weight: 600; }
+.hushbox .ground list row { padding: 10px 12px; margin-bottom: 2px; }
+.hushbox .ground list row:hover { background: @hbx_hover; }
+.hushbox .wide .ground list row:selected, .hushbox .ground list row:selected:focus { background: @hbx_chosen; }
+.hushbox .new { color: @hbx_mark; }
 
-.hushbox .preview { background: @hbx_preview; }
-.hushbox .preview .subject { font-size: 155%; font-weight: 700; }
-.hushbox .card { background: @hbx_card; border: 1px solid @hbx_line; border-radius: 9px; }
-.hushbox .preview .text { font-size: 105%; }
-.hushbox .preview label selection { background: @hbx_fill; color: @hbx_on_fill; }
-
-.hushbox .sign { background: @hbx_chosen; color: @hbx_mark; border-radius: 28px; min-width: 56px; min-height: 56px; }
-.hushbox .empty-title { font-size: 125%; font-weight: 700; }
+.hushbox .subject { font-size: 171%; font-weight: 600; }
+.hushbox .text { font-size: 107%; }
+.hushbox .sign { color: @hbx_dim; }
 ";
 
 /// The rules above with the colours that fit the theme. WebKit, which draws the
@@ -92,31 +90,28 @@ fn css() -> String {
     let look = if dark { DARK } else { LIGHT };
     let mut css: String = [
         ("side", look.side),
-        ("list", look.list),
-        ("preview", look.preview),
-        ("card", look.card),
+        ("side_hover", look.side_hover),
+        ("side_here", look.side_here),
+        ("panel", look.panel),
         ("hover", look.hover),
+        ("chosen", look.chosen),
         ("line", look.line),
-        ("control", look.control),
+        ("field", look.field),
+        ("field_hover", look.field_hover),
         ("ink", look.ink),
         ("dim", look.dim),
-        ("mark", look.mark),
         ("fill", look.fill),
+        ("fill_hover", look.fill_hover),
         ("on_fill", look.on_fill),
-        ("chosen", look.chosen),
-        ("here", look.here),
-        ("badge", look.badge),
-        ("on_badge", look.on_badge),
+        ("mark", look.mark),
         ("tint", look.tint),
-        ("on_tint", look.on_tint),
+        ("thumb", look.thumb),
+        ("thumb_hover", look.thumb_hover),
     ]
     .iter()
     .map(|(name, color)| format!("@define-color hbx_{name} #{color:06x};\n"))
     .collect();
     css += CSS;
-    for (number, (ground, letter)) in look.tones.iter().enumerate() {
-        css += &format!(".hushbox .tone{number} {{ background: #{ground:06x}; color: #{letter:06x}; }}\n");
-    }
     css
 }
 
@@ -152,7 +147,6 @@ struct Ui {
     busy: Cell<bool>,
 
     side: gtk::Box,
-    side_line: gtk::Box,
     nav: gtk::ListBox,
     close_gmail: gtk::Button,
 
@@ -161,9 +155,12 @@ struct Ui {
     menu_name: gtk::Label,
     top_close: gtk::Button,
 
+    /// The title of the list. A narrow window shows the name in the menu.
+    head: gtk::Box,
+    top_refresh: gtk::Button,
     search: gtk::Entry,
+    panel: gtk::Box,
     list_pane: gtk::Box,
-    count: gtk::Label,
     status: gtk::Label,
     scroll: gtk::ScrolledWindow,
     list: gtk::ListBox,
@@ -177,7 +174,6 @@ struct Ui {
     preview_line: gtk::Box,
     mail: gtk::Box,
     subject: gtk::Label,
-    avatar: gtk::Label,
     sender: gtk::Label,
     address: gtk::Label,
     time: gtk::Label,
@@ -248,16 +244,17 @@ fn icon_area(icon: Rc<Cell<Icon>>, size: i32) -> gtk::DrawingArea {
     area.set_size_request(size, size);
     area.set_halign(gtk::Align::Center);
     area.set_valign(gtk::Align::Center);
+    area.style_context().add_class("icon-area");
     area.connect_draw(move |area, context| {
         let color = area.style_context().color(area.state_flags());
         context.set_source_rgba(color.red(), color.green(), color.blue(), color.alpha());
-        let scale = f64::from(size) / 24.0;
+        let scale = f64::from(size) / f64::from(super::icon::SIZE);
         context.translate(
             f64::from(area.allocated_width() - size) / 2.0,
             f64::from(area.allocated_height() - size) / 2.0,
         );
         context.scale(scale, scale);
-        context.set_line_width(1.5 / scale);
+        context.set_line_width(f64::from(super::icon::LINE) / scale);
         context.set_line_cap(cairo::LineCap::Round);
         context.set_line_join(cairo::LineJoin::Round);
         for line in icon.get().lines() {
@@ -312,9 +309,9 @@ fn line() -> gtk::Box {
 /// A button with an icon, a text or both. The name is for a screen reader
 /// and, without a text, for a tooltip.
 fn button(sign: Option<Icon>, text: &str, name: &str, classes: &[&str]) -> gtk::Button {
-    let content = row_of(if classes.is_empty() { 11 } else { 7 });
+    let content = row_of(if classes.is_empty() { 10 } else { 8 });
     if let Some(sign) = sign {
-        content.add(&icon(sign, 18));
+        content.add(&icon(sign, if classes.is_empty() || text.is_empty() { 20 } else { 18 }));
     }
     if !text.is_empty() {
         content.add(&whole(text, &[]));
@@ -341,22 +338,6 @@ fn on_click(button: &gtk::Button, act: impl Fn(&Ui) + 'static) -> &gtk::Button {
     button
 }
 
-fn logo(size: i32) -> gtk::Image {
-    let image = gtk::Image::new();
-    let loader = PixbufLoader::new();
-    if loader.write(LOGO).and_then(|()| loader.close()).is_ok() {
-        let picture = loader.pixbuf();
-        let show = move |image: &gtk::Image| {
-            let scale = image.scale_factor();
-            let sized = picture.as_ref().and_then(|p| p.scale_simple(size * scale, size * scale, InterpType::Hyper));
-            image.set_from_surface(sized.and_then(|p| p.create_surface(scale, None::<&gtk::gdk::Window>)).as_ref());
-        };
-        show(&image);
-        image.connect_scale_factor_notify(show);
-    }
-    image
-}
-
 fn scrolled(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -379,18 +360,13 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     window.set_titlebar(Some(&header));
 
     // The sidebar.
-    let brand = row_of(9);
-    brand.set_margin_start(10);
-    brand.set_margin_bottom(16);
-    brand.add(&logo(28));
-    brand.add(&label("Hushbox", &["brand"]));
     let nav = gtk::ListBox::new();
     nav.set_selection_mode(gtk::SelectionMode::Browse);
     nav.set_header_func(Some(Box::new(|row, _| {
         let title = (row.index() == 1 && row.header().is_none()).then(|| label(ACCOUNTS, &["dim", "small"]));
         if let Some(title) = title {
-            title.set_margin_start(11);
-            title.set_margin_top(18);
+            title.set_margin_start(12);
+            title.set_margin_top(16);
             title.set_margin_bottom(6);
             title.show();
             row.set_header(Some(&title));
@@ -408,12 +384,11 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     });
     let close_gmail = button(Some(Icon::Close), CLOSE_GMAIL, CLOSE_GMAIL, &[]);
     let open_gmail = button(Some(Icon::External), OPEN_GMAIL, OPEN_GMAIL, &[]);
-    let settings = button(Some(Icon::Gear), SETTINGS, SETTINGS, &[]);
+    let settings = button(Some(Icon::Sliders), SETTINGS, SETTINGS, &[]);
     let side = column_of(2, "side");
-    side.set_size_request(Panes::new(SIZE.0).sidebar - 1, -1);
-    let inner = column_of(2, "");
+    side.set_size_request(Panes::new(SIZE.0).sidebar, -1);
+    let inner = column_of(0, "");
     inner.set_border_width(12);
-    inner.pack_start(&brand, false, false, 0);
     inner.pack_start(&scrolled(&nav), true, true, 0);
     inner.pack_start(on_click(&close_gmail, send(IpcMessage::InboxCloseGmail)), false, false, 0);
     inner.pack_start(on_click(&open_gmail, send(IpcMessage::InboxOpenGmail)), false, false, 0);
@@ -431,22 +406,23 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     menu.add(&menu_content);
     menu.style_context().add_class("button");
     menu.style_context().add_class("bare");
+    menu.style_context().add_class("menu");
     menu.connect_clicked(|menu| with_ui(|ui| ui.account_menu(menu)));
     menu.set_halign(gtk::Align::Start);
-    let top_settings = button(Some(Icon::Gear), "", SETTINGS, &["button", "icon"]);
+    let top_settings = button(Some(Icon::Sliders), "", SETTINGS, &["button", "bare"]);
     let top_close = button(None, CLOSE_GMAIL, CLOSE_GMAIL, &["button"]);
     let top_open = button(None, OPEN_GMAIL, OPEN_GMAIL, &["button", "main"]);
-    let top = row_of(6);
+    let top = row_of(8);
     top.set_margin_top(10);
-    top.set_margin_start(10);
-    top.set_margin_end(14);
+    top.set_margin_start(4);
+    top.set_margin_end(12);
     top.pack_start(&menu, true, true, 0);
     top.pack_start(on_click(&top_settings, send(IpcMessage::SettingsRequest)), false, false, 0);
     top.pack_start(on_click(&top_close, send(IpcMessage::InboxCloseGmail)), false, false, 0);
     top.pack_start(on_click(&top_open, send(IpcMessage::InboxOpenGmail)), false, false, 0);
     top.show_all();
 
-    // The toolbar.
+    // The search field.
     let search = gtk::Entry::new();
     search.set_placeholder_text(Some(SEARCH));
     search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("edit-find-symbolic"));
@@ -468,27 +444,29 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         }
     });
     search.connect_activate(|_| with_ui(Ui::focus_list));
-    let refresh = button(Some(Icon::Refresh), "", REFRESH, &["button", "icon"]);
-    let toolbar = row_of(8);
+    search.set_margin_start(12);
+    let refresh = || {
+        let button = button(Some(Icon::Refresh), "", REFRESH, &["button", "bare"]);
+        button.set_margin_end(12);
+        button.set_valign(gtk::Align::Center);
+        on_click(&button, Ui::refresh);
+        button
+    };
+    let top_refresh = refresh();
+    let toolbar = row_of(0);
     toolbar.set_margin_top(12);
-    toolbar.set_margin_bottom(12);
-    toolbar.set_margin_start(16);
-    toolbar.set_margin_end(14);
-    toolbar.pack_start(&search, false, true, 0);
-    toolbar.pack_start(on_click(&refresh, Ui::refresh), false, false, 0);
+    toolbar.pack_start(&search, true, true, 0);
+    toolbar.pack_start(&top_refresh, false, false, 0);
 
     // The list.
-    let count = whole("", &["pill"]);
-    let status = label("", &["dim", "small"]);
-    status.set_xalign(1.0);
     let head = row_of(8);
-    head.set_margin_start(16);
-    head.set_margin_end(16);
-    head.set_margin_top(11);
-    head.set_margin_bottom(11);
-    head.pack_start(&whole(TITLE, &["heading"]), false, false, 0);
-    head.pack_start(&count, false, false, 0);
-    head.pack_start(&status, true, true, 0);
+    head.set_margin_start(24);
+    head.set_margin_top(14);
+    head.pack_start(&label(TITLE, &["heading"]), true, true, 0);
+    head.pack_start(&refresh(), false, false, 0);
+    let status = label("", &["dim", "small"]);
+    status.set_margin_start(24);
+    status.set_margin_end(12);
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::Browse);
     list.connect_row_selected(|_, row| {
@@ -509,9 +487,15 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     });
     // It paints the ground below the last mail: a viewport leaves that black
     // on some desktops.
-    let ground = column_of(0, "list-pane");
+    let ground = column_of(0, "ground");
+    list.set_margin_start(12);
+    list.set_margin_end(12);
     ground.add(&list);
     let scroll = scrolled(&ground);
+    // The round corners of the panel stay free.
+    scroll.set_margin_top(12);
+    scroll.set_margin_bottom(12);
+    scroll.set_margin_start(1);
     scroll.show_all();
     let centered = |classes: &[&str]| {
         let label = whole("", classes);
@@ -521,16 +505,16 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         label
     };
     let empty_icon = Rc::new(Cell::new(Icon::Wait));
-    let empty_sign = icon_area(empty_icon.clone(), 26);
+    let empty_sign = icon_area(empty_icon.clone(), 32);
     let sign = gtk::Box::new(Orientation::Vertical, 0);
     sign.set_halign(gtk::Align::Center);
     sign.style_context().add_class("sign");
     sign.pack_start(&empty_sign, true, true, 0);
-    let (empty_title, empty_help) = (centered(&["empty-title"]), centered(&["dim"]));
+    let (empty_title, empty_help) = (centered(&["strong"]), centered(&["dim", "small"]));
     empty_help.set_max_width_chars(30);
     let empty_open = button(None, OPEN_GMAIL, OPEN_GMAIL, &["button", "main"]);
     empty_open.set_halign(gtk::Align::Center);
-    let empty = column_of(12, "");
+    let empty = column_of(10, "");
     empty.set_border_width(24);
     empty.set_valign(gtk::Align::Center);
     empty.add(&sign);
@@ -538,9 +522,11 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     empty.add(&empty_help);
     empty.add(on_click(&empty_open, send(IpcMessage::InboxOpenGmail)));
     empty.show_all();
-    let list_pane = column_of(0, "list-pane");
+    let list_pane = column_of(0, "");
+    list_pane.pack_start(&top, false, false, 0);
     list_pane.pack_start(&head, false, false, 0);
-    list_pane.pack_start(&line(), false, false, 0);
+    list_pane.pack_start(&status, false, false, 0);
+    list_pane.pack_start(&toolbar, false, false, 0);
     list_pane.pack_start(&scroll, true, true, 0);
     list_pane.pack_start(&empty, true, true, 0);
 
@@ -548,31 +534,23 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     let subject = label("", &["subject"]);
     subject.set_line_wrap(true);
     subject.set_line_wrap_mode(WrapMode::WordChar);
-    subject.set_lines(2);
+    subject.set_lines(3);
     let open_mail = button(Some(Icon::External), OPEN_MAIL, OPEN_MAIL, &["button", "main"]);
     let reply = button(Some(Icon::Reply), REPLY, REPLY_HELP, &["button"]);
-    let subject_row = row_of(8);
-    subject_row.pack_start(&subject, true, true, 0);
-    for button in [on_click(&open_mail, Ui::open), on_click(&reply, Ui::reply)] {
-        button.set_valign(gtk::Align::Start);
-        subject_row.pack_start(button, false, false, 0);
-    }
-    let avatar = whole("", &["avatar"]);
-    avatar.set_xalign(0.5);
+    let actions = row_of(8);
+    actions.pack_start(on_click(&open_mail, Ui::open), false, false, 0);
+    actions.pack_start(on_click(&reply, Ui::reply), false, false, 0);
     let (sender, address) = (label("", &["strong"]), label("", &["dim", "small"]));
     let account = label("", &["dim", "small"]);
     let time = whole("", &["dim", "small"]);
     time.set_valign(gtk::Align::Start);
-    let names = column_of(2, "");
-    names.add(&sender);
-    names.add(&address);
-    names.add(&account);
-    let from = row_of(13);
-    from.set_border_width(18);
-    avatar.set_valign(gtk::Align::Start);
-    from.pack_start(&avatar, false, false, 0);
-    from.pack_start(&names, true, true, 0);
-    from.pack_start(&time, false, false, 0);
+    let first = row_of(16);
+    first.pack_start(&sender, true, true, 0);
+    first.pack_start(&time, false, false, 0);
+    let from = column_of(3, "");
+    for part in [first.upcast_ref::<gtk::Widget>(), address.upcast_ref(), account.upcast_ref()] {
+        from.add(part);
+    }
     let paragraph = |classes: &[&str]| {
         let label = whole("", classes);
         label.set_line_wrap(true);
@@ -581,44 +559,46 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         label
     };
     let (text, part) = (paragraph(&["text"]), paragraph(&["dim", "small"]));
+    // Room between the lines, for reading.
+    let lines = gtk::pango::AttrList::new();
+    lines.insert(pango::AttrFloat::new_line_height(1.15));
+    text.set_attributes(Some(&lines));
     text.set_selectable(true);
     // Only the mouse gets there: a selected text would look like a mistake.
     text.set_can_focus(false);
-    let body = column_of(18, "");
-    body.set_border_width(18);
-    body.add(&text);
-    body.add(&part);
-    let card = column_of(0, "card");
-    card.add(&from);
-    card.add(&line());
-    card.add(&body);
-    let mail = column_of(18, "");
-    mail.set_border_width(20);
-    mail.add(&subject_row);
-    mail.add(&card);
+    let mail = column_of(0, "");
+    mail.set_margin_start(32);
+    mail.set_margin_bottom(20);
+    for (part, above) in [
+        (actions.upcast_ref::<gtk::Widget>(), 14),
+        (subject.upcast_ref(), 24),
+        (from.upcast_ref(), 16),
+        (line().upcast_ref(), 16),
+        (text.upcast_ref(), 20),
+        (part.upcast_ref(), 20),
+    ] {
+        part.set_margin_top(above);
+        mail.add(part);
+    }
     mail.show_all();
-    let ground = column_of(0, "preview");
+    let ground = column_of(0, "ground");
     ground.add(&mail);
-    let preview = column_of(0, "preview");
+    let preview = column_of(0, "");
     let preview_scroll = scrolled(&ground);
     preview_scroll.show_all();
+    preview_scroll.set_margin_bottom(12);
+    preview_scroll.set_margin_end(1);
     preview.pack_start(&preview_scroll, true, true, 0);
 
-    let body = row_of(0);
+    let panel = row_of(0);
+    panel.style_context().add_class("panel");
     let preview_line = line();
-    body.pack_start(&list_pane, false, true, 0);
-    body.pack_start(&preview_line, false, false, 0);
-    body.pack_start(&preview, true, true, 0);
-    let main = column_of(0, "list-pane");
-    main.pack_start(&top, false, false, 0);
-    main.pack_start(&toolbar, false, false, 0);
-    main.pack_start(&line(), false, false, 0);
-    main.pack_start(&body, true, true, 0);
-    let side_line = line();
+    panel.pack_start(&list_pane, false, true, 0);
+    panel.pack_start(&preview_line, false, false, 0);
+    panel.pack_start(&preview, true, true, 0);
     let root = row_of(0);
     root.pack_start(&side, false, false, 0);
-    root.pack_start(&side_line, false, false, 0);
-    root.pack_start(&main, true, true, 0);
+    root.pack_start(&panel, true, true, 0);
     // The panes of a wide window must not keep it wide. The panes change after
     // the layout that asked for it, never inside it.
     let frame = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -634,7 +614,7 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         });
     });
     window.add(&frame);
-    for part in [&toolbar, &head, &body, &main, &root] {
+    for part in [&toolbar, &head, &panel, &root] {
         part.show_all();
     }
     frame.show();
@@ -671,15 +651,16 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         panes: Cell::new(Panes::new(0)),
         busy: Cell::new(false),
         side,
-        side_line,
         nav,
         close_gmail,
         top,
         menu_name,
         top_close,
+        head,
+        top_refresh,
         search,
+        panel,
         list_pane,
-        count,
         status,
         scroll,
         list,
@@ -692,7 +673,6 @@ fn build(client: &Arc<IpcClient>) -> Ui {
         preview_line,
         mail,
         subject,
-        avatar,
         sender,
         address,
         time,
@@ -704,63 +684,34 @@ fn build(client: &Arc<IpcClient>) -> Ui {
     }
 }
 
-fn count_label(label: &gtk::Label, count: usize) {
-    let text = badge(count);
-    label.set_visible(text.is_some());
-    label.set_text(&text.unwrap_or_default());
-}
-
 fn nav_row(sign: Icon, name: &str, help: Option<&str>, count: usize) -> gtk::ListBoxRow {
     let content = row_of(10);
-    content.pack_start(&icon(sign, 18), false, false, 0);
+    content.pack_start(&icon(sign, 20), false, false, 0);
     let text = label(name, &[]);
     text.set_tooltip_text(help);
     content.pack_start(&text, true, true, 0);
     let row = gtk::ListBoxRow::new();
     if let Some(count) = badge(count) {
-        content.pack_start(&whole(&count, &["pill"]), false, false, 0);
+        content.pack_start(&whole(&count, &["dim", "small"]), false, false, 0);
     }
     row.add(&content);
     row.show_all();
     row
 }
 
-fn set_tone(label: &gtk::Label, sender: &str) {
-    label.set_text(&initial(sender));
-    let style = label.style_context();
-    for number in 0..TONES {
-        style.remove_class(&format!("tone{number}"));
-    }
-    style.add_class(&format!("tone{}", tone(sender)));
-}
-
 fn mail_row(mail: &InboxMail, fresh: bool) -> gtk::ListBoxRow {
-    let dot = gtk::Box::new(Orientation::Horizontal, 0);
-    dot.set_valign(gtk::Align::Center);
-    dot.style_context().add_class("dot");
-    let avatar = whole("", &["avatar"]);
-    avatar.set_xalign(0.5);
-    set_tone(&avatar, &mail.sender);
-
     let first = row_of(8);
     first.pack_start(&label(&mail.sender, &["strong"]), true, true, 0);
-    first.pack_start(&whole(&mail_time(mail.time), &["dim", "small"]), false, false, 0);
-    let second = row_of(8);
-    second.pack_start(&label(&mail.subject, &[]), true, true, 0);
     if fresh {
-        second.pack_start(&whole(NEW, &["pill", "new"]), false, false, 0);
+        first.pack_start(&whole(NEW, &["new", "small"]), false, false, 0);
     }
-    let lines = column_of(3, "");
-    lines.set_margin_start(5);
+    first.pack_start(&whole(&mail_time(mail.time), &["dim", "small"]), false, false, 0);
+    let lines = column_of(2, "");
     lines.add(&first);
-    lines.add(&second);
+    lines.add(&label(&mail.subject, &[]));
     lines.add(&label(&mail.snippet, &["dim", "small"]));
-    let content = row_of(7);
-    content.pack_start(&dot, false, false, 0);
-    content.pack_start(&avatar, false, false, 0);
-    content.pack_start(&lines, true, true, 0);
     let row = gtk::ListBoxRow::new();
-    row.add(&content);
+    row.add(&lines);
     row.show_all();
     row
 }
@@ -816,19 +767,26 @@ impl Ui {
     fn arrange(&self, panes: Panes) {
         self.panes.set(panes);
         let wide = panes.preview > 0;
-        self.side.set_visible(panes.sidebar > 0);
-        self.side_line.set_visible(panes.sidebar > 0);
-        self.top.set_visible(panes.sidebar == 0);
+        let narrow = panes.sidebar == 0;
+        self.side.set_visible(!narrow);
+        self.top.set_visible(narrow);
+        self.head.set_visible(!narrow);
+        self.status.set_margin_top(if narrow { 8 } else { 0 });
+        self.top_refresh.set_visible(narrow);
+        self.search.set_margin_end(if narrow { 4 } else { 12 });
         self.preview.set_visible(wide);
         self.preview_line.set_visible(wide);
         self.list_pane.set_size_request(if wide { panes.list } else { -1 }, -1);
         self.list_pane.set_hexpand(!wide);
-        // As wide as the list, with the button beside it.
-        self.search.set_size_request(if wide { panes.list - 74 } else { -1 }, -1);
-        self.search.set_hexpand(!wide);
+        // Longer lines are hard to read.
+        self.mail.set_margin_end((panes.preview - 8 - 32 - 680).max(32));
+        self.panel.set_margin_end(if narrow { 0 } else { 8 });
+        self.panel.set_margin_bottom(if narrow { 0 } else { 8 });
         self.list.set_activate_on_single_click(!wide);
-        let style = self.list_pane.style_context();
-        if wide { style.add_class("wide") } else { style.remove_class("wide") }
+        let style = self.panel.style_context();
+        for (class, on) in [("wide", wide), ("narrow", narrow)] {
+            if on { style.add_class(class) } else { style.remove_class(class) }
+        }
     }
 
     fn account_menu(&self, button: &gtk::Button) {
@@ -893,7 +851,6 @@ impl Ui {
 
     fn render_list(&self) {
         let model = self.model.borrow();
-        count_label(&self.count, model.count());
         self.status.set_text(&list_status(&model));
         let empty = model.empty();
         if let Some((kind, title, help)) = empty {
@@ -932,11 +889,10 @@ impl Ui {
         let Some(mail) = mail else { return };
         self.subject.set_text(&mail.subject);
         self.subject.set_tooltip_text(Some(&mail.subject));
-        set_tone(&self.avatar, &mail.sender);
         self.sender.set_text(&mail.sender);
         self.address.set_text(&mail.address);
         self.address.set_visible(!mail.address.is_empty() && mail.address != mail.sender);
-        self.account.set_text(&format!("받은 계정: {}", mail.account));
+        self.account.set_text(&format!("받은 계정  {}", mail.account));
         self.time.set_text(&full_time(mail.time));
         // Setting the same text again would drop what the user has selected.
         if self.text.text() != mail.snippet {

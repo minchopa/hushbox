@@ -13,7 +13,7 @@ pub struct Panes {
     pub preview: i32,
 }
 
-const SIDEBAR: i32 = 212;
+const SIDEBAR: i32 = 216;
 
 impl Panes {
     pub fn new(width: i32) -> Self {
@@ -135,7 +135,11 @@ impl Model {
         accounts.filter(|a| account.is_none_or(|name| a.email == name)).fold(0, |sum, a| sum.saturating_add(a.unread))
     }
 
-    /// The number beside the title of the list.
+    pub fn searching(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    /// The number of mails that the list is about.
     pub fn count(&self) -> usize {
         if self.query.is_empty() { self.unread(self.account()) } else { self.shown.len() }
     }
@@ -229,7 +233,7 @@ mod tests {
         }
         assert_eq!(Panes::new(500), Panes { sidebar: 0, list: 500, preview: 0 });
         assert_eq!(Panes::new(800).preview, 0);
-        assert_eq!(Panes::new(1180).list, 387);
+        assert_eq!(Panes::new(1180).list, 385);
     }
 
     #[test]

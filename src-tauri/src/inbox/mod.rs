@@ -3,9 +3,13 @@
 //! daemon sends and names a mail by its id; it never sees an address, a cookie
 //! or the network. Closing it minimizes it, so it stays in the dock or taskbar.
 
+#[cfg(windows)]
+mod canvas;
 mod icon;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, test))]
+mod mark;
 mod model;
 #[cfg(target_os = "linux")]
 use linux as window;
@@ -17,9 +21,9 @@ mod windows;
 use windows as window;
 
 use crate::connect_daemon;
-use hushbox_core::inbox::{long_time, short_time, status_line, InboxState, InboxStatus, INBOX_PROFILE_ID, TONES};
+use hushbox_core::inbox::{long_time, short_time, status_line, InboxState, InboxStatus, INBOX_PROFILE_ID};
 use icon::Icon;
-use model::{Empty, Model};
+use model::{badge, Empty, Model};
 use hushbox_core::ipc::ViewerMode;
 use hushbox_core::paths::AppPaths;
 
@@ -37,8 +41,8 @@ const SETTINGS: &str = "설정";
 const REFRESHING: &str = "확인 중";
 const TITLE: &str = "받은편지함";
 const ALL: &str = "전체 받은편지함";
-const ACCOUNTS: &str = "계정 필터";
-const SEARCH: &str = "메일 검색...";
+const ACCOUNTS: &str = "계정";
+const SEARCH: &str = "메일 검색";
 const OPEN_MAIL: &str = "Gmail에서 열기";
 const REPLY: &str = "답장";
 const REPLY_HELP: &str = "보낸 사람에게 보낼 새 초안을 Gmail에서 엽니다";
@@ -52,94 +56,80 @@ const NEW: &str = "새 메일";
 const SIZE: (i32, i32) = (1180, 760);
 const MIN_SIZE: (i32, i32) = (440, 380);
 
-/// Colours as 0xRRGGBB. `dist/settings.css` has the same ones.
+/// Colours as 0xRRGGBB. They follow the neutral theme of Astryx, Meta's design
+/// system: greys without a tint, and one blue for what is new, marked or has
+/// the keyboard. `dist/settings.css` has the same ones.
 #[derive(Clone, Copy)]
 struct Look {
+    /// The ground of the window and the sidebar.
     side: u32,
-    list: u32,
-    preview: u32,
-    /// Behind the text of the mail in the preview.
-    card: u32,
+    side_hover: u32,
+    /// The selected account.
+    side_here: u32,
+    /// The panel with the list and the preview.
+    panel: u32,
     hover: u32,
-    line: u32,
-    control: u32,
-    ink: u32,
-    dim: u32,
-    /// Dots, frames and the bar on the selected mail.
-    mark: u32,
-    /// Behind the text of the main button.
-    fill: u32,
-    on_fill: u32,
     /// The selected mail.
     chosen: u32,
-    /// The selected account.
-    here: u32,
-    /// The numbers in the sidebar.
-    badge: u32,
-    on_badge: u32,
-    /// "New" on a mail.
+    line: u32,
+    /// The search field and the buttons beside the main one.
+    field: u32,
+    field_hover: u32,
+    ink: u32,
+    dim: u32,
+    /// The main button.
+    fill: u32,
+    fill_hover: u32,
+    on_fill: u32,
+    /// The one accent.
+    mark: u32,
+    /// Behind marked words.
     tint: u32,
-    on_tint: u32,
-    /// Circles with the initial of a sender: ground and letter.
-    tones: [(u32, u32); TONES],
+    /// The thumb of a scroll bar.
+    thumb: u32,
+    thumb_hover: u32,
 }
 
 const DARK: Look = Look {
-    side: 0x16171a,
-    list: 0x1d1f23,
-    preview: 0x191b1f,
-    card: 0x222429,
-    hover: 0x26292f,
-    line: 0x30333a,
-    control: 0x282b31,
-    ink: 0xf1f2f4,
-    dim: 0xa3a8b2,
-    mark: 0x3b82f6,
-    fill: 0x2563eb,
-    on_fill: 0xffffff,
-    chosen: 0x22304a,
-    here: 0x282a30,
-    badge: 0x2563eb,
-    on_badge: 0xffffff,
-    tint: 0x1f3a68,
-    on_tint: 0x9cc3ff,
-    tones: [
-        (0x3f5480, 0xe3ebff),
-        (0x35606b, 0xdaf3f8),
-        (0x57507f, 0xe9e5ff),
-        (0x3f6350, 0xdcf5e6),
-        (0x6e5148, 0xffe8df),
-        (0x4d5563, 0xeceff4),
-    ],
+    side: 0x1b1b1b,
+    side_hover: 0x262626,
+    side_here: 0x303030,
+    panel: 0x262626,
+    hover: 0x2d2d2d,
+    chosen: 0x373737,
+    line: 0x3c3c3c,
+    field: 0x303030,
+    field_hover: 0x3c3c3c,
+    ink: 0xf1f1f1,
+    dim: 0xababab,
+    fill: 0xf1f1f1,
+    fill_hover: 0xd4d4d4,
+    on_fill: 0x111111,
+    mark: 0x88bcff,
+    tint: 0x2b486c,
+    thumb: 0x5e5e5e,
+    thumb_hover: 0x848484,
 };
 
 const LIGHT: Look = Look {
-    side: 0xf5f6f8,
-    list: 0xffffff,
-    preview: 0xffffff,
-    card: 0xffffff,
-    hover: 0xf5f7fa,
-    line: 0xe3e6ea,
-    control: 0xffffff,
-    ink: 0x15181d,
-    dim: 0x5d6470,
-    mark: 0x2563eb,
-    fill: 0x2563eb,
+    side: 0xf1f1f1,
+    side_hover: 0xeaeaea,
+    side_here: 0xe2e2e2,
+    panel: 0xffffff,
+    hover: 0xf8f8f8,
+    chosen: 0xf1f1f1,
+    line: 0xe2e2e2,
+    field: 0xf1f1f1,
+    field_hover: 0xe2e2e2,
+    ink: 0x111111,
+    dim: 0x5e5e5e,
+    fill: 0x1b1b1b,
+    fill_hover: 0x474747,
     on_fill: 0xffffff,
-    chosen: 0xebf3fe,
-    here: 0xe4e8ee,
-    badge: 0xd9dee6,
-    on_badge: 0x384150,
-    tint: 0xd8e6fd,
-    on_tint: 0x1d4ed8,
-    tones: [
-        (0xd9e5fd, 0x1e429f),
-        (0xd3eef3, 0x0f5663),
-        (0xe5e0fb, 0x4c3699),
-        (0xd7f0e0, 0x1c5c37),
-        (0xfbe3d9, 0x8a3b1c),
-        (0xe3e6eb, 0x3b4452),
-    ],
+    mark: 0x0067ce,
+    tint: 0xb9d7ff,
+    thumb: 0xb9b9b9,
+    thumb_hover: 0x848484,
 };
 
 /// The time of a mail as shown; empty if unknown.
@@ -158,22 +148,24 @@ fn full_time(time: i64) -> String {
     }
 }
 
-/// Beside the title of the list. It also says when the feed leaves mails out.
+/// Below the title of the list: how many mails there are and how it stands.
 fn list_status(model: &Model) -> String {
     let Some(state) = model.state() else { return String::new() };
     let status = status_line(state, Some(mail_time(state.synced_at)).filter(|t| !t.is_empty()));
+    let Some(count) = badge(model.count()) else { return status };
     match model.mails().len() {
-        shown if model.leaves_out() => format!("최근 {shown}통 · {status}"),
-        _ => status,
+        _ if model.searching() => format!("{count}통 찾음"),
+        shown if model.leaves_out() => format!("읽지 않음 {count} 중 최근 {shown} · {status}"),
+        _ => format!("읽지 않음 {count} · {status}"),
     }
 }
 
-/// The sign in the circle above the text of an empty list.
+/// The sign above the text of an empty list.
 fn empty_icon(kind: Empty, state: Option<&InboxState>) -> Icon {
     match state.map(|state| (state.opening, state.status)) {
         _ if kind == Empty::Search => Icon::Search,
         Some((false, InboxStatus::Ok)) => Icon::Check,
-        Some((false, InboxStatus::Offline)) => Icon::Alert,
+        Some((false, InboxStatus::Offline)) => Icon::Offline,
         Some((false, InboxStatus::NeedLogin)) => Icon::Person,
         _ => Icon::Wait,
     }
@@ -188,6 +180,37 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contrast of two colours as in WCAG.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let light = |color: u32| {
+            let part = |shift: u32| {
+                let part = f64::from(color >> shift & 0xff) / 255.0;
+                if part <= 0.04045 { part / 12.92 } else { ((part + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn text_can_be_read_on_every_ground() {
+        for look in [LIGHT, DARK] {
+            let sides = [look.side, look.side_hover, look.side_here];
+            let panels = [look.panel, look.hover, look.chosen, look.field];
+            for ground in sides.into_iter().chain(panels) {
+                for text in [look.ink, look.dim] {
+                    assert!(contrast(text, ground) >= 4.5, "{text:06x} on {ground:06x}");
+                }
+            }
+            let more = panels.map(|ground| (look.mark, ground));
+            let fills = [look.fill, look.fill_hover].map(|ground| (look.on_fill, ground));
+            for (text, ground) in more.into_iter().chain(fills).chain([(look.ink, look.tint), (look.ink, look.field_hover)]) {
+                assert!(contrast(text, ground) >= 4.5, "{text:06x} on {ground:06x}");
+            }
+        }
+    }
 
     #[test]
     fn a_time_becomes_local_text() {

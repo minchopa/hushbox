@@ -226,22 +226,6 @@ pub fn empty_text(state: &InboxState) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Colours for the circle with a sender's initial.
-pub const TONES: usize = 6;
-
-/// The letter in the circle of a sender.
-pub fn initial(sender: &str) -> String {
-    let letter = sender.chars().find(|c| c.is_alphanumeric());
-    letter.map_or_else(|| "?".into(), |c| c.to_uppercase().take(1).collect())
-}
-
-/// The same sender always has the same colour.
-pub fn tone(sender: &str) -> usize {
-    // FNV-1a. Its high bits are the well-mixed ones.
-    let hash = sender.bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
-    (hash >> 16) as usize % TONES
-}
-
 /// Mails that came in between two states, for a mark on them. A mail that is
 /// only back on the list (an account that signed in again) is not new.
 pub fn arrived(before: &InboxState, after: &InboxState) -> Vec<InboxMail> {
@@ -375,14 +359,6 @@ mod tests {
             gmail_open: false,
         };
         assert!(crate::ipc::encode_frame(&crate::ipc::IpcMessage::InboxState { state }).is_ok());
-    }
-
-    #[test]
-    fn a_sender_has_a_letter_and_a_colour() {
-        for (sender, letter) in [("김하늘", "김"), ("\"kim\"", "K"), ("  (주)한빛", "주"), ("ßeta", "S"), ("🙂", "?"), ("", "?")] {
-            assert_eq!(initial(sender), letter, "{sender}");
-            assert!(tone(sender) < TONES);
-        }
     }
 
     #[test]

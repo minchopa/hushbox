@@ -1,43 +1,45 @@
-/* The colours of the inbox window (`src-tauri/src/inbox/mod.rs`). System fonts
-   only: the page must stay small. */
+/* The colours of the inbox window (`src-tauri/src/inbox/mod.rs`), which follow
+   the neutral theme of Astryx. System fonts only: the page must stay small. */
 :root {
   color-scheme: light dark;
-  --ground: #f5f6f8;
+  --ground: #f1f1f1;
   --panel: #ffffff;
-  --line: #e3e6ea;
-  --control: #ffffff;
-  --edge: #7f858f;
-  --ink: #15181d;
-  --muted: #5d6470;
-  --heading: #1d4ed8;
-  --mark: #2563eb;
-  --fill: #2563eb;
-  --fill-strong: #1d4ed8;
+  --line: #e2e2e2;
+  --control: #f1f1f1;
+  --control-hover: #e2e2e2;
+  --edge: #848484;
+  --ink: #111111;
+  --muted: #5e5e5e;
+  --mark: #0067ce;
+  --tint: #b9d7ff;
+  --fill: #1b1b1b;
+  --fill-hover: #474747;
   --on-fill: #ffffff;
-  --error: #c62828;
+  --error: #b3202d;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #16171a;
-    --panel: #1d1f23;
-    --line: #30333a;
-    --control: #282b31;
-    --edge: #8a8e96;
-    --ink: #f1f2f4;
-    --muted: #a3a8b2;
-    --heading: #9cc3ff;
-    --mark: #3b82f6;
-    --fill: #2563eb;
-    --fill-strong: #3b74ee;
-    --on-fill: #ffffff;
-    --error: #ff7878;
+    --ground: #1b1b1b;
+    --panel: #262626;
+    --line: #3c3c3c;
+    --control: #303030;
+    --control-hover: #3c3c3c;
+    --edge: #848484;
+    --ink: #f1f1f1;
+    --muted: #ababab;
+    --mark: #88bcff;
+    --tint: #2b486c;
+    --fill: #f1f1f1;
+    --fill-hover: #d4d4d4;
+    --on-fill: #111111;
+    --error: #ff8a7a;
   }
 }
 
 * { box-sizing: border-box; }
 
-::selection { background: var(--fill); color: var(--on-fill); }
+::selection { background: var(--tint); color: var(--ink); }
 
 body {
   margin: 0;
@@ -46,7 +48,7 @@ body {
   flex-direction: column;
   background: var(--ground);
   color: var(--ink);
-  font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  font: 14px/20px "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
   word-break: keep-all;
   overflow-wrap: break-word;
   user-select: none;
@@ -57,38 +59,38 @@ main {
   width: 100%;
   max-width: 640px;
   margin: 0 auto;
-  padding: 24px 24px 8px;
+  padding: 32px 24px 8px;
 }
 
 h1, h2, p { margin: 0; }
 
-header { display: flex; align-items: center; gap: 12px; }
-h1 { font-size: 20px; line-height: 1.3; font-weight: 700; }
-header p { color: var(--muted); user-select: text; font-variant-numeric: tabular-nums; }
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 32px; }
+h1 { font-size: 20px; line-height: 28px; font-weight: 600; }
+header p { font-size: 12px; color: var(--muted); user-select: text; font-variant-numeric: tabular-nums; }
 
-h2 { margin: 20px 2px 8px; font-size: 13px; font-weight: 700; color: var(--heading); }
+h2 { margin: 24px 16px 8px; font-size: 14px; font-weight: 600; }
 
 .panel {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 12px;
 }
 
 .row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  padding: 12px 16px;
+  gap: 24px;
+  padding: 14px 16px;
 }
 .row[hidden] { display: none; }
 .row:not([hidden]) ~ .row { border-top: 1px solid var(--line); }
 .row > div { min-width: 0; flex: 1; }
 
-label, .label { font-weight: 600; }
-.help { margin-top: 2px; font-size: 13px; color: var(--muted); }
+label, .label { font-weight: 500; }
+.help { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--muted); }
 #update-reason { user-select: text; overflow-wrap: anywhere; }
-#update-manual-label { font-weight: 600; }
+#update-manual-label { font-weight: 500; }
 #update-status { user-select: text; font-variant-numeric: tabular-nums; }
 
 progress {
@@ -104,8 +106,8 @@ button, select {
   flex: none;
   height: 32px;
   padding: 0 12px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
+  border: 0;
+  border-radius: 10px;
   background: var(--control);
   color: var(--ink);
   font: inherit;
@@ -120,13 +122,13 @@ select {
     linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
   background-position: right 15px center, right 10px center;
 }
-button:hover:enabled, select:hover:enabled { background-color: var(--line); }
-button:active:enabled { border-color: var(--edge); }
-button:disabled, select:disabled { background-color: transparent; border-color: var(--line); color: var(--muted); }
+button:hover:enabled, select:hover:enabled { background-color: var(--control-hover); }
+button:active:enabled { color: var(--muted); }
+button:disabled, select:disabled { color: var(--muted); }
 
-button.primary { background: var(--fill); border-color: transparent; color: var(--on-fill); font-weight: 600; }
-button.primary:hover:enabled, button.primary:active:enabled { background: var(--fill-strong); }
-button.primary:disabled { background: transparent; color: var(--muted); }
+button.primary { background: var(--fill); color: var(--on-fill); font-weight: 600; }
+button.primary:hover:enabled, button.primary:active:enabled { background: var(--fill-hover); color: var(--on-fill); }
+button.primary:disabled { background: var(--control); color: var(--muted); }
 
 input[role="switch"] {
   appearance: none;
@@ -160,10 +162,11 @@ footer {
   bottom: 0;
   padding: 12px 24px 16px;
   background: var(--ground);
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--muted);
 }
-footer p { max-width: 592px; margin: 0 auto; }
+footer p { max-width: 560px; margin: 0 auto; }
 #error { color: var(--error); user-select: text; }
 
 @media (max-width: 440px) {
@@ -176,6 +179,7 @@ footer p { max-width: 592px; margin: 0 auto; }
 }
 
 @media (forced-colors: active) {
+  button, select { border: 1px solid ButtonText; }
   input[role="switch"]::before { forced-color-adjust: none; background: ButtonText; }
   input[role="switch"]:checked { forced-color-adjust: none; background: Highlight; }
   input[role="switch"]:checked::before { background: HighlightText; }

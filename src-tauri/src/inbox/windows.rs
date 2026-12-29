@@ -1,31 +1,30 @@
 //! Win32 controls that this file draws itself in the colours of `Look`. The
 //! controls stay real ones, so the keyboard and screen readers know them; the
-//! window paints what lies between them. The window procedure runs again inside
+//! window paints what lies between them, also the scroll bars. The window procedure runs again inside
 //! many calls (`SendMessageW` sends paint and measure requests), so no cell
 //! stays borrowed across one.
 
+use super::canvas::{Canvas, Font, Pen, Side};
 use super::icon::Icon;
-use super::model::{badge, short_name, Panes};
+use super::mark::{place_at, stripes, word, Bar, Cell as Letter};
+use super::model::{short_name, Panes};
 use super::*;
 use crate::ipc_client::IpcClient;
-use hushbox_core::inbox::{initial, tone, InboxMail, InboxState, LocalTime};
+use hushbox_core::inbox::{InboxMail, InboxState, LocalTime};
 use hushbox_core::ipc::IpcMessage;
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::Graphics::GdiPlus::{
-    DashCapRound, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDrawLines, GdipDrawPath, GdipFillPath, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias,
-    UnitPixel,
-};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
@@ -34,7 +33,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LBUTTON, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -59,10 +59,18 @@ const EMPTY_OPEN: usize = 9;
 const BUTTONS: [&str; 10] =
     [ALL, CLOSE_GMAIL, OPEN_GMAIL, SETTINGS, ACCOUNTS, "검색 지우기", REFRESH, OPEN_MAIL, REPLY, OPEN_GMAIL];
 
+/// Styles of a static text: it hears the mouse, and `&` is a letter.
+const SS_NOTIFY: u32 = 0x100;
+const SS_NOPREFIX: u32 = 0x80;
 /// tauri-build embeds the app icon under this id.
 const APP_ICON_ID: usize = 32512;
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE` before Windows 10 20H1.
 const OLD_DARK_MODE: u32 = 19;
+/// The scroll bars come and go.
+const FADE: usize = 1;
+const FADE_STEPS: u8 = 6;
+/// How long a scroll bar stays after the list has moved.
+const BAR_STAYS_MS: u64 = 900;
 /// Something waits in `INCOMING`.
 const WM_INCOMING: u32 = WM_APP + 1;
 
@@ -81,14 +89,15 @@ struct Ui {
     /// The accounts in the sidebar. The row for all of them is a button above.
     nav: HWND,
     search: HWND,
+    tips: Cell<HWND>,
     list: HWND,
     /// The text of the mail in the preview: it can be selected and copied.
     text: HWND,
     buttons: [HWND; BUTTONS.len()],
-    logo: Cell<HICON>,
-    /// GDI+ runs. Without it circles have rough edges, but nothing is missing.
-    smooth: bool,
-    fonts: Cell<Fonts>,
+    canvas: Canvas,
+    fonts: RefCell<Rc<Fonts>>,
+    /// The search field writes with the older text functions of Windows.
+    field_font: Cell<HFONT>,
     look: Cell<Look>,
     grounds: Cell<Grounds>,
     model: RefCell<Model>,
@@ -100,33 +109,70 @@ struct Ui {
     hover: Cell<(HWND, usize)>,
     /// The mail on which the mouse button went down.
     pressed: RefCell<Option<InboxMail>>,
+    words: RefCell<Words>,
+    /// Of the list and of the accounts.
+    scrolls: [Scroll; 2],
+    /// Turns of the wheel that did not make a whole row yet.
+    wheel: Cell<i32>,
 }
 
-#[derive(Clone, Copy)]
+/// The text in the preview.
+#[derive(Default)]
+struct Words {
+    text: Vec<u16>,
+    letters: Vec<Letter>,
+    /// Where the marking began and where it is now.
+    marked: (usize, usize),
+    /// What a low window has scrolled away, in pixels.
+    above: i32,
+}
+
+impl Words {
+    fn range(&self) -> (usize, usize) {
+        (self.marked.0.min(self.marked.1), self.marked.0.max(self.marked.1))
+    }
+}
+
+#[derive(Default)]
+struct Scroll {
+    bar: Cell<Bar>,
+    moved: Cell<u64>,
+    /// The pointer is on the list or its bar, or on the bar.
+    near: Cell<bool>,
+    on: Cell<bool>,
+    /// Where the thumb was taken.
+    held: Cell<Option<i32>>,
+    /// From 0, not there, to `FADE_STEPS`.
+    level: Cell<u8>,
+}
+
 struct Fonts {
-    normal: HFONT,
-    bold: HFONT,
-    small: HFONT,
-    heading: HFONT,
-    title: HFONT,
+    normal: Font,
+    strong: Font,
+    small: Font,
+    /// The text of a mail.
+    body: Font,
+    heading: Font,
+    title: Font,
 }
 
 #[derive(Clone, Copy)]
 struct Grounds {
     side: HBRUSH,
-    list: HBRUSH,
-    card: HBRUSH,
-    control: HBRUSH,
+    panel: HBRUSH,
+    field: HBRUSH,
 }
 
 /// Where everything is, in pixels of the window.
 struct Places {
     panes: Panes,
-    /// Right edge of the sidebar and of the list.
-    side: i32,
+    narrow: bool,
+    /// The sheet with the list and the preview, on the ground of the window.
+    panel: RECT,
+    /// Right edge of the list.
     middle: i32,
-    /// Top of the panes below the toolbar, and of the mails.
-    head: i32,
+    /// Top of the line below the title of the list, and of the mails.
+    status: i32,
     rows: i32,
     search: RECT,
     width: i32,
@@ -135,11 +181,10 @@ struct Places {
 
 /// The parts of the preview, which depend on the length of the texts.
 struct Preview {
-    subject: RECT,
-    /// The buttons are below the subject: beside it they would leave no room.
-    stacked: bool,
-    card: RECT,
-    /// Line between the sender and the text.
+    actions: i32,
+    subject: (String, RECT),
+    /// Top of the sender, and of the line between this and the text.
+    from: i32,
     line: i32,
     text: RECT,
     part: RECT,
@@ -207,12 +252,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         // Fails if the manifest has already set it.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let module = GetModuleHandleW(null());
-        let mut token = 0;
-        let input = GdiplusStartupInput { GdiplusVersion: 1, ..std::mem::zeroed() };
-        let smooth = GdiplusStartup(&mut token, &input, null_mut()) == 0;
-        if !smooth {
-            eprintln!("[inbox] no GDI+");
-        }
+        let canvas = Canvas::new().map_err(|e| format!("Direct2D: {e}"))?;
         let class = wide("HushboxInbox");
         let registered = RegisterClassExW(&WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -268,7 +308,6 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         let button = |index: usize| child("BUTTON", BUTTONS[index], BS_OWNERDRAW as u32, ID_BUTTON + index);
         // Strings make the rows readable for a screen reader.
         let rows = WS_VISIBLE
-            | WS_VSCROLL
             | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
         let mut buttons = [null_mut(); BUTTONS.len()];
         for index in [MENU, ALL_MAIL] {
@@ -286,22 +325,26 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
         for index in [EMPTY_OPEN, MAIL_OPEN, MAIL_REPLY] {
             buttons[index] = button(index);
         }
-        let text = child("EDIT", "", (ES_MULTILINE | ES_READONLY) as u32, 0);
+        // A screen reader reads the words of a static text.
+        let text = child("STATIC", "", SS_NOTIFY | SS_NOPREFIX, 0);
         if list.is_null() || nav.is_null() || search.is_null() || text.is_null() {
             return Err(error("controls"));
         }
         SetWindowSubclass(search, Some(search_proc), 1, 0);
+        SetWindowSubclass(text, Some(text_proc), 1, 0);
+        let fonts = Rc::new(fonts(&canvas, window).map_err(|e| format!("DirectWrite: {e}"))?);
         let ui = Rc::new(Ui {
             client: client.clone(),
             window,
             nav,
             search,
+            tips: Cell::new(null_mut()),
             list,
             text,
             buttons,
-            logo: Cell::new(null_mut()),
-            smooth,
-            fonts: Cell::new(std::mem::zeroed()),
+            canvas,
+            fonts: RefCell::new(fonts),
+            field_font: Cell::new(null_mut()),
             look: Cell::new(LIGHT),
             grounds: Cell::new(std::mem::zeroed()),
             model: RefCell::default(),
@@ -310,9 +353,13 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
             accounts: RefCell::default(),
             hover: Cell::new((null_mut(), 0)),
             pressed: RefCell::default(),
+            words: RefCell::default(),
+            scrolls: Default::default(),
+            wheel: Cell::new(0),
         });
         UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
         ui.first_place();
+        allow_dark_menus();
         ui.name_icons(module);
         ui.load_look();
         ui.load_fonts();
@@ -338,6 +385,10 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
                 WM_KEYDOWN if ui.key(msg.wParam) => continue,
                 WM_MOUSEMOVE => ui.point_at(msg.hwnd, msg.lParam),
                 WM_MOUSELEAVE => ui.point_at(null_mut(), 0),
+                WM_MOUSEWHEEL => {
+                    ui.turn_wheel(msg.wParam, msg.pt);
+                    continue;
+                }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if msg.hwnd == ui.list || msg.hwnd == ui.nav => {
                     let pressed = row(ui.list).filter(|_| msg.message == WM_LBUTTONDOWN);
                     let mail = pressed.and_then(|index| ui.mails.borrow().get(index).cloned());
@@ -365,9 +416,7 @@ pub fn run(client: Arc<IpcClient>) -> Result<(), String> {
                     ui.open();
                 }
             }
-        }
-        if smooth {
-            GdiplusShutdown(token);
+            ui.watch_lists();
         }
     }
     Ok(())
@@ -395,14 +444,65 @@ unsafe extern "system" fn search_proc(
             HideCaret(field);
             let dc = GetDC(field);
             SetBkMode(dc, TRANSPARENT as i32);
-            let font = SelectObject(dc, ui.fonts.get().normal);
-            ui.pen(dc).write(ui.fonts.get().normal, ui.look.get().dim, SEARCH, area, DT_LEFT);
+            SetTextColor(dc, bgr(ui.look.get().dim));
+            let font = SelectObject(dc, ui.field_font.get());
+            let hint = wide(SEARCH);
+            DrawTextW(dc, hint.as_ptr(), hint.len() as i32 - 1, &mut area, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             SelectObject(dc, font);
             ReleaseDC(field, dc);
             ShowCaret(field);
         }
     }
     result
+}
+
+/// The text of the mail. Words in it can be marked and copied.
+unsafe extern "system" fn text_proc(
+    field: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    let Some(ui) = ui() else { return DefSubclassProc(field, msg, wparam, lparam) };
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut paint: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(field, &mut paint);
+            ui.paint_text(dc);
+            EndPaint(field, &paint);
+        }
+        WM_GETDLGCODE => return DLGC_WANTCHARS as LRESULT,
+        // The control would draw the new text itself, in its own way.
+        WM_SETTEXT => {
+            let result = DefWindowProcW(field, msg, wparam, lparam);
+            InvalidateRect(field);
+            return result;
+        }
+        // As in an input field: the Tab key marks everything.
+        WM_SETFOCUS if GetKeyState(VK_LBUTTON.into()) >= 0 => ui.mark_all(),
+        WM_SETFOCUS => {}
+        WM_KILLFOCUS => ui.mark(0, 0),
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+            return 1;
+        }
+        WM_LBUTTONDOWN => {
+            SetFocus(field);
+            SetCapture(field);
+            ui.mark_to(lparam, GetKeyState(VK_SHIFT.into()) >= 0);
+        }
+        WM_MOUSEMOVE if GetCapture() == field => ui.mark_to(lparam, false),
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+        }
+        WM_LBUTTONDBLCLK => ui.mark_word(lparam),
+        WM_CONTEXTMENU => ui.text_menu(lparam),
+        _ => return DefSubclassProc(field, msg, wparam, lparam),
+    }
+    0
 }
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -448,10 +548,9 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let (look, grounds, control) = (ui.look.get(), ui.grounds.get(), lparam as HWND);
             let (color, brush) = match () {
-                _ if control == ui.search => (look.control, grounds.control),
-                _ if control == ui.text => (look.card, grounds.card),
+                _ if control == ui.search => (look.field, grounds.field),
                 _ if control == ui.nav => (look.side, grounds.side),
-                _ => (look.list, grounds.list),
+                _ => (look.panel, grounds.panel),
             };
             SetTextColor(wparam as HDC, bgr(look.ink));
             SetBkColor(wparam as HDC, bgr(color));
@@ -465,6 +564,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             return DefWindowProcW(window, msg, wparam, lparam);
         }
         WM_COMMAND => ui.command(wparam & 0xffff, (wparam >> 16) as u32),
+        WM_TIMER if wparam == FADE => ui.fade_bars(),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => ui.take_bar(point(lparam)),
+        WM_MOUSEMOVE => ui.pull_bar(point(lparam)),
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+        }
+        WM_CAPTURECHANGED => ui.leave_bar(),
         WM_INCOMING => {
             let incoming = std::mem::take(&mut *INCOMING.lock().unwrap_or_else(|e| e.into_inner()));
             for what in incoming {
@@ -485,8 +591,71 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     0
 }
 
-fn shrink(area: RECT, by: i32) -> RECT {
-    RECT { left: area.left + by, top: area.top + by, right: area.right - by, bottom: area.bottom - by }
+fn point(lparam: LPARAM) -> POINT {
+    POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) }
+}
+
+fn inside(area: &RECT, at: POINT) -> bool {
+    at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom
+}
+
+/// `part` steps out of `FADE_STEPS` from one colour to another.
+fn mix(from: u32, to: u32, part: u8) -> u32 {
+    let one = |shift: u32| {
+        let (a, b, steps) = (from >> shift & 0xff, to >> shift & 0xff, u32::from(FADE_STEPS));
+        ((a * (steps - u32::from(part)) + b * u32::from(part)) / steps) << shift
+    };
+    one(16) | one(8) | one(0)
+}
+
+/// Lets the menus follow the dark mode of the apps. Windows has no public name
+/// for this. Without it they stay light, and nothing else changes.
+fn allow_dark_menus() {
+    // SAFETY: both functions are in every Windows since 10 version 1809, and
+    // the first one takes one number.
+    unsafe {
+        let theme = GetModuleHandleW(wide("uxtheme.dll").as_ptr());
+        if theme.is_null() {
+            return;
+        }
+        if let Some(allow) = GetProcAddress(theme, 135 as *const u8) {
+            let allow: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(allow);
+            allow(1);
+        }
+        if let Some(refresh) = GetProcAddress(theme, 136 as *const u8) {
+            let refresh: unsafe extern "system" fn() = std::mem::transmute(refresh);
+            refresh();
+        }
+    }
+}
+
+/// The message font of the system in the sizes used here, in even steps: 12,
+/// 14, 17, 20 and 24.
+fn fonts(canvas: &Canvas, window: HWND) -> ::windows::core::Result<Fonts> {
+    let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
+    let name = message_font(dpi).lfFaceName;
+    let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..end]);
+    let font = |size: i32, strong: bool, height: i32| canvas.font(&name, size * dpi / 96, strong, height * dpi / 96);
+    Ok(Fonts {
+        normal: font(14, false, 20)?,
+        strong: font(14, true, 20)?,
+        small: font(12, false, 18)?,
+        body: font(15, false, 25)?,
+        heading: font(20, true, 28)?,
+        title: font(24, true, 32)?,
+    })
+}
+
+fn message_font(dpi: i32) -> LOGFONTW {
+    // SAFETY: the structure is valid and says its size.
+    unsafe {
+        let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+        metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        let place = (&mut metrics as *mut NONCLIENTMETRICSW).cast();
+        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, metrics.cbSize, place, 0, dpi as u32);
+        metrics.lfMessageFont
+    }
 }
 
 /// A square around a point.
@@ -508,11 +677,18 @@ impl Ui {
 
     /// The controls allow 255 at most.
     fn row_height(&self) -> i32 {
-        self.scale(86).min(255)
+        self.scale(82).min(255)
     }
 
-    fn pen(&self, dc: HDC) -> Pen {
-        Pen { dc, look: self.look.get(), smooth: self.smooth }
+    fn fonts(&self) -> Rc<Fonts> {
+        self.fonts.borrow().clone()
+    }
+
+    /// Draws a part of a window or control.
+    fn draw_on(&self, window: HWND, dc: HDC, area: RECT, act: impl FnOnce(&Pen)) {
+        if self.canvas.draw(dc, area, act) {
+            unsafe { InvalidateRect(window) };
+        }
     }
 
     fn send(&self, msg: IpcMessage) {
@@ -541,6 +717,7 @@ impl Ui {
             let tips = CreateWindowExW(
                 WS_EX_TOPMOST, class.as_ptr(), null(), style, 0, 0, 0, 0, self.window, null_mut(), module, null(),
             );
+            self.tips.set(tips);
             for (button, name) in [(RELOAD, REFRESH), (CLEAR, BUTTONS[CLEAR]), (MAIL_REPLY, REPLY_HELP)] {
                 let mut name = wide(name);
                 let tool = TTTOOLINFOW {
@@ -582,24 +759,23 @@ impl Ui {
                 let (mark, on_mark) = (color(COLOR_HIGHLIGHT), color(COLOR_HIGHLIGHTTEXT));
                 Look {
                     side: ground,
-                    list: ground,
-                    preview: ground,
-                    card: ground,
+                    side_hover: ground,
+                    side_here: ground,
+                    panel: ground,
                     hover: ground,
+                    chosen: ground,
                     line: ink,
-                    control: ground,
+                    field: ground,
+                    field_hover: ground,
                     ink,
                     dim: ink,
-                    mark,
                     fill: mark,
+                    fill_hover: mark,
                     on_fill: on_mark,
-                    chosen: ground,
-                    here: ground,
-                    badge: ink,
-                    on_badge: ground,
-                    tint: ink,
-                    on_tint: ground,
-                    tones: [(ink, ground); TONES],
+                    mark,
+                    tint: ground,
+                    thumb: ink,
+                    thumb_hover: mark,
                 }
             } else if light == 0 {
                 DARK
@@ -610,11 +786,10 @@ impl Ui {
             let brush = |color| CreateSolidBrush(bgr(color));
             let old = self.grounds.replace(Grounds {
                 side: brush(look.side),
-                list: brush(look.list),
-                card: brush(look.card),
-                control: brush(look.control),
+                panel: brush(look.panel),
+                field: brush(look.field),
             });
-            for brush in [old.side, old.list, old.card, old.control] {
+            for brush in [old.side, old.panel, old.field] {
                 DeleteObject(brush);
             }
             // An older Windows does not know these and keeps its title bar.
@@ -629,49 +804,27 @@ impl Ui {
             // Windows 10 repaints a title bar only when something else changes.
             let same = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
             SetWindowPos(self.window, null_mut(), 0, 0, 0, 0, same);
-            let bars = wide(if dark != 0 { "DarkMode_Explorer" } else { "Explorer" });
-            for control in [self.list, self.nav] {
-                SetWindowTheme(control, bars.as_ptr(), null());
-            }
+            let theme = wide(if dark != 0 { "DarkMode_Explorer" } else { "Explorer" });
+            SetWindowTheme(self.tips.get(), theme.as_ptr(), null());
             self.redraw();
         }
     }
 
-    /// The message font of the system in the sizes used here, and the logo.
     fn load_fonts(&self) {
+        match fonts(&self.canvas, self.window) {
+            Ok(fonts) => drop(self.fonts.replace(Rc::new(fonts))),
+            Err(e) => eprintln!("[inbox] fonts: {e}"),
+        }
+        let mut font = message_font(self.dpi());
+        font.lfHeight = -self.scale(14);
+        font.lfWeight = FW_NORMAL as i32;
+        font.lfQuality = CLEARTYPE_NATURAL_QUALITY as u8;
         unsafe {
-            let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
-            metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
-            SystemParametersInfoForDpi(
-                SPI_GETNONCLIENTMETRICS,
-                metrics.cbSize,
-                (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
-                0,
-                self.dpi() as u32,
-            );
-            let font = |pixels: i32, weight: u32| {
-                let mut font = metrics.lfMessageFont;
-                font.lfHeight = -self.scale(pixels);
-                font.lfWeight = weight as i32;
-                font.lfQuality = CLEARTYPE_QUALITY;
-                CreateFontIndirectW(&font)
-            };
-            let fonts = Fonts {
-                normal: font(14, FW_NORMAL),
-                bold: font(14, FW_BOLD),
-                small: font(12, FW_NORMAL),
-                heading: font(17, FW_BOLD),
-                title: font(21, FW_BOLD),
-            };
-            let old = self.fonts.replace(fonts);
-            for control in [self.list, self.nav, self.search, self.text] {
-                SendMessageW(control, WM_SETFONT, fonts.normal as usize, 1);
+            let font = CreateFontIndirectW(&font);
+            for control in [self.list, self.nav, self.search] {
+                SendMessageW(control, WM_SETFONT, font as usize, 1);
             }
-            for font in [old.normal, old.bold, old.small, old.heading, old.title] {
-                DeleteObject(font);
-            }
-            let logo = app_icon(GetModuleHandleW(null()), self.scale(28));
-            DestroyIcon(self.logo.replace(logo));
+            DeleteObject(self.field_font.replace(font));
         }
     }
 
@@ -684,19 +837,29 @@ impl Ui {
         unsafe { GetClientRect(self.window, &mut area) };
         let s = |size| self.scale(size);
         let panes = Panes::new(area.right * 96 / self.dpi());
-        let side = s(panes.sidebar);
-        let middle = if panes.preview > 0 { side + s(panes.list) } else { area.right };
         let narrow = panes.sidebar == 0;
-        let bar = if narrow { s(48) } else { 0 };
-        let head = bar + s(if narrow { 50 } else { 60 });
-        let top = bar + s(if narrow { 4 } else { 13 });
+        let panel = if narrow {
+            RECT { left: 0, top: 0, right: area.right, bottom: area.bottom }
+        } else {
+            RECT { left: s(panes.sidebar), top: s(4), right: area.right - s(8), bottom: area.bottom - s(8) }
+        };
+        let middle = if panes.preview > 0 { panel.left + s(panes.list) } else { panel.right };
+        // The title and its line, then the search; a narrow window has a menu
+        // for a title.
+        let (search, status) = if narrow { (s(52), s(92)) } else { (panel.top + s(74), panel.top + s(42)) };
         Places {
             panes,
-            side,
+            narrow,
+            panel,
             middle,
-            head,
-            rows: head + s(48),
-            search: RECT { left: side + s(16), top, right: middle - s(16 + 34 + 8), bottom: top + s(34) },
+            status,
+            rows: if narrow { s(120) } else { search + s(36 + 12) },
+            search: RECT {
+                left: panel.left + s(EDGE),
+                top: search,
+                right: middle - s(if narrow { EDGE + 36 + 8 } else { EDGE }),
+                bottom: search + s(36),
+            },
             width: area.right,
             height: area.bottom,
         }
@@ -709,48 +872,27 @@ impl Ui {
     /// None without the room for it or without a mail.
     fn preview(&self, places: &Places) -> Option<Preview> {
         let mail = self.model.borrow().selected().filter(|_| places.panes.preview > 0).cloned()?;
-        let (s, fonts) = (|size| self.scale(size), self.fonts.get());
-        let (left, right, top) = (places.middle + s(22), places.width - s(20), places.head + s(20));
-        unsafe {
-            let dc = GetDC(self.window);
-            let font = SelectObject(dc, fonts.normal);
-            let pen = self.pen(dc);
-            let buttons = s(OPEN_MAIL_WIDTH + 8 + REPLY_WIDTH);
-            let stacked = right - left - buttons < s(240);
-            let width = if stacked { right - left } else { right - left - buttons - s(16) };
-            let line = pen.height(fonts.title, "가", width);
-            let subject_height = pen.height(fonts.title, &mail.subject, width).min(line * 2).max(line);
-            let subject = RECT { left, top: top + s(2), right: left + width, bottom: top + s(2) + subject_height };
-            let card_top = if stacked { subject.bottom + s(12 + 34 + 16) } else { subject.bottom.max(top + s(34)) + s(18) };
-            let split = card_top + s(96);
-            let (text_left, text_right) = (left + s(18), right - s(18));
-            // The control has a little less room in a line than the measure.
-            let text_height = match mail.snippet.as_str() {
-                "" => 0,
-                text => pen.height(fonts.normal, text, text_right - text_left - s(8)) + s(4),
-            };
-            let part_height = pen.height(fonts.small, if text_height == 0 { NO_TEXT } else { PART }, text_right - text_left);
-            SelectObject(dc, font);
-            ReleaseDC(self.window, dc);
-            // A low window cuts the text, never the note below it.
-            let room = places.height - s(20) - split - s(18 + 14 + 18) - part_height;
-            let text = RECT {
-                left: text_left,
-                top: split + s(18),
-                right: text_right,
-                bottom: split + s(18) + text_height.min(room.max(0)),
-            };
-            let part_top = if text_height == 0 { text.top } else { text.bottom + s(14) };
-            let part = RECT { top: part_top, bottom: part_top + part_height, ..text };
-            Some(Preview {
-                subject,
-                stacked,
-                card: RECT { left, top: card_top, right, bottom: part.bottom + s(18) },
-                line: split,
-                text,
-                part,
-            })
-        }
+        let (s, fonts) = (|size| self.scale(size), self.fonts());
+        let left = places.middle + s(32);
+        // Longer lines are hard to read.
+        let right = (places.panel.right - s(32)).min(left + s(680));
+        let width = right - left;
+        let below = |top: i32, height: i32| RECT { left, top, right, bottom: top + height };
+        let actions = places.panel.top + s(14);
+        let (subject, height) = self.canvas.cut(&fonts.title, &mail.subject, width, 3);
+        let subject = (subject, below(actions + s(32 + 24), height));
+        let from = subject.1.bottom + s(16);
+        let address = !mail.address.is_empty() && mail.address != mail.sender;
+        let line = from + s(if address { 60 } else { 40 } + 16);
+        let text_height = if mail.snippet.is_empty() { 0 } else { self.canvas.cut(&fonts.body, &mail.snippet, width, usize::MAX).1 };
+        let note = if text_height == 0 { NO_TEXT } else { PART };
+        let part_height = self.canvas.cut(&fonts.small, note, width, usize::MAX).1;
+        // A low window cuts the text, never the note below it.
+        let text = below(line + s(20), 0);
+        let room = places.panel.bottom - s(16 + 20) - part_height - text.top;
+        let text = below(text.top, text_height.min(room.max(0)));
+        let part = below(if text_height == 0 { text.top } else { text.bottom + s(20) }, part_height);
+        Some(Preview { actions, subject, from, line, text, part })
     }
 
     fn layout(&self) {
@@ -767,10 +909,10 @@ impl Ui {
         let place = |button: usize, on: bool, x: i32, y: i32, w: i32, h: i32| self.place(self.buttons[button], on, x, y, w, h);
 
         // The sidebar, or its buttons above the list.
-        let (edge, row) = (s(12), s(38));
+        let (edge, row) = (s(EDGE), s(36));
         if wide_enough {
-            let inner = p.side - 2 * edge - 1;
-            place(ALL_MAIL, true, edge, s(62), inner, row);
+            let inner = p.panel.left - 2 * edge;
+            place(ALL_MAIL, true, edge, p.panel.top + s(10), inner, row);
             let mut bottom = p.height - edge;
             for (button, on) in [(PREFER, true), (OPEN, true), (CLOSE, gmail_open)] {
                 if on {
@@ -778,40 +920,43 @@ impl Ui {
                 }
                 place(button, on, edge, bottom, inner, row);
             }
-            let top = s(NAV_TOP);
-            self.place(self.nav, true, edge, top, inner, bottom - s(6) - top);
+            let top = p.panel.top + s(NAV_TOP);
+            self.place(self.nav, true, edge, top, inner, bottom - s(8) - top);
+            place(MENU, false, 0, 0, 0, 0);
         } else {
-            let mut x = p.width - s(16);
-            for (button, on, width) in [(OPEN, true, 96), (CLOSE, gmail_open, 96), (PREFER, true, 34)] {
+            let mut x = p.width - edge;
+            for (button, on, width) in [(OPEN, true, 100), (CLOSE, gmail_open, 100), (PREFER, true, 32)] {
                 if on {
                     x -= s(width);
                 }
-                place(button, on, x, s(10), s(width), s(34));
+                place(button, on, x, s(10), s(width), s(32));
                 if on {
-                    x -= s(6);
+                    x -= s(8);
                 }
             }
             place(ALL_MAIL, false, 0, 0, 0, 0);
             self.place(self.nav, false, 0, 0, 0, 0);
-            let name = self.menu_width().min(x - s(8));
-            place(MENU, true, s(8), s(10), name, s(34));
-        }
-        if wide_enough {
-            place(MENU, false, 0, 0, 0, 0);
+            place(MENU, true, s(4), s(10), self.menu_width().min(x - s(4)), s(32));
         }
 
-        // The toolbar.
+        // The search field and the button that asks for new mail.
         let height = s(20);
         let f = p.search;
-        let clear = if searching { s(30) } else { s(10) };
-        self.place(self.search, true, f.left + s(36), (f.top + f.bottom - height) / 2, f.right - clear - f.left - s(36), height);
-        place(CLEAR, searching, f.right - s(29), f.top + s(4), s(26), s(26));
-        place(RELOAD, true, f.right + s(8), f.top, s(34), s(34));
+        let clear = if searching { s(34) } else { s(12) };
+        self.place(self.search, true, f.left + s(40), (f.top + f.bottom - height) / 2, f.right - clear - f.left - s(40), height);
+        place(CLEAR, searching, f.right - s(32), f.top + s(4), s(28), s(28));
+        if p.narrow {
+            place(RELOAD, true, f.right + s(8), f.top, s(36), s(36));
+        } else {
+            place(RELOAD, true, p.middle - s(EDGE + 32), p.panel.top + s(14), s(32), s(32));
+        }
 
-        // The list.
-        self.place(self.list, !empty, p.side, p.rows, p.middle - p.side, p.height - p.rows);
-        let middle = (p.side + p.middle) / 2;
-        place(EMPTY_OPEN, empty, middle - s(54), self.empty_top(&p) + s(162), s(108), s(34));
+        // The list. The room beside it is for its scroll bar.
+        let left = p.panel.left + edge;
+        let bottom = p.panel.bottom - if p.narrow { 0 } else { edge };
+        self.place(self.list, !empty, left, p.rows, p.middle - edge - left, bottom - p.rows);
+        let middle = (p.panel.left + p.middle) / 2;
+        place(EMPTY_OPEN, empty, middle - s(56), self.empty_top(&p) + s(136), s(112), s(32));
         unsafe {
             SendMessageW(self.list, LB_SETITEMHEIGHT, 0, self.row_height() as isize);
             SendMessageW(self.nav, LB_SETITEMHEIGHT, 0, row.min(255) as isize);
@@ -824,18 +969,17 @@ impl Ui {
         let preview = self.preview(places);
         let s = |size| self.scale(size);
         let on = preview.is_some();
-        let (mut x, mut y, mut text) = (0, 0, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-        if let Some(preview) = &preview {
-            let width = s(OPEN_MAIL_WIDTH + 8 + REPLY_WIDTH);
-            (x, y) = if preview.stacked {
-                (preview.subject.left, preview.subject.bottom + s(12))
-            } else {
-                (preview.card.right - width, preview.subject.top - s(2))
-            };
+        let mut text = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let (mut x, mut y) = (0, 0);
+        if let Some(preview) = preview {
             text = preview.text;
+            (x, y) = (text.left, preview.actions);
+            let mut words = self.words.borrow_mut();
+            words.letters = self.canvas.cells(&self.fonts().body, &words.text, text.right - text.left);
+            words.above = 0;
         }
-        self.place(self.buttons[MAIL_OPEN], on, x, y, s(OPEN_MAIL_WIDTH), s(34));
-        self.place(self.buttons[MAIL_REPLY], on, x + s(OPEN_MAIL_WIDTH + 8), y, s(REPLY_WIDTH), s(34));
+        self.place(self.buttons[MAIL_OPEN], on, x, y, s(OPEN_MAIL_WIDTH), s(32));
+        self.place(self.buttons[MAIL_REPLY], on, x + s(OPEN_MAIL_WIDTH + 8), y, s(REPLY_WIDTH), s(32));
         self.place(self.text, on && text.bottom > text.top, text.left, text.top, text.right - text.left, text.bottom - text.top);
     }
 
@@ -862,19 +1006,12 @@ impl Ui {
     }
 
     fn menu_width(&self) -> i32 {
-        unsafe {
-            let dc = GetDC(self.window);
-            let font = SelectObject(dc, self.fonts.get().bold);
-            let width = self.pen(dc).width(self.fonts.get().bold, &self.menu_name());
-            SelectObject(dc, font);
-            ReleaseDC(self.window, dc);
-            width + self.scale(8 + 24 + 4)
-        }
+        self.canvas.width(&self.fonts().strong, &self.menu_name()) + self.scale(8 + 28)
     }
 
     /// Top of what stands in place of an empty list.
     fn empty_top(&self, places: &Places) -> i32 {
-        ((places.rows + places.height) / 2 - self.scale(110)).max(places.rows + self.scale(8))
+        ((places.rows + places.height) / 2 - self.scale(100)).max(places.rows)
     }
 
     /// Brings the controls to what the model says.
@@ -940,14 +1077,116 @@ impl Ui {
         }
     }
 
-    /// The text of the selected mail. Setting the same one again would drop
-    /// what the user has marked in it.
+    /// The text of the selected mail. The same one keeps what is marked in it.
     fn show_text(&self) {
         let text = self.model.borrow().selected().map(|mail| mail.snippet.clone()).unwrap_or_default();
-        let mut old = vec![0u16; unsafe { GetWindowTextLengthW(self.text) }.max(0) as usize + 1];
-        unsafe { GetWindowTextW(self.text, old.as_mut_ptr(), old.len() as i32) };
-        if old != wide(&text) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if self.words.borrow().text != units {
+            self.words.replace(Words { text: units, ..Words::default() });
             unsafe { SetWindowTextW(self.text, wide(&text).as_ptr()) };
+        }
+    }
+
+    fn paint_text(&self, dc: HDC) {
+        let mut area: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.text, &mut area) };
+        let (look, fonts) = (self.look.get(), self.fonts());
+        self.draw_on(self.text, dc, area, |pen| {
+            pen.fill(area, look.panel);
+            let words = self.words.borrow();
+            let height = fonts.body.height;
+            let (from, to) = words.range();
+            for (line, left, right) in stripes(&words.letters, from, to) {
+                let top = line as i32 * height - words.above;
+                let stripe = RECT { left: left as i32, top, right: right.ceil() as i32, bottom: top + height };
+                // In high contrast the ground stays, and a frame marks it.
+                let frame = (look.tint == look.panel).then_some((look.mark, 1));
+                pen.round(stripe, 0, look.tint, frame);
+            }
+            let text = String::from_utf16_lossy(&words.text);
+            pen.lines(&fonts.body, look.ink, &text, RECT { top: -words.above, ..area }, Side::Left);
+        });
+    }
+
+    fn text_place(&self, lparam: LPARAM) -> usize {
+        let (at, words) = (point(lparam), self.words.borrow());
+        place_at(&words.letters, self.fonts().body.height as f32, at.x as f32, (at.y + words.above) as f32)
+    }
+
+    fn mark(&self, from: usize, to: usize) {
+        self.words.borrow_mut().marked = (from, to);
+        unsafe { InvalidateRect(self.text) };
+    }
+
+    /// Marks up to a point, or begins there.
+    fn mark_to(&self, lparam: LPARAM, begin: bool) {
+        let at = self.text_place(lparam);
+        let from = if begin { at } else { self.words.borrow().marked.0 };
+        self.mark(from, at);
+    }
+
+    fn mark_word(&self, lparam: LPARAM) {
+        let at = self.text_place(lparam);
+        let (from, to) = word(&self.words.borrow().text, at);
+        self.mark(from, to);
+    }
+
+    fn mark_all(&self) {
+        let all = self.words.borrow().text.len();
+        self.mark(0, all);
+    }
+
+    fn copy(&self) {
+        let mut marked = {
+            let words = self.words.borrow();
+            let (from, to) = words.range();
+            words.text[from..to].to_vec()
+        };
+        if marked.is_empty() {
+            return;
+        }
+        marked.push(0);
+        // SAFETY: the memory has room for the text and belongs to the
+        // clipboard once that has taken it.
+        unsafe {
+            if OpenClipboard(self.window) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let memory = GlobalAlloc(GMEM_MOVEABLE, marked.len() * 2);
+            let place = GlobalLock(memory).cast::<u16>();
+            if !place.is_null() {
+                std::ptr::copy_nonoverlapping(marked.as_ptr(), place, marked.len());
+                GlobalUnlock(memory);
+                if SetClipboardData(CF_UNICODETEXT.into(), memory).is_null() {
+                    GlobalFree(memory);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    /// `lparam`: a place on the screen, or -1 from the keyboard.
+    fn text_menu(&self, lparam: LPARAM) {
+        let (from, to) = self.words.borrow().range();
+        let mut at = point(lparam);
+        let chosen = unsafe {
+            if lparam == -1 {
+                at = POINT { x: 0, y: 0 };
+                ClientToScreen(self.text, &mut at);
+            }
+            let menu = CreatePopupMenu();
+            let off = if from == to { MF_GRAYED } else { 0 };
+            AppendMenuW(menu, MF_STRING | off, 1, wide("복사\tCtrl+C").as_ptr());
+            AppendMenuW(menu, MF_STRING, 2, wide("모두 선택\tCtrl+A").as_ptr());
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, self.window, null());
+            DestroyMenu(menu);
+            chosen
+        };
+        match chosen {
+            1 => self.copy(),
+            2 => self.mark_all(),
+            _ => {}
         }
     }
 
@@ -962,7 +1201,7 @@ impl Ui {
         let places = self.places();
         if places.panes.preview > 0 {
             self.layout_preview(&places);
-            let area = RECT { left: places.middle, top: places.head, right: places.width, bottom: places.height };
+            let area = RECT { left: places.middle, ..places.panel };
             unsafe { RedrawWindow(self.window, &area, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
         }
     }
@@ -1020,7 +1259,7 @@ impl Ui {
                 let model = self.model.borrow();
                 let names = std::iter::once(None).chain(accounts.iter().map(|(name, _)| Some(name.as_str())));
                 for (index, account) in names.enumerate() {
-                    let count = badge(model.unread(account)).map(|count| format!("  ({count})")).unwrap_or_default();
+                    let count = badge(model.unread(account)).map(|count| format!("\t{count}")).unwrap_or_default();
                     let text = format!("{}{count}", account.unwrap_or(ALL)).replace('&', "&&");
                     let checked = if model.account() == account { MF_CHECKED } else { 0 };
                     AppendMenuW(menu, MF_STRING | checked, index + 1, wide(&text).as_ptr());
@@ -1099,8 +1338,11 @@ impl Ui {
     /// Whether the key was one of ours.
     fn key(&self, key: WPARAM) -> bool {
         let control = unsafe { GetKeyState(VK_CONTROL.into()) } < 0;
-        let searching = unsafe { GetFocus() } == self.search;
+        let focus = unsafe { GetFocus() };
+        let searching = focus == self.search;
         match (control, key as u8) {
+            (true, b'C') if focus == self.text => self.copy(),
+            (true, b'A') if focus == self.text => self.mark_all(),
             (true, b'W') => unsafe {
                 ShowWindow(self.window, SW_MINIMIZE);
             },
@@ -1129,8 +1371,201 @@ impl Ui {
         (hit >> 16 == 0 && (hit & 0xffff) < count).then_some(hit & 0xffff)
     }
 
+    /// A list, its scroll bar and the room for that beside the list.
+    fn bar(&self, which: usize) -> (HWND, Bar, RECT) {
+        let list = [self.list, self.nav][which];
+        let mut area: RECT = unsafe { std::mem::zeroed() };
+        let send = |msg: u32| unsafe { SendMessageW(list, msg, 0, 0) } as i32;
+        if unsafe { GetWindowLongW(list, GWL_STYLE) } as u32 & WS_VISIBLE == 0 {
+            return (list, Bar::default(), area);
+        }
+        unsafe {
+            GetWindowRect(list, &mut area);
+            MapWindowPoints(null_mut(), self.window, (&mut area as *mut RECT).cast(), 2);
+        }
+        let bar = Bar {
+            top: send(LB_GETTOPINDEX),
+            count: send(LB_GETCOUNT),
+            row: send(LB_GETITEMHEIGHT),
+            height: area.bottom - area.top,
+        };
+        (list, bar, RECT { left: area.right, right: area.right + self.scale(EDGE), ..area })
+    }
+
+    fn shortest_thumb(&self) -> i32 {
+        self.scale(32)
+    }
+
+    /// The bars come up when their list has moved, whatever moved it.
+    fn watch_lists(&self) {
+        for (which, scroll) in self.scrolls.iter().enumerate() {
+            let (_, bar, track) = self.bar(which);
+            if scroll.bar.replace(bar) != bar {
+                scroll.moved.set(unsafe { GetTickCount64() });
+                unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.window, &track, 0) };
+                self.wake_bars();
+            }
+        }
+    }
+
+    fn wake_bars(&self) {
+        unsafe { SetTimer(self.window, FADE, 20, None) };
+    }
+
+    fn fade_bars(&self) {
+        let now = unsafe { GetTickCount64() };
+        let mut moving: i32 = 1;
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut moving as *mut i32).cast(), 0) };
+        let mut rest = true;
+        for (which, scroll) in self.scrolls.iter().enumerate() {
+            let fresh = now.saturating_sub(scroll.moved.get()) < BAR_STAYS_MS;
+            let wanted = fresh || scroll.near.get() || scroll.held.get().is_some();
+            let (level, goal) = (scroll.level.get(), if wanted { FADE_STEPS } else { 0 });
+            let next = match () {
+                _ if moving == 0 => goal,
+                _ if level < goal => level + 1,
+                _ if level > goal => level - 1,
+                _ => level,
+            };
+            rest &= next == goal && !fresh;
+            if next != level {
+                scroll.level.set(next);
+                let (_, _, track) = self.bar(which);
+                unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.window, &track, 0) };
+            }
+        }
+        if rest {
+            unsafe { KillTimer(self.window, FADE) };
+        }
+    }
+
+    fn paint_bar(&self, pen: &Pen, which: usize) {
+        let (look, scroll, (_, bar, track)) = (self.look.get(), &self.scrolls[which], self.bar(which));
+        let Some((start, length)) = bar.thumb(self.shortest_thumb()) else { return };
+        // A bar that comes and goes is hard to find in high contrast.
+        let level = if look.side == look.panel { FADE_STEPS } else { scroll.level.get() };
+        if level == 0 {
+            return;
+        }
+        let lit = scroll.on.get() || scroll.held.get().is_some();
+        let width = self.scale(if lit { 6 } else { 4 });
+        let left = (track.left + track.right - width) / 2;
+        let thumb = RECT { left, top: track.top + start, right: left + width, bottom: track.top + start + length };
+        let ground = if which == 0 { look.panel } else { look.side };
+        pen.round(thumb, width / 2, mix(ground, if lit { look.thumb_hover } else { look.thumb }, level), None);
+    }
+
+    fn take_bar(&self, at: POINT) {
+        for (which, scroll) in self.scrolls.iter().enumerate() {
+            let (_, bar, track) = self.bar(which);
+            let Some((start, length)) = bar.thumb(self.shortest_thumb()).filter(|_| inside(&track, at)) else { continue };
+            let grip = at.y - track.top - start;
+            // Beside the thumb: it comes to the pointer.
+            scroll.held.set(Some(if (0..length).contains(&grip) { grip } else { length / 2 }));
+            unsafe { SetCapture(self.window) };
+            self.pull_bar(at);
+            self.wake_bars();
+        }
+    }
+
+    fn pull_bar(&self, at: POINT) {
+        for (which, scroll) in self.scrolls.iter().enumerate() {
+            if let Some(grip) = scroll.held.get() {
+                let (list, bar, track) = self.bar(which);
+                let top = bar.top_at(at.y - track.top - grip, self.shortest_thumb());
+                unsafe { SendMessageW(list, LB_SETTOPINDEX, top as usize, 0) };
+            }
+        }
+    }
+
+    fn leave_bar(&self) {
+        for scroll in &self.scrolls {
+            if scroll.held.take().is_some() {
+                self.wake_bars();
+                self.redraw();
+            }
+        }
+    }
+
+    /// The wheel moves what is under the pointer, not what has the keyboard.
+    fn turn_wheel(&self, wparam: WPARAM, mut at: POINT) {
+        let delta = i32::from((wparam >> 16) as i16);
+        let mut lines = 3u32;
+        unsafe {
+            if GetKeyState(VK_CONTROL.into()) < 0 {
+                return;
+            }
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&mut lines as *mut u32).cast(), 0);
+            ScreenToClient(self.window, &mut at);
+        }
+        for which in 0..self.scrolls.len() {
+            let (list, bar, track) = self.bar(which);
+            let mut area: RECT = track;
+            area.left = if which == 0 { self.places().panel.left } else { 0 };
+            if !inside(&area, at) {
+                continue;
+            }
+            // A step of the wheel is three lines, and that is one row here.
+            let page = bar.height / bar.row.max(1);
+            let rows = if lines > 100 { page.max(1) * 3 } else { lines as i32 };
+            let before = self.wheel.get();
+            let turned = if before.signum() == -delta.signum() { delta * rows } else { before + delta * rows };
+            self.wheel.set(turned % 360);
+            let top = (bar.top - turned / 360).clamp(0, bar.last_top());
+            if top != bar.top {
+                unsafe { SendMessageW(list, LB_SETTOPINDEX, top as usize, 0) };
+                // Another row is under the pointer now.
+                let mut row = at;
+                unsafe { MapWindowPoints(self.window, list, &mut row, 1) };
+                self.point_at(list, ((row.y << 16) | (row.x & 0xffff)) as LPARAM);
+            }
+            return;
+        }
+        let mut area: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            MapWindowPoints(self.window, self.text, &mut at, 1);
+            GetClientRect(self.text, &mut area);
+        }
+        if inside(&area, at) {
+            let mut words = self.words.borrow_mut();
+            let height = words.letters.last().map_or(0, |letter| (letter.line as i32 + 1) * self.fonts().body.height);
+            words.above = (words.above - delta * self.fonts().body.height * 2 / 120).clamp(0, (height - area.bottom).max(0));
+            drop(words);
+            unsafe { InvalidateRect(self.text) };
+        }
+    }
+
+    /// Whether the pointer is at a scroll bar or its list.
+    fn point_at_bars(&self) {
+        let mut at = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut at);
+            let here = WindowFromPoint(at);
+            ScreenToClient(self.window, &mut at);
+            if here != self.window && GetAncestor(here, GA_ROOT) != self.window {
+                at = POINT { x: -1, y: -1 };
+            }
+        }
+        for (which, scroll) in self.scrolls.iter().enumerate() {
+            let (list, _, track) = self.bar(which);
+            let mut area: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(list, &mut area) };
+            let on = inside(&track, at);
+            let near = on || inside(&RECT { left: track.left - area.right, ..track }, at);
+            if scroll.near.replace(near) != near || scroll.on.replace(on) != on {
+                unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.window, &track, 0) };
+                self.wake_bars();
+            }
+        }
+    }
+
     /// Follows the pointer, for the colour of what is under it.
     fn point_at(&self, control: HWND, place: LPARAM) {
+        self.point_at_bars();
+        if control == self.window {
+            // To hear when the pointer leaves the bar.
+            self.wait_for_leave(control);
+        }
         let is_list = |control: HWND| !control.is_null() && (control == self.list || control == self.nav);
         let now = if is_list(control) {
             self.row_at(control, place).map_or((null_mut(), 0), |index| (control, index))
@@ -1145,12 +1580,7 @@ impl Ui {
         }
         unsafe {
             if !control.is_null() {
-                TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: control,
-                    dwHoverTime: 0,
-                });
+                self.wait_for_leave(control);
             }
             for (control, index) in [before, now] {
                 let mut row: RECT = std::mem::zeroed();
@@ -1164,26 +1594,14 @@ impl Ui {
         }
     }
 
-    /// Draws into a picture first, so that nothing flickers.
-    fn buffered(&self, to: HDC, area: RECT, act: impl FnOnce(&Pen)) {
-        let (width, height) = (area.right - area.left, area.bottom - area.top);
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        unsafe {
-            let dc = CreateCompatibleDC(to);
-            let picture = CreateCompatibleBitmap(to, width, height);
-            let old = SelectObject(dc, picture);
-            SetViewportOrgEx(dc, -area.left, -area.top, null_mut());
-            SetBkMode(dc, TRANSPARENT as i32);
-            let font = SelectObject(dc, self.fonts.get().normal);
-            act(&self.pen(dc));
-            SelectObject(dc, font);
-            BitBlt(to, area.left, area.top, width, height, dc, area.left, area.top, SRCCOPY);
-            SelectObject(dc, old);
-            DeleteObject(picture);
-            DeleteDC(dc);
-        }
+    fn wait_for_leave(&self, control: HWND) {
+        let mut wait = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: control,
+            dwHoverTime: 0,
+        };
+        unsafe { TrackMouseEvent(&mut wait) };
     }
 
     /// What lies between the controls.
@@ -1191,163 +1609,137 @@ impl Ui {
         unsafe {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(self.window, &mut paint);
-            let p = self.places();
-            self.buffered(dc, paint.rcPaint, |pen| {
+            let (p, look) = (self.places(), self.look.get());
+            self.draw_on(self.window, dc, paint.rcPaint, |pen| {
                 let area = RECT { left: 0, top: 0, right: p.width, bottom: p.height };
-                pen.fill(area, pen.look.list);
-                self.paint_head(pen, &p);
-                if p.panes.sidebar > 0 {
-                    self.paint_side(pen, &p);
+                if p.narrow {
+                    pen.fill(area, look.panel);
+                } else {
+                    pen.fill(area, look.side);
+                    pen.round(p.panel, self.scale(12), look.panel, Some((look.line, self.scale(1))));
+                    let label = RECT {
+                        left: self.scale(EDGE + 12),
+                        top: p.panel.top + self.scale(NAV_TOP - 26),
+                        right: p.panel.left,
+                        bottom: p.panel.top + self.scale(NAV_TOP - 4),
+                    };
+                    pen.write(&self.fonts().small, look.dim, ACCOUNTS, label, Side::Left);
+                    self.paint_bar(pen, 1);
                 }
+                self.paint_head(pen, &p);
+                self.paint_bar(pen, 0);
                 if p.panes.preview > 0 {
                     self.paint_preview(pen, &p);
                 }
-                pen.fill(RECT { left: p.side, top: p.head - 1, right: p.width, bottom: p.head }, pen.look.line);
-                pen.fill(RECT { left: p.side, top: p.rows - 1, right: p.middle, bottom: p.rows }, pen.look.line);
-                pen.fill(RECT { bottom: 1, ..area }, pen.look.line);
             });
             EndPaint(self.window, &paint);
         }
     }
 
-    fn paint_side(&self, pen: &Pen, p: &Places) {
-        let (s, look, fonts) = (|size| self.scale(size), pen.look, self.fonts.get());
-        pen.fill(RECT { left: 0, top: 0, right: p.side - 1, bottom: p.height }, look.side);
-        pen.fill(RECT { left: p.side - 1, top: 0, right: p.side, bottom: p.height }, look.line);
-        unsafe { DrawIconEx(pen.dc, s(22), s(17), self.logo.get(), s(28), s(28), 0, null_mut(), DI_NORMAL) };
-        let brand = RECT { left: s(59), top: s(16), right: p.side - s(8), bottom: s(46) };
-        pen.write(fonts.heading, look.ink, "Hushbox", brand, DT_LEFT);
-        let label = RECT { left: s(23), top: s(NAV_TOP - 28), right: p.side - s(8), bottom: s(NAV_TOP - 6) };
-        pen.write(fonts.small, look.dim, ACCOUNTS, label, DT_LEFT);
-    }
-
-    /// The search field, the title of the list, and the text of an empty one.
+    /// The title of the list, the search field, and the text of an empty list.
     fn paint_head(&self, pen: &Pen, p: &Places) {
-        let (s, look, fonts) = (|size| self.scale(size), pen.look, self.fonts.get());
-        let focus = unsafe { GetFocus() } == self.search;
-        pen.round(p.search, s(14), look.control, Some(if focus { look.mark } else { look.line }));
-        let middle = (p.search.top + p.search.bottom) / 2;
-        pen.icon(Icon::Search, around(p.search.left + s(20), middle, s(18)), look.dim);
-
-        let (count, empty, sign) = {
-            let model = self.model.borrow();
-            let empty = model.empty();
-            (model.count(), empty, empty.map(|(kind, ..)| empty_icon(kind, model.state())))
-        };
-        let mut line = RECT { left: p.side + s(16), top: p.head, right: p.middle - s(16), bottom: p.rows - 1 };
-        pen.write(fonts.heading, look.ink, TITLE, line, DT_LEFT);
-        line.left += pen.width(fonts.heading, TITLE) + s(9);
-        if let Some(count) = badge(count) {
-            line.left = self.pill(pen, line.left, (line.top + line.bottom) / 2, &count, (look.badge, look.on_badge)) + s(8);
+        let (s, look, fonts) = (|size| self.scale(size), self.look.get(), self.fonts());
+        let (left, right) = (p.panel.left + s(EDGE + 12), p.middle - s(EDGE + 32 + 8));
+        if !p.narrow {
+            let title = RECT { left, top: p.panel.top + s(14), right, bottom: p.panel.top + s(14 + 28) };
+            pen.write(&fonts.heading, look.ink, TITLE, title, Side::Left);
         }
-        pen.write(fonts.small, look.dim, &self.status.borrow(), line, DT_RIGHT);
+        let status = RECT { left, top: p.status, right: p.middle - s(EDGE), bottom: p.status + s(20) };
+        pen.write(&fonts.small, look.dim, &self.status.borrow(), status, Side::Left);
 
-        if let (Some((_, title, help)), Some(sign)) = (empty, sign) {
-            let (top, middle) = (self.empty_top(p), (p.side + p.middle) / 2);
-            let circle = around(middle, top + s(28), s(56));
-            pen.round(circle, s(56), if look.chosen == look.list { look.list } else { look.chosen }, None);
-            pen.icon(sign, around(middle, top + s(28), s(26)), look.mark);
-            let text = RECT { left: p.side + s(24), top: top + s(70), right: p.middle - s(24), bottom: top + s(98) };
-            pen.write(fonts.heading, look.ink, title, text, DT_CENTER);
-            // Two lines: the sentence is longer than a narrow list.
-            pen.lines(fonts.small, look.dim, help, RECT { top: top + s(106), bottom: top + s(150), ..text }, DT_CENTER);
+        let frame = match unsafe { GetFocus() } == self.search {
+            true => Some((look.mark, s(2))),
+            false => (look.field == look.panel).then_some((look.line, s(1))),
+        };
+        pen.round(p.search, s(10), look.field, frame);
+        let middle = (p.search.top + p.search.bottom) / 2;
+        self.icon(pen, Icon::Search, p.search.left + s(22), middle, 20, look.dim);
+
+        let empty = {
+            let model = self.model.borrow();
+            model.empty().map(|(kind, title, help)| (empty_icon(kind, model.state()), title, help))
+        };
+        if let Some((sign, title, help)) = empty {
+            let top = self.empty_top(p);
+            self.icon(pen, sign, (p.panel.left + p.middle) / 2, top + s(16), 32, look.dim);
+            let text = RECT { left: p.panel.left + s(24), top: top + s(44), right: p.middle - s(24), bottom: top + s(68) };
+            pen.write(&fonts.strong, look.ink, title, text, Side::Center);
+            pen.lines(&fonts.small, look.dim, help, RECT { top: top + s(74), ..text }, Side::Center);
         }
     }
 
     fn paint_preview(&self, pen: &Pen, p: &Places) {
-        let (s, look, fonts) = (|size| self.scale(size), pen.look, self.fonts.get());
-        pen.fill(RECT { left: p.middle, top: p.head, right: p.width, bottom: p.height }, look.preview);
-        pen.fill(RECT { left: p.middle, top: p.head, right: p.middle + 1, bottom: p.height }, look.line);
+        let (s, look, fonts) = (|size| self.scale(size), self.look.get(), self.fonts());
+        pen.fill(RECT { left: p.middle, top: p.panel.top + s(1), right: p.middle + s(1), bottom: p.panel.bottom - s(1) }, look.line);
         let mail = self.model.borrow().selected().cloned();
         let (Some(mail), Some(view)) = (mail, self.preview(p)) else { return };
-        pen.lines(fonts.title, look.ink, &mail.subject, view.subject, DT_LEFT);
-        pen.round(view.card, s(18), look.card, Some(look.line));
-        let inner = shrink(view.card, s(18));
-        self.avatar(pen, &mail.sender, around(inner.left + s(19), inner.top + s(19), s(38)));
+        pen.lines(&fonts.title, look.ink, &view.subject.0, view.subject.1, Side::Left);
+        let line = |number: i32| RECT { top: view.from + s(20) * number, bottom: view.from + s(20) * (number + 1), ..view.subject.1 };
         let time = full_time(mail.time);
-        let line = |number: i32, height: i32| RECT {
-            left: inner.left + s(51),
-            top: inner.top - s(3) + s(22) * number,
-            right: inner.right,
-            bottom: inner.top - s(3) + s(22) * number + s(height),
-        };
-        let mut first = line(0, 22);
-        pen.write(fonts.small, look.dim, &time, first, DT_RIGHT);
-        first.right -= pen.width(fonts.small, &time) + s(12);
-        pen.write(fonts.bold, look.ink, &mail.sender, first, DT_LEFT);
+        let mut first = line(0);
+        pen.write(&fonts.small, look.dim, &time, first, Side::Right);
+        first.right -= self.canvas.width(&fonts.small, &time) + s(16);
+        pen.write(&fonts.strong, look.ink, &mail.sender, first, Side::Left);
         let address = if mail.address == mail.sender { "" } else { mail.address.as_str() };
-        let account = format!("받은 계정: {}", mail.account);
+        let account = format!("받은 계정  {}", mail.account);
         for (number, text) in [address, &account].into_iter().filter(|text| !text.is_empty()).enumerate() {
-            pen.write(fonts.small, look.dim, text, line(number as i32 + 1, 20), DT_LEFT);
+            pen.write(&fonts.small, look.dim, text, line(number as i32 + 1), Side::Left);
         }
-        pen.fill(RECT { left: view.card.left + 1, top: view.line, right: view.card.right - 1, bottom: view.line + 1 }, look.line);
-        pen.lines(fonts.small, look.dim, if mail.snippet.is_empty() { NO_TEXT } else { PART }, view.part, DT_LEFT);
+        pen.fill(RECT { top: view.line, bottom: view.line + s(1), ..view.part }, look.line);
+        pen.lines(&fonts.small, look.dim, if mail.snippet.is_empty() { NO_TEXT } else { PART }, view.part, Side::Left);
     }
 
-    fn avatar(&self, pen: &Pen, sender: &str, circle: RECT) {
-        let (ground, letter) = pen.look.tones[tone(sender)];
-        pen.round(circle, circle.right - circle.left, ground, None);
-        pen.write(self.fonts.get().normal, letter, &initial(sender), circle, DT_CENTER);
-    }
-
-    /// A short text on a round ground. Returns its right edge.
-    fn pill(&self, pen: &Pen, left: i32, middle: i32, text: &str, (ground, ink): (u32, u32)) -> i32 {
-        let (s, font) = (|size| self.scale(size), self.fonts.get().small);
-        let width = (pen.width(font, text) + s(14)).max(s(22));
-        let area = RECT { left, top: middle - s(10), right: left + width, bottom: middle + s(10) };
-        pen.round(area, s(20), ground, None);
-        pen.write(font, ink, text, area, DT_CENTER);
-        area.right
+    /// `size`: 20 for the usual width of the lines.
+    fn icon(&self, pen: &Pen, icon: Icon, x: i32, y: i32, size: i32, color: u32) {
+        pen.icon(icon, around(x, y, self.scale(size)), color, super::icon::LINE * self.dpi() as f32 / 96.0);
     }
 
     /// Draws one button or row.
     fn draw(&self, item: &DRAWITEMSTRUCT) {
         let hover = self.hover.get();
         let row = if item.CtlType == ODT_LISTBOX { item.itemID as usize } else { 0 };
+        let (control, dc) = (item.hwndItem, item.hDC);
         let item = Item {
             area: item.rcItem,
             row,
-            hover: hover == (item.hwndItem, row),
-            down: item.itemState & ODS_SELECTED != 0,
+            lit: hover == (control, row) || item.CtlType != ODT_LISTBOX && item.itemState & ODS_SELECTED != 0,
             focus: item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0,
-            has_keyboard: item.itemState & ODS_FOCUS != 0,
-            control: item.hwndItem,
-            dc: item.hDC,
+            control,
         };
-        self.buffered(item.dc, item.area, |pen| match () {
-            _ if item.control == self.list => self.draw_mail(pen, &item),
-            _ if item.control == self.nav => self.draw_account(pen, &item),
+        self.draw_on(control, dc, item.area, |pen| match () {
+            _ if control == self.list => self.draw_mail(pen, &item),
+            _ if control == self.nav => self.draw_account(pen, &item),
             _ => self.draw_button(pen, &item),
         });
     }
 
+    /// The frame of what has the keyboard or, in high contrast, is selected.
+    fn frame(&self, focus: bool, chosen: bool, same_ground: bool) -> Option<(u32, i32)> {
+        (focus || chosen && same_ground).then_some((self.look.get().mark, self.scale(2)))
+    }
+
     /// A row of the sidebar.
     fn draw_nav(&self, pen: &Pen, item: &Item, icon: Icon, text: &str, count: usize, here: bool) {
-        let (s, look, fonts) = (|size| self.scale(size), pen.look, self.fonts.get());
-        let area = item.area;
+        let (s, look, fonts, area) = (|size| self.scale(size), self.look.get(), self.fonts(), item.area);
         pen.fill(area, look.side);
-        let back = match (here, item.hover || item.down) {
-            (true, _) => look.here,
-            (false, true) => look.hover,
+        let back = match (here, item.lit) {
+            (true, _) => look.side_here,
+            (false, true) => look.side_hover,
             _ => look.side,
         };
-        // In high contrast all grounds are the same.
-        let marked = item.focus || here && look.here == look.side;
-        pen.round(area, s(14), back, marked.then_some(look.mark));
+        pen.round(area, s(10), back, self.frame(item.focus, here, look.side_here == look.side));
         let middle = (area.top + area.bottom) / 2;
-        pen.icon(icon, around(area.left + s(20), middle, s(18)), look.ink);
-        let mut line = RECT { left: area.left + s(39), right: area.right - s(10), ..area };
+        self.icon(pen, icon, area.left + s(22), middle, 20, if here { look.ink } else { look.dim });
+        let mut line = RECT { left: area.left + s(42), right: area.right - s(12), ..area };
         if let Some(count) = badge(count) {
-            let width = (pen.width(fonts.small, &count) + s(14)).max(s(22));
-            line.right -= width;
-            self.pill(pen, line.right, middle, &count, (look.badge, look.on_badge));
-            line.right -= s(8);
+            pen.write(&fonts.small, if here { look.ink } else { look.dim }, &count, line, Side::Right);
+            line.right -= self.canvas.width(&fonts.small, &count) + s(8);
         }
-        pen.write(if here { fonts.bold } else { fonts.normal }, look.ink, text, line, DT_LEFT);
+        pen.write(if here { &fonts.strong } else { &fonts.normal }, look.ink, text, line, Side::Left);
     }
 
     fn draw_account(&self, pen: &Pen, item: &Item) {
-        pen.fill(item.area, pen.look.side);
+        pen.fill(item.area, self.look.get().side);
         let accounts = self.accounts.borrow().clone();
         // An empty list asks for the focus frame of row -1.
         let Some((name, unread)) = accounts.get(item.row) else { return };
@@ -1356,9 +1748,9 @@ impl Ui {
     }
 
     fn draw_button(&self, pen: &Pen, item: &Item) {
-        let (s, look, fonts, area) = (|size| self.scale(size), pen.look, self.fonts.get(), item.area);
+        let (s, look, fonts, area) = (|size| self.scale(size), self.look.get(), self.fonts(), item.area);
         let Some(button) = self.buttons.iter().position(|b| *b == item.control) else { return };
-        let sidebar = self.places().panes.sidebar > 0;
+        let sidebar = !self.places().narrow;
         match button {
             ALL_MAIL => {
                 let (count, here) = {
@@ -1369,33 +1761,30 @@ impl Ui {
             }
             CLOSE if sidebar => return self.draw_nav(pen, item, Icon::Close, CLOSE_GMAIL, 0, false),
             OPEN if sidebar => return self.draw_nav(pen, item, Icon::External, OPEN_GMAIL, 0, false),
-            PREFER if sidebar => return self.draw_nav(pen, item, Icon::Gear, SETTINGS, 0, false),
+            PREFER if sidebar => return self.draw_nav(pen, item, Icon::Sliders, SETTINGS, 0, false),
             _ => {}
         }
         let main = matches!(button, OPEN | MAIL_OPEN | EMPTY_OPEN);
-        let bare = matches!(button, MENU | CLEAR);
-        let ground = match button {
-            MAIL_OPEN | MAIL_REPLY => look.preview,
-            CLEAR => look.control,
-            _ => look.list,
-        };
+        let bare = matches!(button, MENU | CLEAR | RELOAD | PREFER);
+        let ground = if button == CLEAR { look.field } else { look.panel };
         pen.fill(area, ground);
-        let lit = item.hover || item.down;
-        let (back, frame, ink) = match (main, bare) {
-            (true, _) => (look.fill, if lit || item.focus { look.ink } else { look.fill }, look.on_fill),
-            (_, true) => (if lit { look.hover } else { ground }, if lit { look.hover } else { ground }, look.ink),
-            _ => (if lit { look.hover } else { look.control }, look.line, look.ink),
+        let (back, ink) = match (main, bare, item.lit) {
+            (true, _, lit) => (if lit { look.fill_hover } else { look.fill }, look.on_fill),
+            (_, true, false) => (ground, look.ink),
+            (_, _, true) => (look.field_hover, look.ink),
+            _ => (look.field, look.ink),
         };
-        let frame = if item.focus && !main { look.mark } else { frame };
-        pen.round(area, s(14), back, Some(frame));
+        // High contrast: a button is a frame there.
+        let plain = (look.field == look.panel && !bare).then_some((look.line, s(1)));
+        pen.round(area, s(10), back, self.frame(item.focus, false, false).or(plain));
         let middle = (area.top + area.bottom) / 2;
         let (icon, text) = match button {
             MENU => {
-                let text = RECT { left: area.left + s(8), right: area.right - s(28), ..area };
-                pen.write(fonts.bold, ink, &self.menu_name(), text, DT_LEFT);
-                return pen.icon(Icon::Down, around(area.right - s(15), middle, s(16)), ink);
+                let text = RECT { left: area.left + s(8), right: area.right - s(26), ..area };
+                pen.write(&fonts.strong, ink, &self.menu_name(), text, Side::Left);
+                return self.icon(pen, Icon::Down, area.right - s(16), middle, 16, ink);
             }
-            PREFER => (Some(Icon::Gear), ""),
+            PREFER => (Some(Icon::Sliders), ""),
             CLEAR => (Some(Icon::Close), ""),
             RELOAD => (Some(Icon::Refresh), ""),
             MAIL_OPEN => (Some(Icon::External), OPEN_MAIL),
@@ -1403,21 +1792,21 @@ impl Ui {
             CLOSE => (None, CLOSE_GMAIL),
             _ => (None, OPEN_GMAIL),
         };
-        let font = if main { fonts.bold } else { fonts.normal };
-        let size = s(18);
-        let (text_width, gap) = (pen.width(font, text), if icon.is_some() && !text.is_empty() { s(7) } else { 0 });
-        let width = text_width + gap + if icon.is_some() { size } else { 0 };
+        let font = if main { &fonts.strong } else { &fonts.normal };
+        let size = if text.is_empty() { 20 } else { 18 };
+        let gap = if icon.is_some() && !text.is_empty() { s(8) } else { 0 };
+        let width = self.canvas.width(font, text) + gap + if icon.is_some() { s(size) } else { 0 };
         let mut left = (area.left + area.right - width) / 2;
         if let Some(icon) = icon {
-            pen.icon(icon, around(left + size / 2, middle, size), ink);
-            left += size + gap;
+            self.icon(pen, icon, left + s(size) / 2, middle, size, ink);
+            left += s(size) + gap;
         }
-        pen.write(font, ink, text, RECT { left, right: area.right, ..area }, DT_LEFT);
+        pen.write(font, ink, text, RECT { left, right: area.right, ..area }, Side::Left);
     }
 
     fn draw_mail(&self, pen: &Pen, item: &Item) {
-        let (s, look, fonts, area) = (|size| self.scale(size), pen.look, self.fonts.get(), item.area);
-        pen.fill(area, look.list);
+        let (s, look, fonts) = (|size| self.scale(size), self.look.get(), self.fonts());
+        pen.fill(item.area, look.panel);
         // An empty list asks for the focus frame of row -1.
         let Some(mail) = self.mails.borrow().get(item.row).cloned() else { return };
         let (fresh, chosen) = {
@@ -1425,214 +1814,54 @@ impl Ui {
             (model.is_fresh(&mail), model.selected_index() == Some(item.row))
         };
         // Without the preview the selection only matters to the keyboard.
-        let chosen = chosen && (item.has_keyboard && item.focus || self.has_preview());
-        let back = match (chosen, item.hover) {
+        let chosen = chosen && (item.focus || self.has_preview());
+        let back = match (chosen, item.lit) {
             (true, _) => look.chosen,
             (false, true) => look.hover,
-            _ => look.list,
+            _ => look.panel,
         };
-        pen.fill(area, back);
-        pen.fill(RECT { top: area.bottom - 1, ..area }, look.line);
-        if chosen {
-            pen.fill(RECT { right: area.left + s(3), ..area }, look.mark);
-        }
-        let middle = (area.top + area.bottom - 1) / 2;
-        pen.round(around(area.left + s(14), middle, s(8)), s(8), look.mark, None);
-        self.avatar(pen, &mail.sender, around(area.left + s(43), middle, s(38)));
+        let area = RECT { bottom: item.area.bottom - s(2), ..item.area };
+        pen.round(area, s(10), back, self.frame(item.focus && chosen, chosen, look.chosen == look.panel));
 
-        let text = RECT { left: area.left + s(75), right: area.right - s(16), ..area };
-        let first = middle - s(31);
-        let line = |number: i32| RECT { top: first + s(21) * number, bottom: first + s(21) * (number + 1), ..text };
-        let mut top = line(0);
+        let text = RECT { left: area.left + s(12), right: area.right - s(12), ..area };
+        let line = |top: i32| RECT { top: area.top + s(top), bottom: area.top + s(top + 20), ..text };
+        let mut first = line(9);
         let time = mail_time(mail.time);
-        pen.write(fonts.small, look.dim, &time, top, DT_RIGHT);
-        top.right -= pen.width(fonts.small, &time) + s(8);
-        pen.write(fonts.bold, look.ink, &mail.sender, top, DT_LEFT);
-        let mut second = line(1);
+        pen.write(&fonts.small, look.dim, &time, first, Side::Right);
+        first.right -= self.canvas.width(&fonts.small, &time) + s(8);
         if fresh {
-            let width = (pen.width(fonts.small, NEW) + s(14)).max(s(22));
-            second.right -= width;
-            self.pill(pen, second.right, (second.top + second.bottom) / 2, NEW, (look.tint, look.on_tint));
-            second.right -= s(8);
+            // In high contrast only the colour of the text is sure to be readable.
+            let ink = if look.side == look.panel { look.ink } else { look.mark };
+            pen.write(&fonts.small, ink, NEW, first, Side::Right);
+            first.right -= self.canvas.width(&fonts.small, NEW) + s(8);
         }
-        pen.write(fonts.normal, look.ink, &mail.subject, second, DT_LEFT);
-        pen.write(fonts.small, look.dim, &mail.snippet, line(2), DT_LEFT);
+        pen.write(&fonts.strong, look.ink, &mail.sender, first, Side::Left);
+        pen.write(&fonts.normal, look.ink, &mail.subject, line(29), Side::Left);
+        pen.write(&fonts.small, look.dim, &mail.snippet, line(50), Side::Left);
     }
 }
 
+/// Room between the edge of a pane and what is in it; also of a scroll bar.
+const EDGE: i32 = 12;
 /// Widths of the buttons in the preview, and the top of the accounts.
-const OPEN_MAIL_WIDTH: i32 = 146;
-const REPLY_WIDTH: i32 = 78;
-const NAV_TOP: i32 = 142;
+const OPEN_MAIL_WIDTH: i32 = 148;
+const REPLY_WIDTH: i32 = 80;
+const NAV_TOP: i32 = 88;
 
 /// A control or a row that has to be drawn.
 struct Item {
     area: RECT,
     row: usize,
-    hover: bool,
-    down: bool,
+    /// Under the pointer, or a button that is pressed.
+    lit: bool,
     /// The keyboard is here, and the user uses it.
     focus: bool,
-    has_keyboard: bool,
     control: HWND,
-    dc: HDC,
 }
 
 /// Windows writes colours the other way round, 0x00BBGGRR. Works both ways.
 fn bgr(color: u32) -> u32 {
     color.swap_bytes() >> 8
-}
-
-fn opaque(color: u32) -> u32 {
-    0xff00_0000 | color
-}
-
-struct Pen {
-    dc: HDC,
-    look: Look,
-    smooth: bool,
-}
-
-impl Pen {
-    fn fill(&self, area: RECT, color: u32) {
-        unsafe {
-            SetDCBrushColor(self.dc, bgr(color));
-            FillRect(self.dc, &area, GetStockObject(DC_BRUSH));
-        }
-    }
-
-    /// One line, cut with `…` at the end of `area`. `&` is an ordinary character.
-    fn write(&self, font: HFONT, color: u32, text: &str, mut area: RECT, side: DRAW_TEXT_FORMAT) {
-        // An empty `Vec` has no address to read from, and the call may still try.
-        if text.is_empty() {
-            return;
-        }
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | side;
-        unsafe {
-            SelectObject(self.dc, font);
-            SetTextColor(self.dc, bgr(color));
-            DrawTextW(self.dc, text.as_ptr(), text.len() as i32, &mut area, format);
-        }
-    }
-
-    fn width(&self, font: HFONT, text: &str) -> i32 {
-        if text.is_empty() {
-            return 0;
-        }
-        let text: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let mut area: RECT = std::mem::zeroed();
-            SelectObject(self.dc, font);
-            DrawTextW(self.dc, text.as_ptr(), text.len() as i32, &mut area, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-            area.right
-        }
-    }
-
-    /// At most as many lines as fit into `area`.
-    fn lines(&self, font: HFONT, color: u32, text: &str, mut area: RECT, side: DRAW_TEXT_FORMAT) {
-        if text.is_empty() {
-            return;
-        }
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let format = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS | side;
-        unsafe {
-            SelectObject(self.dc, font);
-            SetTextColor(self.dc, bgr(color));
-            DrawTextW(self.dc, text.as_ptr(), text.len() as i32, &mut area, format);
-        }
-    }
-
-    /// Height of a text that is broken into lines of this width.
-    fn height(&self, font: HFONT, text: &str, width: i32) -> i32 {
-        if text.is_empty() {
-            return 0;
-        }
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let mut area = RECT { left: 0, top: 0, right: width.max(1), bottom: 0 };
-        unsafe {
-            SelectObject(self.dc, font);
-            let format = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT;
-            DrawTextW(self.dc, text.as_ptr(), text.len() as i32, &mut area, format);
-        }
-        area.bottom
-    }
-
-    /// A filled shape whose corners are arcs of this diameter: a circle, if it
-    /// is as large as the shape.
-    fn round(&self, area: RECT, corner: i32, fill: u32, frame: Option<u32>) {
-        let frame = frame.unwrap_or(fill);
-        // SAFETY: every object is made and freed here. If one cannot be made it
-        // stays null, and the calls only return an error.
-        unsafe {
-            if !self.smooth {
-                SetDCBrushColor(self.dc, bgr(fill));
-                SetDCPenColor(self.dc, bgr(frame));
-                let old = [SelectObject(self.dc, GetStockObject(DC_BRUSH)), SelectObject(self.dc, GetStockObject(DC_PEN))];
-                RoundRect(self.dc, area.left, area.top, area.right, area.bottom, corner, corner);
-                for old in old {
-                    SelectObject(self.dc, old);
-                }
-                return;
-            }
-            // The last pixel belongs to the shape.
-            let (x, y) = (area.left as f32, area.top as f32);
-            let (w, h) = ((area.right - area.left - 1) as f32, (area.bottom - area.top - 1) as f32);
-            let d = (corner as f32).min(w).min(h);
-            let (mut graphics, mut path) = (null_mut(), null_mut());
-            GdipCreateFromHDC(self.dc, &mut graphics);
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipCreatePath(FillModeAlternate, &mut path);
-            for (ax, ay, angle) in [(x, y, 180.0), (x + w - d, y, 270.0), (x + w - d, y + h - d, 0.0), (x, y + h - d, 90.0)] {
-                GdipAddPathArc(path, ax, ay, d, d, angle, 90.0);
-            }
-            GdipClosePathFigure(path);
-            let mut brush = null_mut();
-            GdipCreateSolidFill(opaque(fill), &mut brush);
-            GdipFillPath(graphics, brush.cast(), path);
-            GdipDeleteBrush(brush.cast());
-            let mut line = null_mut();
-            GdipCreatePen1(opaque(frame), 1.0, UnitPixel, &mut line);
-            GdipDrawPath(graphics, line, path);
-            GdipDeletePen(line);
-            GdipDeletePath(path);
-            GdipDeleteGraphics(graphics);
-        }
-    }
-
-    fn icon(&self, icon: Icon, area: RECT, color: u32) {
-        let scale = (area.right - area.left) as f32 / 24.0;
-        let place = |(x, y): (f32, f32)| (area.left as f32 + x * scale, area.top as f32 + y * scale);
-        // 1.5 pixels at the usual size of 18.
-        let thick = scale * 2.0;
-        // SAFETY: as in `round`.
-        unsafe {
-            if !self.smooth {
-                let line_pen = CreatePen(PS_SOLID, thick.round().max(1.0) as i32, bgr(color));
-                let old = SelectObject(self.dc, line_pen);
-                for line in icon.lines() {
-                    let points: Vec<POINT> =
-                        line.into_iter().map(place).map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 }).collect();
-                    Polyline(self.dc, points.as_ptr(), points.len() as i32);
-                }
-                SelectObject(self.dc, old);
-                DeleteObject(line_pen);
-                return;
-            }
-            let (mut graphics, mut line_pen) = (null_mut(), null_mut());
-            GdipCreateFromHDC(self.dc, &mut graphics);
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipCreatePen1(opaque(color), thick, UnitPixel, &mut line_pen);
-            GdipSetPenLineCap197819(line_pen, LineCapRound, LineCapRound, DashCapRound);
-            GdipSetPenLineJoin(line_pen, LineJoinRound);
-            for line in icon.lines() {
-                let points: Vec<PointF> = line.into_iter().map(place).map(|(x, y)| PointF { X: x, Y: y }).collect();
-                GdipDrawLines(graphics, line_pen, points.as_ptr(), points.len() as i32);
-            }
-            GdipDeletePen(line_pen);
-            GdipDeleteGraphics(graphics);
-        }
-    }
 }
 
 #[allow(non_snake_case)]
