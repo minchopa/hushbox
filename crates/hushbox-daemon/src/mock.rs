@@ -177,6 +177,9 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
             "<entry><id>tag:mock,{account},{i}</id><title>Mock message {i}</title><link rel=\"alternate\" href=\"https://mail.google.com/mail/u/0?message_id={i:x}&amp;view=conv\"/><modified>2026-12-17T00:00:00Z</modified><author><name>Mock &lt;i&gt;sender&lt;/i&gt;</name></author><summary>{MOCK_SUMMARY}</summary></entry>"
         ));
     }
+    if let Some(entries) = index.and_then(own_entries) {
+        entries_xml = entries;
+    }
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Gmail - Inbox for {title_email}</title>{entries_xml}</feed>"
     );
@@ -187,6 +190,16 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+/// Debug builds only: the entries of account N from `N.xml` in the folder that
+/// `HUSHBOX_MOCK_FEED` names, read again for each poll.
+fn own_entries(index: usize) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let folder = std::env::var_os("HUSHBOX_MOCK_FEED")?;
+    std::fs::read_to_string(std::path::Path::new(&folder).join(format!("{index}.xml"))).ok()
 }
 
 #[cfg(test)]

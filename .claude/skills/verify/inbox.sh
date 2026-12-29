@@ -56,7 +56,7 @@ close_gmail() { # clicks the button; its place is counted from the right edge
   js "$LIST[0].activate(global.display.get_current_time_roundtrip())" > /dev/null; sleep 1
   local at='imports.gi.GLib.get_monotonic_time()' step
   js "global.hbx??=imports.gi.Clutter.get_default_backend().get_default_seat().create_virtual_device(0);1" > /dev/null
-  for step in "notify_absolute_motion($at,r.x+r.width-292,r.y+24)" "notify_button($at,1,1)" "notify_button($at,1,0)"; do
+  for step in "notify_absolute_motion($at,r.x+r.width-160,r.y+72)" "notify_button($at,1,1)" "notify_button($at,1,0)"; do
     js "(()=>{const r=$LIST[0].get_frame_rect();global.hbx.$step})()" > /dev/null; sleep 0.3
   done
   check "the button \"Gmail 닫기\" answers" seen inbox_close_gmail

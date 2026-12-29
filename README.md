@@ -192,7 +192,7 @@ To open a draft, add a mail link: `hushbox-daemon 'mailto:someone@example.com?su
 - Linux socket: `$XDG_RUNTIME_DIR/hushbox/daemon.sock`
 - Windows pipe: `\\.\pipe\hushbox-<user SID>`
 
-Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints; `HUSHBOX_UPDATE_BASE_URL` (loopback only) and `HUSHBOX_UPDATE_PUBKEY` point the updater to a test server and a test key; `HUSHBOX_TEST_DIR` (an absolute path) moves the config, data, socket or pipe, and the start-at-login entry of a run away from the installed Hushbox.
+Environment variables: `HUSHBOX_NO_NOTIFY=1` disables notifications in every build. Debug builds only: `HUSHBOX_VIEWER_PATH` and `HUSHBOX_DAEMON_PATH` override sibling binary lookup; `HUSHBOX_MOCK_FEED` names a folder with the mails for `--mock` (`0.xml`, `1.xml`); `HUSHBOX_ENTRY_URL` and `HUSHBOX_FEED_URL` point to loopback mock endpoints; `HUSHBOX_UPDATE_BASE_URL` (loopback only) and `HUSHBOX_UPDATE_PUBKEY` point the updater to a test server and a test key; `HUSHBOX_TEST_DIR` (an absolute path) moves the config, data, socket or pipe, and the start-at-login entry of a run away from the installed Hushbox.
 
 ## Testing
 

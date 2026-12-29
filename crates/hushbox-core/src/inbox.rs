@@ -179,14 +179,43 @@ pub fn empty_text(state: &InboxState) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// Colours for the circle with a sender's initial.
+pub const TONES: usize = 6;
+
+/// The letter in the circle of a sender.
+pub fn initial(sender: &str) -> String {
+    let letter = sender.chars().find(|c| c.is_alphanumeric());
+    letter.map_or_else(|| "?".into(), |c| c.to_uppercase().take(1).collect())
+}
+
+/// The same sender always has the same colour.
+pub fn tone(sender: &str) -> usize {
+    // FNV-1a. Its high bits are the well-mixed ones.
+    let hash = sender.bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (hash >> 16) as usize % TONES
+}
+
+/// Mails that came in between two states, for a mark on them. A mail that is
+/// only back on the list (an account that signed in again) is not new.
+pub fn arrived(before: &InboxState, after: &InboxState) -> Vec<InboxMail> {
+    /// Gmail's feed may show a mail some time after it was received.
+    const LATE_SECS: i64 = 600;
+    if before.status != InboxStatus::Ok || after.status != InboxStatus::Ok {
+        return Vec::new();
+    }
+    let known = |mail: &InboxMail| before.mails.iter().any(|m| m.id == mail.id && m.account == mail.account);
+    let since = before.synced_at.saturating_sub(LATE_SECS);
+    after.mails.iter().filter(|m| m.time >= since && !known(m)).cloned().collect()
+}
+
 /// The line above the list. `synced`: the time of the last answer.
 pub fn status_line(state: &InboxState, synced: Option<String>) -> String {
     let what = match state.status {
-        _ if state.opening => return "Gmail을 여는 중입니다".into(),
-        InboxStatus::NeedLogin => return "로그인이 필요합니다. 'Gmail 열기'를 누르세요".into(),
-        InboxStatus::Checking => return "메일을 확인하는 중입니다".into(),
-        InboxStatus::Offline => "연결할 수 없습니다".into(),
-        InboxStatus::Ok => format!("읽지 않은 메일 {}통", state.mails.len()),
+        _ if state.opening => return "Gmail을 여는 중".into(),
+        InboxStatus::NeedLogin => return "로그인 필요".into(),
+        InboxStatus::Checking => return "확인 중".into(),
+        InboxStatus::Offline => "연결 안 됨".into(),
+        InboxStatus::Ok => format!("안 읽은 메일 {}통", state.mails.len()),
     };
     match synced {
         Some(time) => format!("{what} · {time} 확인"),
@@ -295,6 +324,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_has_a_letter_and_a_colour() {
+        for (sender, letter) in [("김하늘", "김"), ("\"kim\"", "K"), ("  (주)한빛", "주"), ("ßeta", "S"), ("🙂", "?"), ("", "?")] {
+            assert_eq!(initial(sender), letter, "{sender}");
+            assert!(tone(sender) < TONES);
+        }
+    }
+
+    #[test]
+    fn only_mail_that_came_in_is_new() {
+        let mail = |id: &str, time| InboxMail { id: id.into(), time, ..InboxMail::new("a", &entry("", "")) };
+        let state = |status, synced_at, mails| InboxState { status, synced_at, accounts: 1, mails, opening: false, gmail_open: false };
+        let ids = |before: &InboxState, after: &InboxState| arrived(before, after).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let before = state(InboxStatus::Ok, 10_000, vec![mail("1", 9_000)]);
+        let after = state(InboxStatus::Ok, 10_060, vec![mail("3", 10_050), mail("2", 9_500), mail("4", 5_000), mail("1", 9_000)]);
+        assert_eq!(ids(&before, &after), ["3", "2"]);
+        assert!(ids(&after, &after).is_empty());
+        assert!(ids(&state(InboxStatus::Checking, 0, vec![]), &after).is_empty(), "the first list is not new");
+        let early = state(InboxStatus::Ok, i64::MIN, vec![]);
+        assert_eq!(ids(&early, &after).len(), 4);
+    }
+
+    #[test]
     fn times_and_status_are_short() {
         let now = LocalTime { year: 2026, month: 12, day: 28, hour: 9, minute: 5 };
         assert_eq!(short_time(now, now), "09:05");
@@ -304,7 +355,7 @@ mod tests {
             status: InboxStatus::Ok, synced_at: 1, accounts: 1, mails: Vec::new(), opening: false, gmail_open: false,
         };
         assert!(empty_text(&state).unwrap().1.contains("새 메일이 오면"));
-        assert_eq!(status_line(&state, Some("09:05".into())), "읽지 않은 메일 0통 · 09:05 확인");
+        assert_eq!(status_line(&state, Some("09:05".into())), "안 읽은 메일 0통 · 09:05 확인");
         state.status = InboxStatus::NeedLogin;
         assert!(status_line(&state, None).contains("로그인"));
         assert!(empty_text(&state).unwrap().0.contains("로그인"));

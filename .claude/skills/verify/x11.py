@@ -2,6 +2,7 @@
 """Acts on the windows of the X display in $DISPLAY.
 x11.py close TITLE   ask that window to close, as its X button does
 x11.py visible TITLE whether a window with that title is on screen
+x11.py size:WxH TITLE resize that window
 x11.py shot FILE.png take a picture of the whole display once something is drawn"""
 import ctypes as c
 import sys
@@ -69,6 +70,9 @@ for window in children[:count.value]:
         attributes = Attributes()
         x.XGetWindowAttributes(display, window, c.byref(attributes))
         found += attributes.map_state == 2
+    elif title(window) == arg and action.startswith("size:"):
+        x.XResizeWindow(display, W(window), *map(int, action[5:].split("x")))
+        found += 1
     elif title(window) == arg:
         event = ClientMessage(type=33, window=window, message_type=atom(b"WM_PROTOCOLS"), format=32)
         event.data[0] = atom(b"WM_DELETE_WINDOW")

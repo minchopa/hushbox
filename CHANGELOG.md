@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- New look for the inbox window: a card for each mail with the sender's initial, a dot for unread mail, clear type sizes and a dark and a light theme that follow the system. In a wide window the mails keep to a column in the middle.
+- A mail that comes in while the window is open is marked 「새 메일」 until you leave the window.
+- The settings window has the same colours and buttons.
+- Fixed on Windows: a mail without any text could end the inbox window.
+
 ## 0.6.1
 
 - Fixed on Windows: Hushbox now uses the proxy set in Windows, also one from a setup script. Without it, the update check and the mail list failed on company networks although Gmail itself opened.

@@ -263,16 +263,16 @@ def settings():
     # Without a window manager the window is at 0,0. Look at settings.png if
     # the layout changed and this misses the button.
     samples = lambda: [n for n in shown if "회의" in n["title"] + n["body"]]
-    press(440, 576)
+    press(440, 564)
     check("the button shows one sample", wait(lambda: len(samples()) == 1, 4),
           show(samples()[0]) if samples() else "")
-    press(440, 576)
+    press(440, 564)
     check("a second press replaces it",
           wait(lambda: len(samples()) == 2, 4) and samples()[1]["replaces"] == samples()[0]["id"])
     config = T / "t/config/config-mock.toml"
     x.XSetInputFocus(display, ctypes.c_ulong(1), 1, ctypes.c_ulong(0))  # PointerRoot
     for mode in ("subject", "hidden"):
-        press(440, 509)
+        press(440, 497)
         time.sleep(0.6)
         for key in (b"Down", b"Return"):
             code = x.XKeysymToKeycode(display, ctypes.c_ulong(x.XStringToKeysym(key)))
@@ -283,7 +283,7 @@ def settings():
         check(f"choosing '{mode}' is saved",
               wait(lambda: f'notification_preview = "{mode}"' in config.read_text(), 4))
         before = len(shown)
-        press(440, 576)
+        press(440, 564)
         check(f"the button follows '{mode}'", wait(lambda: len(shown) > before, 4)
               and "목요일" not in shown[-1]["body"]
               and ("회의" in shown[-1]["body"]) == (mode == "subject"),

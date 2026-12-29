@@ -1,36 +1,43 @@
-/* Colours come from the app icon. System fonts only: the page must stay small. */
+/* The colours of the inbox window (`src-tauri/src/inbox/mod.rs`). System fonts
+   only: the page must stay small. */
 :root {
   color-scheme: light dark;
-  --ground: #f3f5fa;
+  --ground: #f4f5f7;
   --panel: #ffffff;
-  --line: #dde2ec;
-  --control: #7b869b;
-  --ink: #1a2030;
-  --muted: #55607a;
-  --accent: #405be6;
-  --accent-strong: #2f47c4;
-  --on-accent: #ffffff;
-  --error: #b3261e;
+  --line: #dfe2e7;
+  --control: #e4e6eb;
+  --edge: #7f858f;
+  --ink: #1c1c1e;
+  --muted: #5f636b;
+  --heading: #1f5fcc;
+  --mark: #2f6be0;
+  --fill: #2f6be0;
+  --fill-strong: #2459c2;
+  --on-fill: #ffffff;
+  --error: #c62828;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #161922;
-    --panel: #1f2430;
-    --line: #333a4a;
-    --control: #8791a6;
-    --ink: #e9ecf4;
-    --muted: #a8b1c4;
-    --accent: #8ba1ff;
-    --accent-strong: #a9b9ff;
-    --on-accent: #10142a;
-    --error: #ffb4ab;
+    --ground: #1c1c1e;
+    --panel: #242528;
+    --line: #3c3f44;
+    --control: #323438;
+    --edge: #8a8e96;
+    --ink: #f0f0f0;
+    --muted: #a0a4ac;
+    --heading: #8ab4f8;
+    --mark: #4285f4;
+    --fill: #2f6be0;
+    --fill-strong: #3d78ea;
+    --on-fill: #ffffff;
+    --error: #ff7878;
   }
 }
 
 * { box-sizing: border-box; }
 
-::selection { background: var(--accent); color: var(--on-accent); }
+::selection { background: var(--fill); color: var(--on-fill); }
 
 body {
   margin: 0;
@@ -55,11 +62,11 @@ main {
 
 h1, h2, p { margin: 0; }
 
-header { display: flex; align-items: center; gap: 14px; }
-h1 { font-size: 20px; line-height: 1.3; font-weight: 600; }
+header { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: 20px; line-height: 1.3; font-weight: 700; }
 header p { color: var(--muted); user-select: text; font-variant-numeric: tabular-nums; }
 
-h2 { margin: 24px 0 8px; font-size: 14px; font-weight: 600; }
+h2 { margin: 20px 2px 8px; font-size: 13px; font-weight: 700; color: var(--heading); }
 
 .panel {
   background: var(--panel);
@@ -89,7 +96,7 @@ progress {
   width: 100%;
   height: 4px;
   margin-top: 8px;
-  accent-color: var(--accent);
+  accent-color: var(--mark);
 }
 progress[hidden] { display: none; }
 
@@ -97,27 +104,29 @@ button, select {
   flex: none;
   height: 32px;
   padding: 0 12px;
-  border: 1px solid var(--control);
+  border: 1px solid transparent;
   border-radius: 6px;
-  background: var(--panel);
+  background: var(--control);
   color: var(--ink);
   font: inherit;
 }
-select { padding: 0 6px; }
-button:hover:enabled, select:hover:enabled { border-color: var(--ink); }
-button:active:enabled { background: var(--ground); }
-button:disabled { border-color: var(--line); color: var(--muted); }
+select {
+  appearance: none;
+  padding: 0 30px 0 12px;
+  background-repeat: no-repeat;
+  background-size: 5px 5px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
+  background-position: right 15px center, right 10px center;
+}
+button:hover:enabled, select:hover:enabled { background-color: var(--line); }
+button:active:enabled { border-color: var(--edge); }
+button:disabled, select:disabled { background-color: transparent; border-color: var(--line); color: var(--muted); }
 
-button.primary {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-button.primary:hover:enabled, button.primary:active:enabled {
-  border-color: var(--accent-strong);
-  background: var(--accent-strong);
-}
+button.primary { background: var(--fill); color: var(--on-fill); font-weight: 600; }
+button.primary:hover:enabled, button.primary:active:enabled { background: var(--fill-strong); }
+button.primary:disabled { background: transparent; color: var(--muted); }
 
 input[role="switch"] {
   appearance: none;
@@ -126,7 +135,7 @@ input[role="switch"] {
   height: 22px;
   margin: 0;
   padding: 3px;
-  border: 1px solid var(--control);
+  border: 1px solid var(--edge);
   border-radius: 11px;
   background: transparent;
   transition: background-color 150ms ease-out, border-color 150ms ease-out;
@@ -137,14 +146,14 @@ input[role="switch"]::before {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: var(--control);
+  background: var(--edge);
   transition: translate 150ms ease-out, background-color 150ms ease-out;
 }
 input[role="switch"]:hover { border-color: var(--ink); }
-input[role="switch"]:checked { border-color: var(--accent); background: var(--accent); }
-input[role="switch"]:checked::before { translate: 18px; background: var(--on-accent); }
+input[role="switch"]:checked { border-color: var(--fill); background: var(--fill); }
+input[role="switch"]:checked::before { translate: 18px; background: var(--on-fill); }
 
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
 
 footer {
   position: sticky;

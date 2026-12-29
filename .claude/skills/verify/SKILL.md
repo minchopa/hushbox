@@ -36,11 +36,12 @@ ldd target/release/hushbox-daemon | grep -Ei 'gtk|webkit|gallium|LLVM'
 .claude/skills/verify/windows.sh        # debug 창: 열기, 닫기, 메모리 회수, 강제 종료, 설정 창, 메일 링크
 .claude/skills/verify/notify.py         # debug: 새 메일 알림 내용, 알림 클릭, 받은편지함 창, 설정의 시험 단추
 .claude/skills/verify/inbox.sh          # GNOME Wayland: 받은편지함 창의 시간과 메모리, 독, 강제 종료, 멈춘 데몬
+.claude/skills/verify/look.py 폴더      # debug: 모든 창의 그림(어두운·밝은 테마, 좁은·넓은 창, 새 메일, 빈 목록)
 .claude/skills/verify/signin.py         # release 창: 가짜 Google과 가짜 회사 로그인, 메일 링크로 악용
 ```
 
 - `FAIL`이 하나라도 있으면 원인을 찾아 보고한다.
-- `windows.sh`와 `notify.py`가 마지막에 알려 주는 임시 폴더의 그림을 직접 열어 본다. 오류 화면이 뜨거나 글자가 깨져도 스크립트는 통과한다. 본 뒤 지운다.
+- `windows.sh`, `notify.py`, `look.py`가 마지막에 알려 주는 임시 폴더의 그림을 직접 열어 본다. 오류 화면이 뜨거나 글자가 깨져도 스크립트는 통과한다. 본 뒤 지운다.
 - `Xvnc`나 `python3-gi`가 없으면 `windows.sh`와 `notify.py`는, `Xvnc`나 `bwrap`이 없으면 `signin.py`는, `gnome-shell`이 없으면 `inbox.sh`는 돌지 않는다. 실제 화면으로 대신하지 말고 "확인하지 못함"에 적는다.
 
 ## 3. 바꾼 곳을 직접 망가뜨리기
