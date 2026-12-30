@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (2026-12-30)
 
 - A notification of one new mail now opens that mail. With several, it opens the inbox window as before.
 - Notifications can be turned off for a sender or a whole domain: right-click a mail in the inbox window. The mail stays in the list. The settings window lists the senders (`mute` in `config.toml`, plain text).
