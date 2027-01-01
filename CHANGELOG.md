@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed on Linux: Gmail said that this browser version is no longer supported. Hushbox gave a fixed Safari version from 2023; now WebKit gives its own.
+
 ## 0.10.0 (2026-12-30)
 
 - A notification of one new mail now opens that mail. With several, it opens the inbox window as before.

@@ -9,6 +9,7 @@ import ctypes
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -123,7 +124,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     """An HTTPS proxy that answers as every host itself."""
     protocol_version = "HTTP/1.1"
     run, tls, site, display, inboxes = {}, None, None, None, 0
-    seen, lock = [], threading.Lock()
+    seen, agents, lock = [], {}, threading.Lock()
 
     def log_message(self, *args):
         pass
@@ -192,6 +193,7 @@ document.body.append(f); f.submit()""")
         if path.endswith("/feed/atom"):
             return self.reply(200, FEED) if self.run.get("feed") and "/u/0/" in path else self.reply(401)
         with self.lock:
+            self.agents.setdefault(self.headers.get("User-Agent"), set()).add(host)
             self.seen.append(f"{self.command} {host}{path}" + ("?Email" if "Email" in query else "")
                              + ("?draft" if "extsrc" in query else ""))
         run, google = self.run, "https://accounts.google.com"
@@ -365,6 +367,9 @@ def inside(name, folder):
         problems.append(f"wrong external opens, expected {run['out']}")
     if any(run["never"] in line for line in Fake.seen):
         problems.append(f"{run['never']} was loaded in the app")
+    # A fixed user agent gets old, and WebKit replaces it for some hosts only.
+    if len(Fake.agents) != 1 or re.search(r"Version/(1?\d|2[0-5])\.", next(iter(Fake.agents)) or ""):
+        problems.append(f"Gmail may call this browser old: {Fake.agents}")
     if "drafts" in run and sum(line.endswith("?draft") for line in Fake.seen) > run["drafts"]:
         problems.append("the draft was loaded too often")
     if any("?Email" in line for line in Fake.seen):

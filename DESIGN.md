@@ -152,7 +152,7 @@ client(두 번째 실행) → daemon
 - 경로: 설정 `~/.config/hushbox/config.toml`(주기, 유예 시간, 업데이트 확인, 알림, 뮤트한 발신자 `mute`, 계정 이름표 `[labels]`. 비밀 없음), 창 위치와 크기 `~/.local/share/hushbox/window.toml`(숫자만), 프로필 `~/.local/share/hushbox/profiles/main/`. Windows는 둘 다 `%APPDATA%\hushbox` 아래다. 개발용 `profiles/`는 계속 `.gitignore` 대상이다.
 
 ## 5. viewer 내부 규칙 (v1 유지)
-- **UA**: Linux는 GNOME Web 형태의 Safari 계열 UA. Chrome 위장 금지. Windows WebView2는 기본 UA.
+- **UA**: 창은 엔진의 기본 UA를 쓴다(Linux WebKitGTK, Windows WebView2). 버전을 고정하지 않는다. 고정한 `Version/17.0`이 오래되자 Gmail 서버가 「지원되지 않는 브라우저」 띠를 띄웠고, WebKit은 `accounts.google.com`에서 고정값을 무시해 호스트마다 UA가 달랐다. 데몬의 피드 조회만 고정된 Safari 계열 UA를 쓴다. Chrome 위장 금지.
 - **IPC 격리**: Gmail 창의 `capabilities`에 권한·`remote.urls` 없음. Gmail 프로세스는 명령을 등록하지도 않는다. 설정 명령은 설정 창의 내장 페이지에만 준다(12절). 원격 페이지는 Tauri 명령을 하나도 부르지 못한다(S3에서 ACL 거부 확인). 데몬과의 통신은 Rust 쪽에서만 한다.
 - **주입 스크립트**: 웹 `Notification` 차단 한 가지(중복 알림 방지).
 - **내비게이션 허용 목록**: HTTPS이고 명시 목록에 있는 호스트만 앱 안에서 연다. 목록은 `mail.google.com`, `accounts.google.com`, 로그인 리다이렉트용 Google 호스트, Google 국가 도메인의 `accounts.google.<국가>`(패턴이 아닌 명시 목록)다. 나머지와 평문 HTTP는 메일 호스트라도 기본 브라우저로 연다. 예외는 debug 빌드가 쓰는 loopback 모의 서버의 페이지뿐이고, scheme·host·port가 모두 같아야 한다. `google.com/url?q=`는 `q`를 꺼내 외부로.

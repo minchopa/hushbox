@@ -491,9 +491,9 @@ fn run_viewer(
             .disable_drag_drop_handler();
             #[cfg(target_os = "linux")]
             {
-                builder = builder
-                    .user_agent(hushbox_core::service::GNOME_WEB_UA)
-                    .maximized(saved.is_some_and(|place| place.maximized));
+                // No user agent of our own: WebKit names itself, and its name
+                // grows with the system. Gmail warns about an old one.
+                builder = builder.maximized(saved.is_some_and(|place| place.maximized));
             }
             // Ctrl with +, - or the wheel, as in a browser. Linux has its own
             // keys in `install_key_handler`.
@@ -1113,20 +1113,14 @@ fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool)
     let Ok(profile) = AppPaths::from_env().and_then(|p| p.ensure_profile_dir(hushbox_core::service::SESSION_PROFILE_ID)) else {
         return;
     };
-    let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url.clone()))
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url.clone()))
         .title("새 메일 - Hushbox")
         .inner_size(820.0, 720.0)
         .data_directory(profile)
         .initialization_script(include_str!("../inject/gmail.js"))
         .disable_drag_drop_handler();
-    #[cfg(target_os = "linux")]
-    {
-        builder = builder.user_agent(hushbox_core::service::GNOME_WEB_UA);
-    }
     #[cfg(windows)]
-    {
-        builder = builder.zoom_hotkeys_enabled(true);
-    }
+    let builder = builder.zoom_hotkeys_enabled(true);
     let handed_over = Arc::new(AtomicBool::new(false));
     let sign_in_first = {
         let (ctx, app, main, label, url) = (ctx.clone(), app.clone(), main.clone(), label.clone(), url);

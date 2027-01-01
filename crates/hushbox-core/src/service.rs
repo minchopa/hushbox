@@ -20,6 +20,8 @@ pub fn mail_url_for(index: u32) -> String {
 /// Windows AppUserModelID that toasts from the daemon and the viewer carry.
 /// The daemon registers it under HKCU with the app name and icon.
 pub const WINDOWS_APP_ID: &str = "Hushbox.Daemon";
+/// What the daemon calls itself when it reads the feed. Not for windows: a
+/// fixed version gets old, and Gmail then shows a warning.
 pub const GNOME_WEB_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
 /// Google hosts allowed to stay inside the app WebView. Everything else opens
