@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed on Linux: Gmail said that this browser version is no longer supported. Hushbox gave a fixed Safari version from 2023; now WebKit gives its own.
+- Fixed: after a sign-out, Hushbox started with an empty window and opened Google's page about Gmail in the browser. It now shows Google's sign-in, also when a mail link starts it.
 
 ## 0.10.0 (2026-12-30)
 

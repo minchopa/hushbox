@@ -53,13 +53,34 @@ pub struct SignIn {
     page: bool,
     /// A `Restart` is not finished yet.
     restarting: bool,
+    gate: Gate,
+    /// Google sent the app away from the sign-in, and no page came since. The
+    /// app asks again only once, or the two would send each other on for ever.
+    sent_away: bool,
+}
+
+/// Notices when Google shows its page about Gmail instead of a sign-in. It
+/// does so to a signed-out browser that was there before: the address of an
+/// inbox goes to `ServiceLogin` and from there straight to the other site. A
+/// link to that site in a mail does not come from there.
+#[derive(Debug, Default)]
+pub struct Gate {
+    open: bool,
+}
+
+impl Gate {
+    /// Call it for every address the view wants to load, in their order.
+    pub fn sends_away(&mut self, url: &Url) -> bool {
+        let asked = std::mem::replace(&mut self.open, is_gmail_sign_in(url));
+        asked && is_plain_https(url) && url.host_str() == Some("workspace.google.com")
+    }
 }
 
 const UNTRUSTED: State = State::Untrusted { google_page: false };
 
 impl Default for SignIn {
     fn default() -> Self {
-        Self { state: UNTRUSTED, page: false, restarting: false }
+        Self { state: UNTRUSTED, page: false, restarting: false, gate: Gate::default(), sent_away: false }
     }
 }
 
@@ -75,6 +96,10 @@ impl SignIn {
     /// redirect.
     pub fn navigate(&mut self, url: &Url, now: Instant) -> SignInStep {
         self.expire(now);
+        if self.gate.sends_away(url) && !self.sent_away {
+            self.sent_away = true;
+            return self.restart();
+        }
         if !self.trusted() && is_add_account(url) {
             return self.restart();
         }
@@ -121,6 +146,7 @@ impl SignIn {
         // A page that arrives before the blank one does not end a restart.
         self.restarting &= self.page;
         self.page = true;
+        self.sent_away = false;
         self.state = match (is_google_sign_in_page(url), self.state) {
             (true, _) if self.trusted() => State::Google,
             (true, _) => State::Untrusted { google_page: true },
@@ -175,6 +201,18 @@ fn is_google_sign_in_page(url: &Url) -> bool {
         "www.google.com" => path.starts_with("/a/") || path.starts_with("/accounts/"),
         host => COUNTRY_ACCOUNTS_HOSTS.contains(&host),
     }
+}
+
+/// Google's first address of a sign-in that is to end in Gmail.
+fn is_gmail_sign_in(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("accounts.google.com")
+        && url.path() == "/ServiceLogin"
+        && url
+            .query_pairs()
+            .find(|(k, _)| k == "continue")
+            .and_then(|(_, v)| Url::parse(&v).ok())
+            .is_some_and(|to| to.scheme() == "https" && to.host_str() == Some("mail.google.com"))
 }
 
 fn is_add_account(url: &Url) -> bool {
@@ -291,6 +329,85 @@ mod tests {
         s.app_opens(now);
         assert_eq!(s.navigate(&url(GOOGLE_SIGN_IN_URL), now), IN_APP);
         assert_eq!(s.navigate(&url(SAML), now), IN_APP);
+    }
+
+    const GATE: &str = "https://accounts.google.com/ServiceLogin?service=mail&passive=1209600&osid=1\
+                        &continue=https://mail.google.com/mail/u/0/&followup=https://mail.google.com/mail/u/0/&emr=1";
+    const ABOUT_GMAIL: &str = "https://workspace.google.com/intl/ko/gmail/";
+
+    #[test]
+    fn a_signed_out_start_goes_to_the_sign_in_and_not_to_the_page_about_gmail() {
+        let now = Instant::now();
+        // At the start, over an inbox whose session has ended, and from it.
+        let mut start = SignIn::default();
+        start.app_opens(now);
+        let mut over = SignIn::default();
+        shown(&mut over, GMAIL, now);
+        over.app_opens(now);
+        let mut from = SignIn::default();
+        shown(&mut from, GMAIL, now);
+        for mut s in [start, over, from] {
+            for step in [GMAIL, GATE] {
+                assert_eq!(s.navigate(&url(step), now), IN_APP);
+            }
+            assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), SignInStep::Restart);
+            assert!(s.page_shown(&url(BLANK), now));
+            s.app_opens(now);
+            for step in [GOOGLE_SIGN_IN_URL, GATE, GOOGLE] {
+                assert_eq!(s.navigate(&url(step), now), IN_APP);
+            }
+            shown(&mut s, GOOGLE, now);
+            assert_eq!(s.navigate(&url(SAML), now), IN_APP);
+            assert!(s.at_company());
+        }
+    }
+
+    #[test]
+    fn google_that_always_sends_the_app_away_is_asked_twice_and_not_for_ever() {
+        let now = Instant::now();
+        let mut s = SignIn::default();
+        s.app_opens(now);
+        assert_eq!(s.navigate(&url(GATE), now), IN_APP);
+        assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), SignInStep::Restart);
+        assert!(s.page_shown(&url(BLANK), now));
+        for _ in 0..3 {
+            s.app_opens(now);
+            assert_eq!(s.navigate(&url(GATE), now), IN_APP);
+            assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), external(ABOUT_GMAIL));
+        }
+        // Another session may end later.
+        shown(&mut s, GMAIL, now);
+        assert_eq!(s.navigate(&url(GATE), now), IN_APP);
+        assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), SignInStep::Restart);
+    }
+
+    #[test]
+    fn a_link_to_the_page_about_gmail_stays_a_link() {
+        let now = Instant::now();
+        let mut s = SignIn::default();
+        shown(&mut s, GMAIL, now);
+        assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), external(ABOUT_GMAIL));
+        assert_eq!(s.popup(&url(ABOUT_GMAIL), now), external(ABOUT_GMAIL));
+        s.app_opens(now);
+        assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), external(ABOUT_GMAIL));
+        // Only right after the sign-in for Gmail, and only to that host.
+        for (before, to) in [
+            (GATE, "https://evil.test/gmail/"),
+            (GATE, "https://workspace.google.com.evil.test/gmail/"),
+            (GATE, "http://workspace.google.com/gmail/"),
+            (GATE, "https://user:pw@workspace.google.com/gmail/"),
+            ("https://accounts.google.com/ServiceLogin?continue=https://workspace.google.com/", ABOUT_GMAIL),
+            ("https://accounts.google.com/ServiceLogin?continue=https://mail.google.com.evil.test/", ABOUT_GMAIL),
+            ("https://accounts.google.com/ServiceLogin?continue=x", ABOUT_GMAIL),
+            ("https://accounts.google.com/ServiceLogin", ABOUT_GMAIL),
+            (GOOGLE, ABOUT_GMAIL),
+        ] {
+            assert_eq!(s.navigate(&url(before), now), IN_APP);
+            assert_eq!(s.navigate(&url(to), now), external(to), "{before} {to}");
+        }
+        assert_eq!(s.navigate(&url(GATE), now), IN_APP);
+        assert_eq!(s.navigate(&url(GMAIL), now), IN_APP);
+        assert_eq!(s.navigate(&url(ABOUT_GMAIL), now), external(ABOUT_GMAIL));
     }
 
     #[test]

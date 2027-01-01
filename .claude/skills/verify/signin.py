@@ -28,10 +28,13 @@ ROOT = HERE.parents[3]
 RELEASE = Path(os.environ.get("HBX_RELEASE", ROOT / "target/release"))
 CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 HOSTS = ["mail.google.com", "accounts.google.com", "www.google.com",
-         "sso.company.test", "mfa.vendor.test", "evil.test", "plain.test"]
+         "workspace.google.com", "sso.company.test", "mfa.vendor.test", "evil.test", "plain.test"]
 
 INBOX = "https://mail.google.com/mail/u/0/"
 SIGNIN = "https://accounts.google.com/signin"
+# Where Google sends a signed-out browser it has seen before, and from where.
+ABOUT = "https://workspace.google.com/intl/ko/gmail/"
+GATE = "https://accounts.google.com/ServiceLogin?service=mail&passive=1209600&continue=" + quote(INBOX, "")
 EVIL = "https://evil.test/login?SAMLRequest=x&RelayState=y"
 EVIL_OIDC = "https://evil.test/oidc?client_id=x&redirect_uri=" + quote("https://accounts.google.com/x", "")
 USER = "user@company.test"
@@ -61,6 +64,9 @@ SAML_PATH = ["GET sso.company.test/start", "GET mfa.vendor.test/step", "POST sso
 # leaves a feed of its own where the app's script looks for one. ask: the script
 # plays the daemon and asks for the feed after this request, or at once. (The
 # real daemon would ask on such a page only after 15 minutes.) title: at the end.
+# about: Google sends its sign-in on to the page about Gmail, as it does for a
+# signed-out browser. "always": also the sign-in that the app opens itself.
+# most: how often a request may be made.
 # draft: started with a mailto link. "refused": Google never accepts the session
 # for the draft. drafts: how often the draft may be requested.
 SCENARIOS = {
@@ -114,6 +120,24 @@ SCENARIOS = {
     "company page that makes up a feed": dict(
         ask="GET mfa.vendor.test/step", sso="saml", fake_feed=True, quiet=16, title="mfa.vendor.test - Hushbox",
         path=SAML_PATH[:2], out=[], never="evil.test", log="feed error not_on_gmail"),
+    "signed-out start that Google sends to its page about Gmail": dict(
+        about=True, sso="saml", out=[], never="workspace.google.com", most={OWN_ADD: 1},
+        path=["GET mail.google.com/mail/u/0/", "GET accounts.google.com/ServiceLogin", OWN_ADD, *SAML_PATH]),
+    "session ends while Gmail is open, then the page about Gmail": dict(
+        about=True, signed_in=True, inbox=[("go", GATE)], sso="saml", out=[], never="workspace.google.com",
+        path=["GET accounts.google.com/ServiceLogin", OWN_ADD, *SAML_PATH], most={OWN_ADD: 1}),
+    "mailto link while signed out, then the page about Gmail": dict(
+        about=True, draft=True, sso="saml", path=[OWN_ADD, *SAML_PATH, "GET mail.google.com/mail/u/0/?draft"],
+        drafts=2, out=[], never="workspace.google.com", most={OWN_ADD: 1}),
+    "Google that always sends to its page about Gmail": dict(
+        about="always", path=["GET accounts.google.com/ServiceLogin", OWN_ADD, "GET accounts.google.com/ServiceLogin"],
+        out=[ABOUT], never="workspace.google.com", most={OWN_ADD: 1}),
+    "hidden mail check that Google sends to its page about Gmail": dict(
+        hidden=True, about=True, sso="saml", path=["GET accounts.google.com/ServiceLogin"], out=[],
+        never="workspace.google.com", log="fetch_result=need_login"),
+    "mail links to the page about Gmail": dict(
+        signed_in=True, inbox=[("open", ABOUT), ("go", ABOUT)], path=["GET mail.google.com/mail/u/0/"],
+        out=[ABOUT, ABOUT], never="workspace.google.com", most={OWN_ADD: 0}),
     "feed asked for before Gmail is shown": dict(
         ask="", signed_in=True, feed=True, path=["GET mail.google.com/mail/u/0/"],
         out=[], never="evil.test", log="feed ok"),
@@ -210,6 +234,11 @@ document.body.append(f); f.submit()""")
                     time.sleep(4)
                 acts = run.get("inbox", []) if Fake.inboxes == 1 else []
                 return self.page("받은편지함", acts, Set_Cookie=COOKIE)
+            case "accounts.google.com", "/ServiceLogin" if run.get("about") and (
+                    "AddSession" not in query or run["about"] == "always"):
+                return self.go(ABOUT)
+            case "accounts.google.com", "/AddSession" if run.get("about"):
+                return self.go(GATE + "&AddSession=1")
             case "accounts.google.com", "/ServiceLogin" if run.get("hidden") == "pushy":
                 # The slow picture keeps the page from being finished.
                 return self.reply(200, f"<script>open({json.dumps(EVIL)}); location.href = 'https://evil.test/x'"
@@ -372,6 +401,9 @@ def inside(name, folder):
         problems.append(f"Gmail may call this browser old: {Fake.agents}")
     if "drafts" in run and sum(line.endswith("?draft") for line in Fake.seen) > run["drafts"]:
         problems.append("the draft was loaded too often")
+    for line, most in run.get("most", {}).items():
+        if Fake.seen.count(line) > most:
+            problems.append(f"{line} was loaded {Fake.seen.count(line)} times")
     if any("?Email" in line for line in Fake.seen):
         problems.append("the account in a link reached Google")
     if "GET mfa.vendor.test/step" in run["path"] and "mfa.vendor.test - Hushbox" not in titles:

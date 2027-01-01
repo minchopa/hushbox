@@ -16,7 +16,7 @@ use hushbox_core::ipc::{
 use hushbox_core::navigation::{decide_navigation, NavDecision};
 use hushbox_core::paths::AppPaths;
 use hushbox_core::service::{is_loopback_http_url, resolve_viewer_endpoints};
-use hushbox_core::sign_in::{is_sign_in_request, SignIn, SignInStep, GOOGLE_SIGN_IN_URL};
+use hushbox_core::sign_in::{is_sign_in_request, Gate, SignIn, SignInStep, GOOGLE_SIGN_IN_URL};
 use hushbox_core::window_state::{self, Place};
 use ipc_client::IpcClient;
 use std::io::Read;
@@ -520,6 +520,9 @@ fn run_viewer(
                     });
                     // Nobody clicked in a hidden fetch, so it opens nothing.
                     if mode == ViewerMode::Fetch {
+                        if step == SignInStep::Restart && !ctx_nav.fetch_once.swap(true, Ordering::SeqCst) {
+                            report_need_login(ctx_nav.clone(), app_nav.clone());
+                        }
                         return step == SignInStep::Go(NavDecision::InApp);
                     }
                     let decision = match step {
@@ -1146,11 +1149,11 @@ fn open_draft(ctx: &Arc<ViewerCtx>, main: &WebviewWindow, url: Url, again: bool)
         }
     };
     let (ctx_nav, ctx_new, ctx_page) = (ctx.clone(), ctx.clone(), ctx.clone());
-    let (main_new, on_company) = (main.clone(), sign_in_first.clone());
+    let (main_new, on_sign_in, gate) = (main.clone(), sign_in_first.clone(), Mutex::new(Gate::default()));
     let built = builder
         .on_navigation(move |url| {
-            if is_sign_in_request(url) {
-                on_company();
+            if lock(&gate).sends_away(url) || is_sign_in_request(url) {
+                on_sign_in();
                 return false;
             }
             match draft_page(&ctx_nav.entry_url, url) {
